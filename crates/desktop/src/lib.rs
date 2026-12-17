@@ -534,7 +534,7 @@ impl fmt::Debug for Message {
             Self::CancelWorkspaceRename => "CancelWorkspaceRename", Self::WorkspaceMemorySynced(_) => "WorkspaceMemorySynced",
             Self::Updates(_) => "Updates", Self::MachineVersions(_) => "MachineVersions", Self::OpenPluginPage(_) => "OpenPluginPage", Self::OpenPluginLink(_) => "OpenPluginLink", Self::ArchiveResults(..) => "ArchiveResults", Self::DismissArchiveResults => "DismissArchiveResults",
             Self::BrowseWorkspace => "BrowseWorkspace", Self::FolderChosen(..) => "FolderChosen", Self::ProjectDiscovery(_) => "ProjectDiscovery",
-            Self::Dismiss => "Dismiss", Self::DismissRecovery => "DismissRecovery", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
+            Self::Dismiss | Self::DismissRecovery => "Dismiss", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
             Self::RenameSave => "RenameSave", Self::Copy(_) => "Copy", Self::Link(_) => "Link",
             Self::Scrolled(..) => "Scrolled", Self::JumpToLatest => "JumpToLatest", Self::ChatAnchorMeasured(..) => "ChatAnchorMeasured", Self::RestoreChatScroll(_) => "RestoreChatScroll", Self::ApplyChatScroll(..) => "ApplyChatScroll", Self::FinishChatScrollRestore(_) => "FinishChatScrollRestore",
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
@@ -820,6 +820,10 @@ impl Mercury {
         self.banner = Some(Banner { text, error: true });
     }
     fn note(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: false }); }
+    /// Dismiss the notice the press belongs to, leaving the other one in place.
+    fn dismiss(&mut self, message: Message) {
+        if matches!(message, Message::DismissRecovery) { self.recovery_notice = None; } else { self.banner = None; }
+    }
     /// The profile folder whose records this window owns, if it is the first desktop process.
     fn recovery_root(&self) -> Option<PathBuf> {
         let primary = HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed);
@@ -2018,8 +2022,7 @@ impl Mercury {
             Message::OpenPluginLink(link) => { self.webview.clear_offer(); return self.update(Message::Link(link)); }
             Message::BrowseWorkspace => return self.browse_project_folder(false),
             Message::FolderChosen(id, chosen) => return self.project_folder_chosen(id, chosen),
-            Message::Dismiss => self.banner = None,
-            Message::DismissRecovery => self.recovery_notice = None,
+            message @ (Message::Dismiss | Message::DismissRecovery) => self.dismiss(message),
             Message::RenameStart => self.rename = self.current.as_ref().map(|s| s.title.clone()),
             Message::RenameChanged(value) => self.rename = Some(value),
             Message::RenameSave => {
@@ -3004,14 +3007,31 @@ mod project_folder_tests {
             let notice = app.recovery_notice.clone().expect("the notice shows while a settings page is open");
             let texts = interaction_tests::element_texts(app.view());
             assert!(texts.iter().any(|text| text.contains(&notice)), "the settings page draws the notice");
+            assert!(texts.iter().any(|text| text == "Backend unavailable" || text == "Backend ready"), "the status bar stays under the notice: {texts:?}");
             recovery::finished(&root);
         });
     }
 
     #[test]
     fn the_recovery_messages_keep_their_debug_names() {
-        assert_eq!(format!("{:?}", Message::DismissRecovery), "DismissRecovery");
+        assert_eq!(format!("{:?}", Message::DismissRecovery), "Dismiss");
         assert_eq!(format!("{:?}", Message::Dismiss), "Dismiss");
+    }
+
+    #[test]
+    fn dismissing_one_notice_leaves_the_other() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.banner = Some(Banner { text: "startup failed".into(), error: true });
+            app.recovery_notice = Some("recovered".into());
+            let _ = app.update(Message::DismissRecovery);
+            assert!(app.recovery_notice.is_none());
+            assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()), Some("startup failed"));
+            app.recovery_notice = Some("recovered".into());
+            let _ = app.update(Message::Dismiss);
+            assert!(app.banner.is_none());
+            assert_eq!(app.recovery_notice.as_deref(), Some("recovered"));
+        });
     }
 
     #[test]

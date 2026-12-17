@@ -236,11 +236,11 @@ impl Mercury {
         if self.flipped && self.sidebar_open { panes = panes.push(hairline(p)).push(self.sidebar()); }
         }
         // Above the panes of every screen, so a window that opens on a settings page shows it too.
-        let mut shell = column![];
-        if let Some(notice) = &self.recovery_notice { shell = shell.push(self.recovery_notice_view(notice)); }
-        shell = shell.push(panes);
-        shell = if portal { shell } else { shell.push(self.statusbar()) };
-        let base = container(shell).width(Fill).height(Fill)
+        let mut parts: Vec<Element<'_, Message>> = self.recovery_notice.as_deref()
+            .map(|notice| self.recovery_notice_view(notice)).into_iter().collect();
+        parts.push(panes.into());
+        if !portal { parts.push(self.statusbar()); }
+        let base = container(iced::widget::Column::with_children(parts)).width(Fill).height(Fill)
             .style(move |_| container::Style { background: (!portal).then(|| p.background.into()), text_color: Some(p.foreground), ..Default::default() });
         let mut layers = stack![];
         if portal && let Some(artwork) = self.artwork { layers = layers.push(shell_art::layer(shell_art::for_mode(artwork, dark), dark)); }
