@@ -2541,7 +2541,7 @@ impl Provider {
         );
         let mut compact = checkpoints::Attempt::prepare(self, body, replay);
         if matches!(format, RequestFormat::Stream { checkpoint_required: true, .. })
-            && !compact.as_ref().is_some_and(|attempt| attempt.replayed)
+            && !compact.as_ref().is_some_and(checkpoints::Attempt::required)
         {
             return Err(RefitRequired::Unavailable.into());
         }
@@ -2710,6 +2710,7 @@ impl Provider {
         let mut responses = ResponsesStream {
             keep_items,
             aliases: self.aliases_reserved_tools(),
+            sealing: self.compaction.triggers(),
             ..ResponsesStream::default()
         };
         let mut committed = false;
@@ -2882,6 +2883,8 @@ struct ResponsesStream {
     reasoning_summary: String,
     keep_items: bool,
     aliases: bool,
+    /// The request asked only for a checkpoint, so no answer is expected.
+    sealing: bool,
     items: Vec<Value>,
     // Track each output item independently when one arrives as deltas and another as a whole item.
     shown: BTreeMap<(u64, usize), usize>,
@@ -3020,7 +3023,7 @@ impl ResponsesStream {
         }
         // The same contract as the other protocols: a usable answer, and well-formed calls.
         ensure!(
-            !self.calls.is_empty() || self.content_bytes > 0,
+            self.sealing || !self.calls.is_empty() || self.content_bytes > 0,
             "Provider completed without returning a usable answer"
         );
         valid_calls(self.calls)

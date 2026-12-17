@@ -1626,7 +1626,10 @@ impl Shared {
         options.provider_group.clone_from(&selected.0);
         options.fill_native_route(&selected.1);
         options.session_id = engine.opencode_session_id();
-        let changed = mercury_engine::compress_history_with_plugin(
+        // An opted-in subscription seals the conversation itself. Every other route, and any
+        // sealing failure, keeps the local summary.
+        let sealed = engine.seal_history(&mut history, config.clone(), options.clone()).await.unwrap_or(false);
+        let changed = sealed || mercury_engine::compress_history_with_plugin(
             &mut history, config.clone(), self.library.root(), &session.dir, options, self.optimization_plugin,
         ).await.map_err(RpcError::internal)?;
         if changed {
@@ -1655,7 +1658,12 @@ impl Shared {
             view.revision += 1;
         }
         let through = history.active_summary().map_or(0, |summary| summary.through);
-        Ok(json!({"status":if changed {"compressed"} else {"noop"},"compressed":changed,"removed":0,"before_messages":before,"after_messages":before - through,
-            "summary":{"noop":!changed,"headline":if changed {format!("Summarized {through} earlier messages")} else {"Nothing to summarize".into()}}}))
+        let headline = match (sealed, changed) {
+            (true, _) => "Saved a subscription checkpoint".into(),
+            (false, true) => format!("Summarized {through} earlier messages"),
+            (false, false) => "Nothing to summarize".into(),
+        };
+        Ok(json!({"status":if changed {"compressed"} else {"noop"},"compressed":changed,"checkpoint":sealed,"removed":0,"before_messages":before,"after_messages":before - through,
+            "summary":{"noop":!changed,"headline":headline}}))
     }
 }
