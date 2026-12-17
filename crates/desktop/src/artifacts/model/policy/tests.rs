@@ -165,6 +165,9 @@ fn a_link_to_an_ssh_key_or_a_linked_store_is_refused() {
     let ordinary = fixture.file("elsewhere/picture.png");
     std::os::unix::fs::symlink(&ordinary, fixture.workspace().join("picture.png")).unwrap();
     assert_eq!(fixture.check("./picture.png").unwrap(), ordinary);
+    // A link is refused by its own name too, whatever it points at.
+    std::os::unix::fs::symlink(&ordinary, fixture.workspace().join(".env")).unwrap();
+    assert_eq!(fixture.check("./.env").unwrap_err(), ".env files are blocked because they commonly contain secrets.");
 }
 
 #[test]
@@ -174,6 +177,24 @@ fn a_relative_path_that_climbs_into_a_sensitive_folder_is_refused() {
     fixture.file("home/shared/report.md");
     assert_eq!(fixture.check("../../../../home/.ssh/config").unwrap_err(), "SSH key/config files are blocked.");
     assert_eq!(fixture.check("../../../../home/shared/report.md").unwrap(), fixture.root.join("home/shared/report.md"));
+}
+
+#[test]
+fn a_refused_path_is_refused_as_written_whether_or_not_the_file_exists() {
+    let fixture = Fixture::new();
+    // None of these exist. The answer is the rule, so it does not say whether a secret is there.
+    assert_eq!(fixture.check("./.env").unwrap_err(), ".env files are blocked because they commonly contain secrets.");
+    assert_eq!(fixture.check("~/.ssh/id_ed25519").unwrap_err(), "SSH key/config files are blocked.");
+    assert_eq!(fixture.check("./out/../../../../../stock/auth.json").unwrap_err(), STORE);
+    fixture.file("stock/vault/key.bin");
+    assert_eq!(fixture.check(&fixture.root.join("stock/vault/missing.bin").to_string_lossy()).unwrap_err(), STORE);
+    assert_eq!(fixture.check("./out/../notes.md").unwrap_err(), "The file does not exist. It may have been deleted or moved, or it lives on another machine.");
+}
+
+#[test]
+fn dots_are_taken_out_of_a_written_path_without_the_disk() {
+    assert_eq!(lexical(Path::new("/work/./chat/out/../../notes/./report.md")), Path::new("/work/notes/report.md"));
+    assert_eq!(lexical(Path::new("./out/../report.md")), Path::new("report.md"));
 }
 
 #[test]
