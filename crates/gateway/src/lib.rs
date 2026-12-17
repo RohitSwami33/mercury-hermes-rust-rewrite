@@ -2850,38 +2850,16 @@ impl Shared {
         let fingerprint = creation.to_string();
         // One admission lock covers durable lookup and creation, including reconnect retries.
         let mut creates = self.creates.lock().await;
-        let mut existing = None;
-        if let Some(key) = &key {
-            if let Some((old_fingerprint, id)) = creates.get(key) {
-                if let Some(error) = creation::conflict(
-                    old_fingerprint,
-                    &fingerprint,
-                    default_model.as_deref(),
-                ) {
-                    return Err(error);
-                }
-                existing = Some(id.clone());
-            } else {
-                for summary in self.library.sessions(None).map_err(RpcError::internal)? {
-                    // An unreadable file cannot prove a match; the catalog's key still
-                    // fences a duplicate, and the create below then reports the damage.
-                    let Ok(settings) = Settings::read(&summary.directory) else {
-                        continue;
-                    };
-                    if settings.creation_key.as_ref() == Some(key) {
-                        if let Some(error) = creation::conflict(
-                            settings.creation_fingerprint.as_deref().unwrap_or_default(),
-                            &fingerprint,
-                            default_model.as_deref(),
-                        ) {
-                            return Err(error);
-                        }
-                        existing = Some(summary.id);
-                        break;
-                    }
-                }
-            }
-        }
+        let existing = match &key {
+            Some(key) => creation::existing_session(
+                &creates,
+                &self.library,
+                key,
+                &fingerprint,
+                default_model.as_deref(),
+            )?,
+            None => None,
+        };
         let id = if let Some(id) = existing {
             id
         } else {
@@ -2916,16 +2894,11 @@ impl Shared {
                 self.library.create_initialized_session_with_workspace(project, Some(title), key.as_deref(), |summary, project_workspace| {
                 if summary.directory.join("gateway.json").exists() {
                     let existing = Settings::read(&summary.directory)?;
-                    let conflict = if existing.creation_key != prepared.creation_key {
-                        Some(creation::CreationConflict::request())
-                    } else {
-                        creation::CreationConflict::new(
-                            existing.creation_fingerprint.as_deref(),
-                            prepared.creation_fingerprint.as_deref(),
-                            default_model.as_deref(),
-                        )
-                    };
-                    if let Some(conflict) = conflict {
+                    if let Some(conflict) = creation::commit_conflict(
+                        &existing,
+                        &prepared,
+                        default_model.as_deref(),
+                    ) {
                         return Err(anyhow::Error::new(conflict));
                     }
                 } else {
@@ -2943,10 +2916,7 @@ impl Shared {
                     prepared.save(&summary.directory)?;
                 }
                 Ok(())
-            }).map_err(|error| match error.downcast::<creation::CreationConflict>() {
-                Ok(conflict) => conflict.rpc(),
-                Err(error) => RpcError::internal(error),
-            }) })?;
+            }).map_err(creation::rpc_error) })?;
             summary.id
         };
         if let Some(key) = key {

@@ -5,9 +5,11 @@
 //! values: a value may be a credential or a private path, and the refusal is
 //! both logged and framed to the client.
 
-use super::RpcError;
+use super::{RpcError, Settings};
 use mercury_engine::models::GenerationOptions;
+use mercury_library::Library;
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// Every field a creation fingerprint carries, in the sorted order a refusal
 /// lists them. A difference outside this set is reported as `request`.
@@ -27,6 +29,41 @@ const FIELDS: [&str; 7] = [
 pub(super) fn conflict(saved: &str, retry: &str, default_model: Option<&str>) -> Option<RpcError> {
     let fields = changed_fields(saved, retry, default_model);
     (!fields.is_empty()).then(|| RpcError::conflict(&fields))
+}
+
+/// The session a retried creation resolves to: the in-memory receipt or the
+/// catalog's saved settings, or a refusal naming what changed.
+pub(super) fn existing_session(
+    creates: &HashMap<String, (String, String)>,
+    library: &Library,
+    key: &str,
+    fingerprint: &str,
+    default_model: Option<&str>,
+) -> Result<Option<String>, RpcError> {
+    if let Some((saved, id)) = creates.get(key) {
+        if let Some(error) = conflict(saved, fingerprint, default_model) {
+            return Err(error);
+        }
+        return Ok(Some(id.clone()));
+    }
+    for summary in library.sessions(None).map_err(RpcError::internal)? {
+        // An unreadable file cannot prove a match; the catalog's key still
+        // fences a duplicate, and the create then reports the damage.
+        let Ok(settings) = Settings::read(&summary.directory) else {
+            continue;
+        };
+        if settings.creation_key.as_deref() == Some(key) {
+            if let Some(error) = conflict(
+                settings.creation_fingerprint.as_deref().unwrap_or_default(),
+                fingerprint,
+                default_model,
+            ) {
+                return Err(error);
+            }
+            return Ok(Some(summary.id));
+        }
+    }
+    Ok(None)
 }
 
 /// A refusal raised from inside the library's creation callback, where only an
@@ -66,6 +103,32 @@ impl std::fmt::Display for CreationConflict {
 }
 
 impl std::error::Error for CreationConflict {}
+
+/// The conflict a creation that found its directory already initialized must
+/// report, or `None` when the retry is the same request.
+pub(super) fn commit_conflict(
+    existing: &Settings,
+    prepared: &Settings,
+    default_model: Option<&str>,
+) -> Option<CreationConflict> {
+    if existing.creation_key != prepared.creation_key {
+        return Some(CreationConflict::request());
+    }
+    CreationConflict::new(
+        existing.creation_fingerprint.as_deref(),
+        prepared.creation_fingerprint.as_deref(),
+        default_model,
+    )
+}
+
+/// Turn a creation-callback error back into its RPC refusal, keeping a
+/// conflict's named fields.
+pub(super) fn rpc_error(error: anyhow::Error) -> RpcError {
+    match error.downcast::<CreationConflict>() {
+        Ok(conflict) => conflict.rpc(),
+        Err(error) => RpcError::internal(error),
+    }
+}
 
 /// Names of the fingerprint fields that differ, sorted and deduplicated.
 ///
