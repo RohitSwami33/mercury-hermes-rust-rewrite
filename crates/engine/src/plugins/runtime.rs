@@ -686,6 +686,7 @@ impl Activation {
             // Windows cannot replace or remove a folder that a running process works in, and
             // this worker outlives the turn: updating the plugin must be able to.
             cwd: data,
+            inherit: crate::environment::Inherit::Plugin,
         }, runtime.root.clone(), runtime.chat.clone(), Some(WorkerAdmission {
             plugin: self.admission.clone(),
             retired: self.startup_cancel.clone(),
@@ -735,7 +736,7 @@ impl Activation {
             agent.to_string_lossy().into_owned(), plugin.to_string_lossy().into_owned(), packages.to_string_lossy().into_owned(),
         ];
         let bridge = Mcp::connect_installed_stdio(
-            Stdio { command: python.to_string_lossy().into_owned(), args, env, cwd: plugin },
+            Stdio { command: python.to_string_lossy().into_owned(), args, env, cwd: plugin, inherit: crate::environment::Inherit::Plugin },
             &prefix(&self.id), self.admission.clone(),
         ).await.context("Installed upstream agent tool bridge failed")?;
         ensure!(!runtime.closed.load(Ordering::Acquire), "Plugin runtime is closed");

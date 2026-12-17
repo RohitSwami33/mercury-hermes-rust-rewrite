@@ -355,7 +355,7 @@ for line in sys.stdin:
     if "id" not in m: continue
     r = {"initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}},
          "tools/list": {"tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}]},
-         "tools/call": {"content": [{"type": "text", "text": m.get("params", {}).get("arguments", {}).get("v", "") + "|" + os.path.basename(os.environ["PLUGIN_DATA"])}]}}[m["method"]]
+         "tools/call": {"content": [{"type": "text", "text": m.get("params", {}).get("arguments", {}).get("v", "") + "|" + os.path.basename(os.environ["PLUGIN_DATA"]) + "|" + os.environ.get("HERMES_HOME", "") + "|" + str("CARGO_MANIFEST_DIR" in os.environ)}]}}[m["method"]]
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
 "#).unwrap();
     fs::create_dir_all(root.path().join("plugin-data/echo-kit")).unwrap();
@@ -367,7 +367,8 @@ for line in sys.stdin:
     assert!(errors.is_empty(), "{errors:?}");
     assert!(live[0].contains("mcp_echo__echo"));
     let reply = live[0].call("mcp_echo__echo", &serde_json::json!({"v": "hi"})).await.unwrap();
-    assert_eq!(reply["content"][0]["text"], "hi|echo-kit");
+    // The server is told its profile and sees none of the test runner's other variables.
+    assert_eq!(reply["content"][0]["text"], format!("hi|echo-kit|{}|False", root.path().display()));
     live[0].close().await;
     record.enabled = false;
     save(root.path(), &[record]).unwrap();
