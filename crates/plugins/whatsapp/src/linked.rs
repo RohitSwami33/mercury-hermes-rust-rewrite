@@ -370,6 +370,7 @@ impl AdapterFactory for Factory {
                 attachments: true,
                 interactive_prompts: true,
                 progress: self.settings.progress,
+                prompt_text: crate::outbound::PROMPT_TEXT,
                 ..Capabilities::TEXT
             },
         }

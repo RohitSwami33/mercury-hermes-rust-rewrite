@@ -218,6 +218,7 @@ impl Store {
         connection.execute_batch(super::media::TABLES)?;
         connection.execute_batch(effect_store::TABLES)?;
         connection.execute_batch(super::approvals::TABLES)?;
+        connection.execute_batch(super::approval_card::TABLES)?;
         connection.execute_batch(super::commands::TABLES)?;
         connection.execute_batch(super::intake::TABLES)?;
         connection.execute_batch(super::mutes::TABLES)?;
@@ -566,6 +567,7 @@ impl Store {
         event: &InboundEvent,
         action: &Action,
         prompt: Prompt,
+        shortened: Option<&super::approval_card::Shortened>,
     ) -> Result<()> {
         self.write(|tx| {
             if tx.execute(
@@ -580,6 +582,9 @@ impl Store {
                 "INSERT INTO messaging_action_authority(id,expires,tool) VALUES (?1,?2,?3)",
                 params![action.id,action.expires,action.tool],
             )?;
+            if let Some(shortened) = shortened {
+                super::approval_card::record(tx, route, event, &action.id, shortened)?;
+            }
             let intent = DeliveryIntent {
                 id: action.id.clone(),
                 room: route.room.clone(),
