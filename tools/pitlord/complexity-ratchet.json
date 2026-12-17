@@ -149,7 +149,7 @@
     "crates/gateway/src/owner/mod.rs#control_reply": 40,
     "crates/gateway/src/peer_routes.rs#transfer_route": 28,
     "crates/gateway/src/python_memory.rs#python_memory_providers": 28,
-    "crates/gateway/src/roster_sessions.rs#roster_method": 30,
+    "crates/gateway/src/roster_sessions.rs#roster_method": 28,
     "crates/gateway/src/scheduler.rs#run": 60,
     "crates/gateway/src/session_export.rs#scrub_bearer_and_known_tokens": 38,
     "crates/gateway/src/session_export.rs#scrub_secret_keyword_values": 37,

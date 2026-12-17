@@ -69,7 +69,7 @@ impl Shared {
         if method == "groups.list_all" {
             return self.host_groups(params, peer);
         }
-        let methods: Vec<_> = METHODS.iter().filter(|m| m.starts_with("groups.")).collect();
+        let methods: Vec<_> = METHODS.iter().filter(|m| peer.canonical && m.starts_with("groups.")).collect();
         Ok(json!({
             "protocol_version":0,"driver":false,"persistent_process":false,
             "authority_gateway_id":self.profile_id,
@@ -138,12 +138,7 @@ impl Shared {
         Ok(json!({"groups":page,"next_offset":(end < total).then_some(end),"unread_profiles":unread}))
     }
 
-    pub(super) async fn roster_method(
-        self: &Arc<Self>,
-        method: &str,
-        params: &Value,
-        peer: &Peer,
-    ) -> RpcResult {
+    fn check_roster_access(&self, peer: &Peer) -> Result<(), RpcError> {
         let owner = peer.local_native
             || peer
                 .verified_identity
@@ -155,6 +150,20 @@ impl Shared {
         if !peer.canonical {
             return Err(RpcError::unsupported("A native session is required"));
         }
+        Ok(())
+    }
+
+    pub(super) async fn roster_method(
+        self: &Arc<Self>,
+        method: &str,
+        params: &Value,
+        peer: &Peer,
+    ) -> RpcResult {
+        // Mobile probes before opening a chat. No group operations are available on this socket.
+        if method == "groups.capabilities" && peer.legacy_owner(crate::permissions::SocketAuth::DirectLocalToken) {
+            return self.group_directory(method, params, peer);
+        }
+        self.check_roster_access(peer)?;
         let operation = teams::actions::classify(method, params).map_err(|_| {
             RpcError::new(-32601, "unsupported_method", "Method is not implemented")
         })?;

@@ -947,8 +947,12 @@ struct Peer {
 
 impl Peer {
     fn stock_profile_reader(&self) -> bool {
+        self.legacy_owner(permissions::SocketAuth::Ticket)
+    }
+
+    fn legacy_owner(&self, auth: permissions::SocketAuth) -> bool {
         !self.canonical && self.provider_admin && !self.scoped() && self.member.is_none()
-            && self.principal.as_ref().is_some_and(|p| p.stock_profile_ticket)
+            && self.principal.as_ref().is_some_and(|p| p.socket_auth == Some(auth))
     }
 
     fn grant(&self) -> Option<&SessionGrant> {
@@ -5012,7 +5016,8 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
     let stop = shared.shutdown.child_token();
     let mut principal = ticket.and_then(auth::Ticket::principal)
         .unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "legacy".into()));
-    principal.stock_profile_ticket = ticket.is_some();
+    // The upgrade accepts a ticketless connection only after local token validation.
+    principal.socket_auth = Some(ticket.map_or(permissions::SocketAuth::DirectLocalToken, |_| permissions::SocketAuth::Ticket));
     let peer = Peer {
         id: new_id(),
         events: Arc::default(),
