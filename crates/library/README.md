@@ -256,10 +256,34 @@ have verified the imported conversations, workspaces and attachments.
 
 ### Review imported profile files and routines
 
-The persona (`SOUL.md`) and note files (`memories/`) are copied into the
-Mercury profile and listed in `copied`. A file Mercury already holds with
-different text is left alone and comes back in `pending`, with a reason asking
-the operator to merge the two. An empty Mercury file is filled in.
+The import preview records the exact versions of the persona, notes and
+settings. Preview again if any of them changes. Mercury leaves the source
+profile intact.
+
+| Source | Forward import |
+| --- | --- |
+| `SOUL.md` | Copy the reviewed persona once. An existing local persona keeps precedence. |
+| `memories/MEMORY.md` and `memories/USER.md` | Copy each enabled store separately. The destination's [memory provider](../gateway/README.md#profile-memory-provider) controls which notes reach a chat. |
+| Reliquary | Records, shared project grants and approved identity stay with their original owners. Enroll and grant access separately. |
+| External or plugin memory | Provider records, credentials and configuration stay behind. Choose a supported provider and reconnect it in Memory settings. |
+| Other files, links and invalid text | Check `pending` for items requiring manual review. Databases, locks and old note backups never become live notes. |
+
+A source with `memory` in `agent.disabled_toolsets` or the provider set to
+`off` transfers no notes. A default destination switches to `off`. Check
+`pending` if the destination already chose another provider. The two built-in
+note switches work independently.
+
+Mercury lists identical files in `copied`. It can fill a whitespace placeholder
+on first import. A zero-byte file counts as explicitly cleared. A private receipt
+records that a file was accepted, without recording its contents. A later import
+leaves changed, cleared or removed files alone and reports them in `pending`.
+Merge by hand if you want to bring those notes back.
+
+A native backup keeps the persona and both Markdown files as manual recovery
+copies. Inspect `memory_recovery_files` and `memory_scope` in the recovery
+folder's `manifest.json`. Restore leaves the current provider, persona and
+notes untouched. Archives created before a deletion can still contain the old
+text. Protect those archives and remove them separately if necessary.
 
 A skill disabled in the source stays behind. Each enabled skill folder becomes
 a managed-skill review, listed in `reviews`. Nothing
