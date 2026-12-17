@@ -236,6 +236,8 @@ fn row(shared: &Shared, candidate: &Candidate) -> Value {
         .turns
         .iter()
         .rev()
+        // An intentionally silent routine has no reply to preview.
+        .filter(|turn| !mercury_engine::cron::quiet_turn(turn))
         .flat_map(|turn| turn.entries.iter().rev())
         .find_map(|entry| match entry {
             Entry::Assistant { text, .. } if !text.is_empty() => Some(shorten(text, 160)),

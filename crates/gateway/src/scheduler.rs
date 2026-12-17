@@ -1019,6 +1019,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (gateway, server) = isolated_gateway(dir.path()).await;
         let store = &gateway.shared.scheduler;
+        let mut quiet_chat = None;
         for (prompt, expected) in [("quiet", ""), ("scheduled", "done")] {
             let job = store.create(cron::Draft {
                 prompt: prompt.into(), deliver: format!("channel:route-{}", "a".repeat(64)), paused: true,
@@ -1029,16 +1030,68 @@ mod tests {
             let result = store.runs(&job.id).unwrap().pop().unwrap();
             assert_eq!(result.status, RunStatus::Completed);
             assert_eq!(result.output, expected);
+            let chat = result.gateway_session.clone().unwrap();
+            let session = gateway.shared.session(&chat).await.unwrap();
             if expected.is_empty() {
                 assert!(result.delivery.is_none());
-                let run_dir = gateway.shared.library.session_dir(result.gateway_session.as_deref().unwrap()).unwrap();
+                let run_dir = gateway.shared.library.session_dir(&chat).unwrap();
                 let record = read_record(&run_dir).unwrap();
                 assert!(record.history.turns[0].entries.iter().any(|entry| {
                     matches!(entry, mercury_engine::Entry::Assistant { text, .. } if text == "`[SILENT]`")
-                }));
+                }), "the audit record keeps the marker");
+                let view = lock(&session.view);
+                // The receipt is what a restart or a settlement retry replays: no reply text,
+                // and the silence verdict travels with it.
+                let receipt = view.authority.receipts.iter()
+                    .find(|receipt| receipt.input_id.as_deref() == Some(format!("cron:{}", result.id).as_str()))
+                    .expect("the run's admission");
+                assert_eq!(receipt.result.as_ref().unwrap()["text"], "");
+                assert_eq!(receipt.result.as_ref().unwrap()["silenced"], true);
+                // The viewer's transcript keeps the row's identity and turn status but withholds
+                // the marker; a second read (a reconnect) projects the same rows.
+                let rows = transcript(&chat, &view.history, Some(&view.authority));
+                assert_eq!(rows.len(), 2, "{rows:?}");
+                let marker = &rows[1];
+                assert_eq!(marker["role"], "assistant");
+                assert_eq!(marker["display_kind"], "hidden");
+                assert_eq!(marker["text"], "");
+                assert_eq!(marker["row_id"], 2);
+                let turn_id = marker["turn_id"].as_str().expect("a projected turn id");
+                assert_eq!(marker["message_id"], format!("{turn_id}-row-1"));
+                assert_eq!(marker["turn_status"], "complete");
+                quiet_chat = Some(chat.clone());
+                assert_eq!(transcript(&chat, &view.history, Some(&view.authority)), rows);
+                drop(view);
+                let page = stored_transcript_page(&chat, &json!({}), &session).unwrap();
+                assert_eq!(page["count"], 2);
+                for key in ["role", "row_id", "message_id", "display_kind", "text", "turn_status"] {
+                    assert_eq!(page["messages"][1][key], rows[1][key], "{key}");
+                }
             } else {
                 assert_eq!(result.delivery.unwrap().status, DeliveryStatus::MissingRoute);
+                let view = lock(&session.view);
+                let rows = transcript(&chat, &view.history, Some(&view.authority));
+                assert_eq!(rows.len(), 2, "{rows:?}");
+                assert_eq!(rows[1]["text"], "done");
+                assert_eq!(rows[1]["display_kind"], serde_json::Value::Null);
+                let receipt = view.authority.receipts.iter()
+                    .find(|receipt| receipt.input_id.as_deref() == Some(format!("cron:{}", result.id).as_str()))
+                    .expect("the run's admission");
+                assert_eq!(receipt.result.as_ref().unwrap()["silenced"], serde_json::Value::Null);
             }
+        }
+        gateway.shutdown().await.unwrap();
+        server.abort();
+        // A restart reads the verdict from the durable admission, not from this process.
+        let (gateway, server) = isolated_gateway(dir.path()).await;
+        let chat = quiet_chat.expect("the quiet run's chat");
+        let session = gateway.shared.session(&chat).await.unwrap();
+        {
+            let view = lock(&session.view);
+            let rows = transcript(&chat, &view.history, Some(&view.authority));
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert_eq!(rows[1]["display_kind"], "hidden");
+            assert_eq!(rows[1]["text"], "");
         }
         gateway.shutdown().await.unwrap();
         server.abort();

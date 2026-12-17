@@ -139,19 +139,33 @@ async fn execute_inner(
     })
 }
 
-/// Collect delivery text from a completed agent turn. The transcript retains every entry.
-pub fn assistant_output(turn: &Turn) -> String {
-    let replies: Vec<_> = turn.entries.iter().filter_map(|entry| match entry {
+/// Every assistant reply in a turn, joined as a viewer would read them.
+pub fn replies(turn: &Turn) -> String {
+    turn.entries.iter().filter_map(|entry| match entry {
         Entry::Assistant { text, .. } => Some(text.as_str()),
         _ => None,
-    }).collect();
-    if replies.iter().rev().find(|text| !text.trim().is_empty()).is_some_and(|text| quiet_reply(text)) {
-        return String::new();
-    }
-    replies.join("\n")
+    }).collect::<Vec<_>>().join("\n")
 }
 
-fn quiet_reply(text: &str) -> bool {
+/// Collect delivery text from a completed agent turn. The transcript retains every entry.
+pub fn assistant_output(turn: &Turn) -> String {
+    if quiet_turn(turn) { String::new() } else { replies(turn) }
+}
+
+/// Whether the turn's final non-empty assistant reply is an intentional silence marker.
+/// A turn can carry visible work (tool narration) before that marker; only the final
+/// reply decides whether the run is quiet, exactly as [`assistant_output`] does.
+pub fn quiet_turn(turn: &Turn) -> bool {
+    turn.entries.iter().rev().find_map(|entry| match entry {
+        Entry::Assistant { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+        _ => None,
+    }).is_some_and(is_quiet_reply)
+}
+
+/// Whether a reply is a whole silence marker, in any of the forms a model actually
+/// emits: fenced or inline-formatted, zero-width padded, truncated or transposed.
+/// Prose that merely mentions the marker is not quiet.
+pub fn is_quiet_reply(text: &str) -> bool {
     let text = text.trim();
     if text.len() > 96 { return false; }
     let text: String = text.chars().filter(|character| !matches!(character,
@@ -201,20 +215,43 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_is_quiet_only_when_its_final_reply_is_a_marker() {
+        let turn = |replies: &[&str]| Turn {
+            attachments: vec![], prompt: "scheduled".into(), context: String::new(),
+            model: "fixture".into(), status: Status::Complete, message_times: vec![],
+            entries: replies.iter().map(|text| Entry::Assistant {
+                text: text.to_string(), calls: vec![], continuation: None,
+            }).collect(),
+        };
+        for quiet in [
+            &["[SILENT]"][..], &["Checking the fixture.", "[SILENT]"][..],
+            &["`[SILENT]`", ""][..], &["done", "[SILENT]"][..],
+        ] {
+            assert!(quiet_turn(&turn(quiet)), "{quiet:?}");
+        }
+        for content in [
+            &[][..], &[""][..], &["[SILENT]", "Here is the report"][..],
+            &["Example [SILENT]"][..],
+        ] {
+            assert!(!quiet_turn(&turn(content)), "{content:?}");
+        }
+    }
+
+    #[test]
     fn a_quiet_reply_is_a_whole_marker_even_when_formatted_or_damaged() {
         for quiet in [
             "[SILENT]", "[ silent ]", "`[\u{200b}SILENT]`", "```text\n[SILENT]\n```",
             "[SLENT]", "[SLIENT]", "[SIL", "[",
         ] {
-            assert!(quiet_reply(quiet), "{quiet:?}");
+            assert!(is_quiet_reply(quiet), "{quiet:?}");
         }
         for content in [
             "", "[]", "[URGENT]", "[SILVER]", "[SLIENT] was typed by mistake",
             "Example [SILENT]", "[SILENT]\nHere is the report", "```text\n[SILENT]\nReport content\n```",
         ] {
-            assert!(!quiet_reply(content), "{content:?}");
+            assert!(!is_quiet_reply(content), "{content:?}");
         }
-        assert!(quiet_reply(&format!("[{}SILENT]", " ".repeat(88))));
-        assert!(!quiet_reply(&format!("[{}SILENT]", " ".repeat(89))));
+        assert!(is_quiet_reply(&format!("[{}SILENT]", " ".repeat(88))));
+        assert!(!is_quiet_reply(&format!("[{}SILENT]", " ".repeat(89))));
     }
 }
