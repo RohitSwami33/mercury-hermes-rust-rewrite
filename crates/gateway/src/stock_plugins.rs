@@ -6,6 +6,44 @@ use mercury_library::{Library, memory_plugin::MemoryPlugin};
 use reliquary_governance::{PolicyCatalog, ProfileId, ScopeId, VerifiedIdentity};
 use std::path::Path;
 
+/// A stock plugin owns the queue and its state transitions. The gateway
+/// alone creates sessions, selects routes, admits turns and reads receipts.
+#[derive(Clone, Copy)]
+pub struct WorkerPlugin {
+    pub enabled: fn(&Path) -> bool,
+    pub methods: &'static [&'static str],
+    /// Return only existing bindings to reconcile before this command.
+    pub pending: fn(&Path, &str, &str, &serde_json::Value) -> Result<Vec<(String, String)>>,
+    pub command: fn(&Path, &str, &str, serde_json::Value) -> Result<WorkerAction>,
+    /// Persist the session before its first submission. Only one caller may win.
+    pub bind: fn(&Path, &str, &str) -> Result<bool>,
+    pub record: fn(&Path, &str, WorkerReport) -> Result<serde_json::Value>,
+}
+
+pub enum WorkerAction {
+    Reply(serde_json::Value),
+    Dispatch(WorkerJob),
+}
+
+pub struct WorkerJob {
+    pub key: String,
+    pub title: String,
+    pub prompt: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub session: Option<String>,
+    pub cancel: bool,
+}
+
+pub enum WorkerReport {
+    Receipt(serde_json::Value),
+    Uncertain,
+    Retryable,
+    ModelUnavailable,
+    /// The gateway refused the route before recording an admission.
+    RejectedRoute,
+}
+
 type InitializeTeams =
     fn(&Path, &str, VerifiedIdentity, ProfileId, ScopeId) -> Result<PolicyCatalog>;
 

@@ -13,7 +13,8 @@ harness = false
 
 [features]
 warlock = ["mercury-gateway-core/warlock"]
-default = ["reliquary", "optimization"]
+default = ["reliquary", "optimization", "kanban-github"]
+kanban-github = ["mercury-kanban-plugin/github-checks"]
 optimization = ["dep:mercury-optimization-plugin"]
 reliquary = ["mercury-gateway-core/reliquary", "dep:mercury-reliquary-plugin"]
 
@@ -25,6 +26,7 @@ mercury-discord-plugin = { path = "../plugins/discord" }
 mercury-telegram-plugin = { path = "../plugins/telegram" }
 mercury-slack-plugin = { path = "../plugins/slack" }
 mercury-teams-plugin = { path = "../plugins/teams" }
+mercury-kanban-plugin = { path = "../plugins/kanban" }
 mercury-whatsapp-plugin = { path = "../plugins/whatsapp" }
 mercury-reliquary-plugin = { path = "../plugins/reliquary", optional = true }
 tokio.workspace = true

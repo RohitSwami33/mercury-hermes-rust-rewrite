@@ -5713,6 +5713,7 @@ dependencies = [
  "mercury-discord-plugin",
  "mercury-engine",
  "mercury-gateway-core",
+ "mercury-kanban-plugin",
  "mercury-library",
  "mercury-optimization-plugin",
  "mercury-reliquary-plugin",
@@ -5775,6 +5776,20 @@ dependencies = [
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "mercury-kanban-plugin"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "mercury-gateway-core",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]
