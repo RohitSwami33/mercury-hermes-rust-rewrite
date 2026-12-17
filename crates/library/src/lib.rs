@@ -23,7 +23,7 @@ pub use branches::BranchOrigin;
 pub use catalog_snapshot::CatalogSnapshot;
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
 pub use lifecycle::{ArchiveFilter, DeletionArchive, DeletionGuard, GuardedDeletion, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
-pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup};
+pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, NativeRestoreRequest, NativeRestoreTarget, inspect_native_backup};
 pub use storage::{ProfileStorage, StorageTally, expired_web_upload};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -208,6 +208,11 @@ struct Catalog {
     /// One catalog lock serializes imports. Retry cleanup without blocking profile startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_import: Option<String>,
+    /// Reserved chat folders and completed native restores follow the same transaction as the chat list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_restore: Option<native_backup::Reservation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    restore_receipts: BTreeMap<String, native_backup::Receipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_memory_deletions: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -234,6 +239,8 @@ impl Default for Catalog {
             active_session: None,
             discovered_repos: vec![],
             pending_import: None,
+            pending_restore: None,
+            restore_receipts: BTreeMap::new(),
             pinned_order: vec![], pending_deletion:vec![], pending_memory_deletions: vec![], memory_deletion_sources: BTreeMap::new(), activity_migrated: true,
             unavailable: vec![],
         }

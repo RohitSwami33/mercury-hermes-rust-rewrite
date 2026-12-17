@@ -40,6 +40,14 @@ Mercury saves a custom SSH executable path in `connection.json` as `ssh.agent_pa
 
 For native backups, open the backup screen, choose the JSON file and review the preview before restoring. New files end in `.mercury-native.json` and use `mercury.native.profile-backup` version 1. Existing `.hermes-native.json` files with the old format ID still open. For a profile archive, use the profile importer with either `.mercury-profile.tar.gz` or `.hermes-profile.tar.gz`. Keep the original export until you have checked the restored profile.
 
+### Retry a native backup
+
+After an interrupted import, select the original destination profile and inspect the same backup again in **Settings → Backup**. Choose **Import copies**. If the previous import finished, Mercury shows its original count and recovery folder. If it stopped while copying chats, Mercury removes the unfinished copies and retries. A second window waits for the first restore to finish. [How Mercury identifies a retry](../crates/library/README.md#retry-a-native-backup).
+
+Keep the recovery folder and original export. A failed preview leaves the earlier recovery files intact. Repeating the same import does not restore chats you deleted afterward. If you switched profiles, inspect the backup again in the intended profile before importing.
+
+If the destination folder moves or is replaced during an inspection or import, the desktop discards the delayed reply. Inspect again in the current profile to get a fresh preview. The profile name and folder path alone cannot identify a restore destination.
+
 ### Recover a whole-profile import
 
 Keep the original profile and its reviewed snapshot intact. Pause work on the

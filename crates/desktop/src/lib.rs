@@ -2193,7 +2193,7 @@ impl Mercury {
                 if matches!(&action, backup::Action::Export | backup::Action::Import) && !running {
                     if let Err(error) = self.save_draft() { self.error(crate::tr_format!("Could not save current chat before backup: {error}", "备份前无法保存当前聊天：{error}", "備份前無法儲存目前聊天：{error}")); return Task::none(); }
                 }
-                let imported = matches!(&action, backup::Action::Imported(Ok(_)));
+                let imported = self.backup.imported(&action, self.library.as_ref());
                 let task = self.backup.update(action, self.library.clone(), running).map(Message::Backup);
                 if imported { self.refresh_sessions(); }
                 return task;

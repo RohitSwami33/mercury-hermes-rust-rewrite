@@ -7,7 +7,7 @@
     "crates/desktop/src/artifacts.rs#update": 34,
     "crates/desktop/src/artifacts/portal.rs#update": 33,
     "crates/desktop/src/attachments.rs#attachment_action": 33,
-    "crates/desktop/src/backup.rs#update": 47,
+    "crates/desktop/src/backup.rs#update": 44,
     "crates/desktop/src/bot_screen.rs#update": 65,
     "crates/desktop/src/bots.rs#sidebar": 31,
     "crates/desktop/src/bots.rs#update": 91,
