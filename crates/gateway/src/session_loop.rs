@@ -778,10 +778,10 @@ impl LoopState {
     /// goal's own budget). The goal keeps its identity, criteria and evidence;
     /// the round advance makes any judgment still in flight stale.
     ///
-    /// When the goal is already running with budget remaining, a bare
-    /// continuation is a no-op. An explicit N still updates the run_limit
-    /// so the operator can extend the budget mid-round without invalidating
-    /// the current round's judgments.
+    /// When the goal is already running with budget remaining and no wait
+    /// barrier, a bare continuation is a no-op. An explicit N adds N usable
+    /// turns to the current budget without advancing the round, so in-flight
+    /// judgments stay valid and the goal is not exhausted immediately.
     fn continue_goal(&mut self, turns: Option<u64>, now_ms: i64) -> Result<(), RpcError> {
         if self.goal.is_none() {
             return Err(RpcError::new(
@@ -790,13 +790,17 @@ impl LoopState {
                 "Set a goal with /goal first",
             ));
         }
-        let running = self.status == LoopStatus::Running && !self.budget_spent();
+        let is_parked = self.goal.as_ref().is_some_and(|g| g.parked.is_some());
+        let running = !is_parked && self.status == LoopStatus::Running && !self.budget_spent();
         if running && turns.is_none() {
             return Ok(());
         }
         if running {
-            // Extend the budget without advancing the round.
-            self.spec.run_limit = Some(turns.unwrap());
+            // Add N usable turns to the current budget without advancing the
+            // round or resetting the window.  If 6 of 20 are used and the
+            // operator asks for 5 more, run_limit becomes 11 so 5 are left.
+            let used = self.runs.saturating_sub(self.window_start);
+            self.spec.run_limit = Some(used.saturating_add(turns.unwrap()));
             self.updated_ms = now_ms;
             return Ok(());
         }
@@ -1617,16 +1621,45 @@ mod tests {
         assert_eq!(state.window_start, window, "window_start unchanged");
         assert_eq!(state.id, id);
         assert_eq!(state.status, LoopStatus::Running);
-        // Explicit N extends the budget without advancing the round.
+        // Explicit N adds N usable turns to the current budget.
         state.continue_goal(Some(50), 0).unwrap();
+        // 0 used + 50 = limit 50
         assert_eq!(state.spec.run_limit, Some(50));
         assert_eq!(state.goal.as_ref().unwrap().round, round, "round still unchanged");
-        // Exhaust the budget, then continue advances the round.
-        state.runs = 50;
-        assert!(state.budget_spent());
+        // After using 6 turns, continue 5 adds 5 to the 6 used: limit 11.
+        state.runs = 6;
+        state.window_start = 0;
         state.continue_goal(Some(5), 1_000).unwrap();
+        assert_eq!(state.spec.run_limit, Some(11), "5 more turns from 6 used -> 11 limit");
+        assert!(!state.budget_spent(), "11 limit with 6 runs -> 5 left, not spent");
+        assert_eq!(state.goal.as_ref().unwrap().round, round, "round still unchanged");
+        // Exhaust the budget, then continue advances the round.
+        state.runs = 11;
+        assert!(state.budget_spent());
+        state.continue_goal(Some(5), 2_000).unwrap();
         assert_eq!(state.goal.as_ref().unwrap().round, round + 1, "round advanced after exhaustion");
         assert_eq!(state.window_start, state.runs, "window_start reset");
+    }
+
+    #[test]
+    fn a_continue_on_a_parked_goal_resumes_the_goal() {
+        let mut state = LoopState::new(LoopSpec::goal("Wait".into()), 0);
+        let revision = state.goal.as_ref().unwrap().revision;
+        let first = wake(&mut state, 0);
+        state.settle(
+            &first,
+            "complete",
+            "Waiting",
+            judged("wait", revision, &[]),
+            1_000,
+        );
+        assert!(state.goal.as_ref().unwrap().parked.is_some(), "the goal is parked");
+        assert_eq!(state.status, LoopStatus::Running, "parked is still Running");
+        assert_eq!(state.next_due_ms, Some(121_000));
+        // Bare /goal continue on a parked goal should resume (clear wait).
+        state.continue_goal(None, 2_000).unwrap();
+        assert!(state.goal.as_ref().unwrap().parked.is_none(), "wait cleared");
+        assert_eq!(state.next_due_ms, Some(2_000), "due immediately after resume");
     }
 
     #[test]
