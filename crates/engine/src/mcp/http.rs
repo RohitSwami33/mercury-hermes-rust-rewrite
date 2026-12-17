@@ -26,6 +26,9 @@ pub(super) struct Http {
     pub(super) session: Option<String>,
     pub(super) runtime: Handle,
     callback_sensitive: Arc<AtomicBool>,
+    // Prepared calls for the old session share this fence, never its replacement.
+    expired: Arc<AtomicBool>,
+    restarted: bool,
 }
 
 impl Http {
@@ -43,7 +46,31 @@ impl Http {
             session: None,
             runtime: Handle::current(),
             callback_sensitive: Arc::default(),
+            expired: Arc::default(),
+            restarted: false,
         }
+    }
+
+    pub(super) fn expired(&self) -> bool {
+        self.expired.load(Ordering::Acquire)
+    }
+
+    pub(super) fn replacement(&mut self) -> Result<Self> {
+        ensure!(!self.restarted, "MCP session restart already attempted");
+        self.restarted = true;
+        Ok(Self {
+            session: None,
+            expired: Arc::default(),
+            ..self.clone()
+        })
+    }
+
+    pub(super) fn check_status(&self, method: &str, status: reqwest::StatusCode) -> Result<()> {
+        if status == reqwest::StatusCode::NOT_FOUND && self.session.is_some() {
+            self.expired.store(true, Ordering::Release);
+        }
+        ensure!(status.is_success(), "MCP {method} returned HTTP {status}");
+        Ok(())
     }
 
     pub(super) fn request(&self, method: Method, version: Option<&str>) -> RequestBuilder {
@@ -69,6 +96,7 @@ impl Http {
     pub(super) fn parallel(&self, version: &str, settings: &ProfileSettings) -> bool {
         self.session.is_some()
             && version != "2024-11-05"
+            && !self.expired()
             && !self.callback_sensitive.load(Ordering::Acquire)
             && settings.allows_parallel_mcp(&self.url)
     }
@@ -79,6 +107,7 @@ impl Http {
         id: u32,
         version: &str,
         admission: Option<&PluginAdmission>,
+        authority: Option<&Authority>,
     ) -> Result<Value> {
         let sse = response
             .headers()
@@ -116,16 +145,16 @@ impl Http {
                 if let Some(admission) = admission {
                     admission.check()?;
                 }
+                ensure!(!self.expired(), "MCP session expired");
+                if let Some(authority) = authority {
+                    authority.check()?;
+                }
                 let response = self
                     .request(Method::POST, Some(version))
                     .json(&reply)
                     .send()
                     .await?;
-                ensure!(
-                    response.status().is_success(),
-                    "MCP callback reply failed ({})",
-                    response.status()
-                );
+                self.check_status("callback", response.status())?;
             }
             if value["id"] == id && value.get("method").is_none() {
                 return Ok(value);
@@ -163,6 +192,7 @@ impl ParallelCall {
             lease: hosted_effects::current_lease(),
             runtime: self.http.runtime.clone(),
             admission: self.admission.clone(),
+            expired: self.http.expired.clone(),
             cancel: Some(self.http.request(Method::POST, Some(&self.version)).json(&json!({
                 "jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":self.id}
             }))),
@@ -175,15 +205,10 @@ impl ParallelCall {
             }));
         let result = tokio::time::timeout(TOOL_TIMEOUT, async {
             let response = request.send().await?;
-            ensure!(
-                response.status().is_success(),
-                "MCP {} returned HTTP {}",
-                self.method,
-                response.status()
-            );
+            self.http.check_status(&self.method, response.status())?;
             let reply = self
                 .http
-                .read(response, self.id, &self.version, self.admission.as_ref())
+                .read(response, self.id, &self.version, self.admission.as_ref(), Some(&self.authority))
                 .await?;
             ensure!(
                 reply["id"] == self.id && acknowledges_effect(&reply),
@@ -213,6 +238,7 @@ struct PendingCall {
     lease: Option<Arc<hosted_effects::Lease>>,
     runtime: Handle,
     admission: Option<PluginAdmission>,
+    expired: Arc<AtomicBool>,
     cancel: Option<RequestBuilder>,
 }
 
@@ -223,6 +249,9 @@ impl Drop for PendingCall {
         };
         if let Some(lease) = &self.lease {
             lease.mark_unconfirmed();
+        }
+        if self.expired.load(Ordering::Acquire) {
+            return;
         }
         let admission = self.admission.clone();
         self.runtime.spawn(async move {
@@ -240,6 +269,38 @@ impl Drop for PendingCall {
 mod tests {
     use super::*;
     use axum::{Router, routing::get};
+
+    #[tokio::test]
+    async fn only_a_session_bound_not_found_allows_one_fresh_handshake() {
+        use reqwest::StatusCode;
+        let url = Url::parse("http://127.0.0.1:1/mcp").unwrap();
+        let mut http = Http::new(Client::new(), url, None, vec![]);
+        assert!(
+            http.check_status("initialize", StatusCode::NOT_FOUND)
+                .is_err()
+        );
+        assert!(!http.expired());
+        http.session = Some("original".into());
+        let prepared = http.clone();
+        for code in [StatusCode::UNAUTHORIZED, StatusCode::SERVICE_UNAVAILABLE] {
+            assert!(http.check_status("tools/list", code).is_err());
+            assert!(!http.expired());
+        }
+        http.callback_sensitive.store(true, Ordering::Release);
+        assert!(
+            prepared
+                .check_status("tools/call", StatusCode::NOT_FOUND)
+                .is_err()
+        );
+        assert!(http.expired());
+        let mut replacement = http.replacement().unwrap();
+        assert!(replacement.session.is_none());
+        assert!(!replacement.expired());
+        assert!(replacement.callback_sensitive.load(Ordering::Acquire));
+        assert!(http.replacement().is_err());
+        assert!(replacement.replacement().is_err());
+        assert!(prepared.expired());
+    }
 
     #[tokio::test]
     async fn streaming_response_counts_all_events_toward_the_limit() {
@@ -263,7 +324,7 @@ mod tests {
         let response = client.get(url.clone()).send().await.unwrap();
         let http = Http::new(client, url, None, vec![]);
         let error = http
-            .read(response, 1, "2025-06-18", None)
+            .read(response, 1, "2025-06-18", None, None)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "MCP response too large");
