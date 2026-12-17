@@ -466,6 +466,59 @@ fn receipt_retry(existing: Option<&ReceiptRow>, digest: &str) -> Result<ReceiptR
     })
 }
 
+/// Record a successful effect: settle its receipt, advance the execution and,
+/// for a finish, retire reads and terminate the children. The caller holds the
+/// registry lock.
+fn settle_receipt(
+    file: &mut RegistryFile,
+    execution_id: &str,
+    session_id: &str,
+    sequence: u64,
+    operation: &str,
+    result: &Value,
+) {
+    if let Some(receipt) = file.receipts.iter_mut().find(|receipt| {
+        receipt.execution_id == execution_id && receipt.sequence == sequence
+    }) {
+        receipt.result = result.clone();
+        receipt.pending = false;
+    }
+    let finishing = operation == "execution.finish";
+    if let Some(row) = file
+        .executions
+        .iter_mut()
+        .find(|row| row.execution_id == execution_id)
+    {
+        row.last_sequence = sequence;
+        row.status = if finishing { "terminal" } else { "running" }.to_owned();
+    }
+    if !finishing {
+        return;
+    }
+    retire_read_receipts(file, execution_id);
+    let prefix = format!("{execution_id}/child:");
+    let descendants: Vec<String> = file
+        .executions
+        .iter()
+        .filter(|row| {
+            row.execution_id.starts_with(&prefix)
+                && row.session_id == session_id
+                && row.status != "terminal"
+        })
+        .map(|row| row.execution_id.clone())
+        .collect();
+    for descendant in descendants {
+        if let Some(row) = file
+            .executions
+            .iter_mut()
+            .find(|row| row.execution_id == descendant)
+        {
+            row.status = "terminal".to_owned();
+        }
+        retire_read_receipts(file, &descendant);
+    }
+}
+
 impl ExecutionRow {
     /// The public `WorkerExecution` record: every stored field but the digest.
     fn public(&self) -> Value {
@@ -969,45 +1022,7 @@ impl Registry {
                     return Err(error);
                 }
             };
-            if let Some(receipt) = file.receipts.iter_mut().find(|receipt| {
-                receipt.execution_id == execution_id && receipt.sequence == sequence
-            }) {
-                receipt.result = result.clone();
-                receipt.pending = false;
-            }
-            let finishing = operation == "execution.finish";
-            if let Some(row) = file
-                .executions
-                .iter_mut()
-                .find(|row| row.execution_id == execution_id)
-            {
-                row.last_sequence = sequence;
-                row.status = if finishing { "terminal" } else { "running" }.to_owned();
-            }
-            if finishing {
-                retire_read_receipts(file, execution_id);
-                let prefix = format!("{execution_id}/child:");
-                let descendants: Vec<String> = file
-                    .executions
-                    .iter()
-                    .filter(|row| {
-                        row.execution_id.starts_with(&prefix)
-                            && row.session_id == session_id
-                            && row.status != "terminal"
-                    })
-                    .map(|row| row.execution_id.clone())
-                    .collect();
-                for descendant in descendants {
-                    if let Some(row) = file
-                        .executions
-                        .iter_mut()
-                        .find(|row| row.execution_id == descendant)
-                    {
-                        row.status = "terminal".to_owned();
-                    }
-                    retire_read_receipts(file, &descendant);
-                }
-            }
+            settle_receipt(file, execution_id, session_id, sequence, &operation, &result);
             Ok(result)
         })
     }
