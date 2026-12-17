@@ -187,6 +187,18 @@ fn message_content(
     allow_images: bool,
 ) -> Result<(String, Vec<ImageDataPart>), ApiError> {
     let param = format!("messages[{index}].content");
+    if message
+        .get("function_call")
+        .is_some_and(|call| !call.is_null())
+    {
+        return Err(ApiError::coded(
+            StatusCode::BAD_REQUEST,
+            "Function call history is unsupported",
+            "invalid_request_error",
+            "tool_history_unsupported",
+            Some(&format!("messages[{index}].function_call")),
+        ));
+    }
     if let Some(calls) = message.get("tool_calls")
         && !calls.is_null()
         && calls.as_array().is_none_or(|calls| !calls.is_empty())
@@ -317,15 +329,15 @@ pub(super) fn parse_messages(messages: &Value) -> Result<Parsed, ApiError> {
     // Merged user turns keep every image; the per-message caps re-check
     // on the merged turn (parameter points at the later source message).
     let mut merged: Vec<(&str, String, Vec<ImageDataPart>)> = Vec::new();
-    for (source_index, role, text, images) in &conversation {
+    for (source_index, role, text, images) in conversation {
         match merged.last_mut() {
-            Some((last, joined, joined_images)) if *last == *role => {
+            Some((last, joined, joined_images)) if *last == role => {
                 joined.push_str("\n\n");
-                joined.push_str(text);
-                joined_images.extend(images.iter().cloned());
+                joined.push_str(&text);
+                joined_images.extend(images);
                 let total: usize = joined_images.iter().map(|image| image.data.len()).sum();
                 if joined_images.len() > MAX_ATTACHMENTS {
-                    return Err(too_many_images(*source_index));
+                    return Err(too_many_images(source_index));
                 }
                 if total > MAX_ATTACHMENT_TOTAL_BYTES {
                     return Err(ApiError::coded(
@@ -340,34 +352,32 @@ pub(super) fn parse_messages(messages: &Value) -> Result<Parsed, ApiError> {
                     ));
                 }
             }
-            _ => merged.push((role, text.clone(), images.clone())),
+            _ => merged.push((role, text, images)),
         }
     }
     let (_, prompt, prompt_images) = merged.pop().expect("validated final user message");
-    let mut pairs = Vec::new();
-    let mut index = 0;
-    while index < merged.len() {
-        let (role, user, user_images) = &merged[index];
-        if *role != "user" {
+    let mut pairs = Vec::with_capacity(merged.len() / 2);
+    let mut history = merged.into_iter();
+    while let Some((role, user, user_images)) = history.next() {
+        if role != "user" {
             return Err(ApiError::invalid(
                 "Conversation history must start with a user message",
                 Some("messages"),
             ));
         }
-        let Some((assistant_role, assistant, _)) = merged.get(index + 1) else {
+        let Some((assistant_role, assistant, _)) = history.next() else {
             return Err(ApiError::invalid(
                 "Conversation history must pair every user message with an assistant reply, except the last message",
                 Some("messages"),
             ));
         };
-        if *assistant_role != "assistant" {
+        if assistant_role != "assistant" {
             return Err(ApiError::invalid(
                 "Conversation history must alternate user and assistant messages",
                 Some("messages"),
             ));
         }
-        pairs.push((user.clone(), user_images.clone(), assistant.clone()));
-        index += 2;
+        pairs.push((user, user_images, assistant));
     }
     Ok(Parsed {
         system: if system.is_empty() {
@@ -417,6 +427,17 @@ pub(super) fn validate_completion_options(
             Some("stream"),
         ));
     }
+    for name in ["functions", "function_call"] {
+        if body.get(name).is_some_and(|value| !value.is_null()) {
+            return Err(ApiError::coded(
+                StatusCode::BAD_REQUEST,
+                "Legacy function calling is unsupported",
+                "invalid_request_error",
+                "tools_unsupported",
+                Some(name),
+            ));
+        }
+    }
     let tools_present = body.get("tools").is_some_and(|tools| {
         !tools.is_null() && tools.as_array().is_none_or(|tools| !tools.is_empty())
     });
@@ -434,6 +455,7 @@ pub(super) fn validate_completion_options(
         ));
     }
     if let Some(n) = body.get("n")
+        && !n.is_null()
         && n.as_u64() != Some(1)
     {
         return Err(ApiError::coded(

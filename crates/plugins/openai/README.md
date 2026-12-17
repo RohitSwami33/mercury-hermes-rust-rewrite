@@ -10,6 +10,8 @@ The response header `X-Hermes-Session-Id` identifies the saved conversation. Ret
 
 Retries using only the idempotency key restore the original session model before validation. A changed prompt returns 409 without rewriting settings or history. Both continuation paths require gateway-issued ownership metadata. Native sessions labeled `api` and unmarked sessions from earlier development builds cannot be resumed through the adapter.
 
+Send each session and idempotency header at most once. Omit the session header to start a chat. An empty session header returns HTTP 400. The adapter accepts an omitted or null `n` as one completion. It rejects legacy `functions` and `function_call` requests and history before contacting the provider.
+
 System instructions become part of the stored prompt. User images must be supported base64 data URLs. The server uses profile generation settings and ignores client sampling overrides. This first implementation rejects streaming, tool history and client-supplied tools. It does not implement the Responses API.
 
 Run `cargo test --locked -p mercury-openai-plugin` for parsing and real HTTP integration tests with an isolated provider. Run `cargo test --locked -p mercury-gateway-core --lib capture_images_refuses_over_cap_sets` for attachment staging.

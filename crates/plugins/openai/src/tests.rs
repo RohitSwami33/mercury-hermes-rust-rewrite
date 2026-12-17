@@ -248,3 +248,18 @@ fn user_suffix_is_one_prompt_with_or_without_history() {
         assert_eq!(parsed.pairs.len(), usize::from(prior));
     }
 }
+
+#[test]
+fn routing_headers_must_be_unambiguous() {
+    let mut headers = HeaderMap::new();
+    assert!(continuation_session(&headers).unwrap().is_none());
+    headers.insert(SESSION_HEADER, header::HeaderValue::from_static(""));
+    assert!(continuation_session(&headers).is_err());
+    headers.clear();
+    for name in [SESSION_HEADER, "idempotency-key"] {
+        headers.append(name, header::HeaderValue::from_static("one"));
+        headers.append(name, header::HeaderValue::from_static("two"));
+    }
+    assert!(continuation_session(&headers).is_err());
+    assert!(completion_request_key(&headers).is_err());
+}

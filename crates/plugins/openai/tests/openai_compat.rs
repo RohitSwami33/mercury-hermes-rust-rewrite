@@ -244,6 +244,7 @@ async fn chat_completions_runs_one_unattended_turn_with_usage() {
         .json(&json!({
             "model": MODEL,
             "response_format": {"type":"text"},
+            "n": null,
             "messages": [
                 {"role": "system", "content": "system-sentinel"},
                 {"role": "user", "content": "first question"},
@@ -328,6 +329,21 @@ async fn chat_completions_rejects_bad_requests_without_calling_the_provider() {
     assert_eq!(body["error"]["code"], "invalid_json");
 
     let cases: Vec<(Value, reqwest::StatusCode, &str)> = vec![
+        (
+            json!({"functions":[{"name":"lookup"}],"messages":[{"role":"user","content":"hi"}]}),
+            reqwest::StatusCode::BAD_REQUEST,
+            "functions",
+        ),
+        (
+            json!({"function_call":"auto","messages":[{"role":"user","content":"hi"}]}),
+            reqwest::StatusCode::BAD_REQUEST,
+            "function_call",
+        ),
+        (
+            json!({"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","function_call":{"name":"lookup"}},{"role":"user","content":"next"}]}),
+            reqwest::StatusCode::BAD_REQUEST,
+            "messages[1].function_call",
+        ),
         (
             json!({"response_format":{"type":"json_schema"},"messages":[{"role":"user","content":"hi"}]}),
             reqwest::StatusCode::BAD_REQUEST,

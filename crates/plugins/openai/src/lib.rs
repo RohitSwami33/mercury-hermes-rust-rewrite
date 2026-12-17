@@ -158,19 +158,25 @@ async fn model_retrieve(
         .into_response()
     }
 }
+fn single_header<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+) -> Result<Option<&'a header::HeaderValue>, ApiError> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(ApiError::invalid("Duplicate request header", Some(name)));
+    }
+    Ok(first)
+}
+
 fn continuation_session(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
-    let Some(value) = headers.get(SESSION_HEADER) else {
+    let Some(value) = single_header(headers, SESSION_HEADER)? else {
         return Ok(None);
     };
-    let Some(id) = value
-        .to_str()
-        .ok()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    else {
-        return Ok(None);
-    };
-    if id.len() > 256
+    let id = value.to_str().ok().map(str::trim).unwrap_or("");
+    if id.is_empty()
+        || id.len() > 256
         || id.chars().any(|c| c.is_control() || c == '/' || c == '\\')
         || id == "."
         || id == ".."
@@ -225,7 +231,7 @@ fn completion_request_key(headers: &HeaderMap) -> Result<Option<String>, ApiErro
     // adapter session (deterministic request key) and settles under the
     // same submission id, so the admission layer replays the receipt
     // instead of running (and billing) the turn twice.
-    let idempotency_key = match headers.get("idempotency-key") {
+    let idempotency_key = match single_header(headers, "idempotency-key")? {
         None => None,
         Some(value) => {
             let key = value.to_str().ok().map(str::trim).unwrap_or("");
