@@ -501,7 +501,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn replacing_or_editing_the_verified_file_invalidates_the_handoff() {
+    fn editing_the_verified_file_invalidates_the_handoff() {
         let folder = tempfile::tempdir().unwrap();
         let (selected, path) = downloaded(folder.path(), b"original");
         let first = VerifiedInstaller::read(&path, &selected, MAX_DOWNLOAD).unwrap();
@@ -513,11 +513,45 @@ mod tests {
         std::fs::write(&path, b"replaced").unwrap();
         file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(100)).unwrap();
         assert!(!first.still_selected(&path));
-        std::fs::rename(&path, folder.path().join("old")).unwrap();
-        let new = std::fs::File::create(&path).unwrap();
-        new.set_len(8).unwrap();
-        new.set_modified(original_time).unwrap();
-        assert!(!first.still_selected(&path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_an_unchanged_installer_on_the_same_device_invalidates_the_handoff() {
+        use std::os::unix::fs::MetadataExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let (selected, path) = downloaded(folder.path(), b"original");
+        // Set whole seconds on both files even on filesystems with coarse timestamps.
+        let stamp = std::time::UNIX_EPOCH + Duration::from_secs(946_684_800);
+        let set_time = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+        };
+        set_time();
+        let checked = VerifiedInstaller::read(&path, &selected, MAX_DOWNLOAD).unwrap();
+        assert!(checked.still_selected(&path));
+
+        let old = folder.path().join("old");
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::write(&path, b"replaced").unwrap();
+        set_time();
+        let handle = checked.file.metadata().unwrap();
+        let replacement = std::fs::symlink_metadata(&path).unwrap();
+        for entry in [&handle, &replacement] {
+            assert!(entry.is_file());
+            assert_eq!(entry.len(), checked.initial.len());
+            assert_eq!(entry.modified().unwrap(), checked.initial.modified().unwrap());
+            assert_eq!(entry.dev(), checked.initial.dev());
+        }
+        assert_eq!(handle.ino(), checked.initial.ino());
+        assert_ne!(replacement.ino(), checked.initial.ino());
+        assert!(checked.still_selected(&old));
+        assert!(!checked.still_selected(&path));
     }
 
     #[test]
