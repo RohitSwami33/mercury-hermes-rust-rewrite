@@ -726,6 +726,25 @@ mod route_selection_tests {
     }
 
     #[test]
+    fn a_fallback_needs_audio_only_when_the_request_will_send_a_clip() {
+        use crate::settings::AudioInput::{Auto, Native, Text};
+        use serde_json::json;
+
+        let messages = [
+            json!({"role": "user", "content": [{"type": "text", "text": "Listen"}]}),
+            json!({"role": "user", "content": [{"type": "input_audio", "input_audio": {"format": "mp3", "data": "AAAA"}}]}),
+        ];
+        for (audio_input, expected) in [(Auto, true), (Native, true), (Text, false)] {
+            let provider = Provider::new_with_options(
+                Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() },
+                GenerationOptions { audio_input, ..Default::default() },
+            ).unwrap();
+            assert!(!sends_audio(&provider, &messages[..1]));
+            assert_eq!(sends_audio(&provider, &messages), expected);
+        }
+    }
+
+    #[test]
     fn fallback_options_keep_the_session_and_only_fill_native_routes_for_direct_providers() {
         let base = GenerationOptions {
             session_id: "ses_fallback".into(),

@@ -396,7 +396,10 @@ mod tests {
         let content = Attachment::user_content(dir.path(), "Listen", &[from_file.clone(), from_bytes]).unwrap();
         assert_eq!(content[1], json!({"type":"input_audio","input_audio":{"data":STANDARD.encode(wav(3, 8000)),"format":"wav"}}));
         assert_eq!(content[2]["input_audio"]["format"], "mp3");
-        assert!(anthropic_user_content(&content).is_err(), "Anthropic Messages takes no audio");
+        assert_eq!(
+            anthropic_user_content(&content).unwrap_err().to_string(),
+            "This model's API does not accept audio"
+        );
 
         // Damaged, compressed, empty and overlong clips are refused at capture and leave no blob.
         let saved = || fs::read_dir(dir.path().join("attachments")).unwrap().count();
@@ -412,6 +415,25 @@ mod tests {
         // Text that begins like an MP3 tag is still a text file.
         let notes = Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"ID3 tags are described below").unwrap();
         assert_eq!((notes.media_type.as_str(), notes.clip_seconds()), ("text/plain", None));
+        assert!(!notes.is_audio());
+        assert_eq!(notes.estimated_tokens(), 7);
+        // Neither valid UTF-8 with a NUL nor invalid UTF-8 without a NUL is a text fallback.
+        for binary in [b"ID3\0".as_slice(), b"ID3\xff"] {
+            assert_eq!(media_type(binary).unwrap_err().to_string(), "This MP3 file is damaged");
+        }
+    }
+
+    #[test]
+    fn omitting_a_clip_preserves_other_parts_and_clears_the_audio_requirement() {
+        let text = json!({"type": "text", "text": "Describe the recording"});
+        let clip = json!({"type": "input_audio", "input_audio": {"format": "mp3", "data": "AAAA"}});
+        let mut messages = [json!({"role": "user", "content": [text, clip]})];
+        assert!(has_audio(&messages[0]));
+        omit_audio(&mut messages, "text only");
+        assert!(!has_audio(&messages[0]));
+        assert_eq!(messages[0]["content"], json!([
+            text, {"type": "text", "text": "[audio omitted: text only]"}
+        ]));
     }
 
     #[test]

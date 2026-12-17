@@ -1006,6 +1006,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_audio_capabilities_override_a_catalog_default_and_survive_a_missing_value() {
+        let mut model = Model { supports_audio: Some(true), ..Default::default() };
+        let mut metadata = ModelMetadata::from(&model);
+        assert_eq!(metadata.supports_audio, Some(true));
+        metadata.merge(ModelMetadata { supports_audio: Some(false), ..Default::default() });
+        metadata.merge(ModelMetadata::default());
+        metadata.apply(&mut model);
+        assert_eq!(model.supports_audio, Some(false));
+    }
+
+    #[test]
     fn native_route_zdr_serialization_omits_only_true() {
         let route = NativeRoute { zdr: false, ..Default::default() };
         let value = serde_json::to_value(&route).unwrap();

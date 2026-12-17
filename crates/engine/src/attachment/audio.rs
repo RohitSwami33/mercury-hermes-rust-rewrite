@@ -70,8 +70,14 @@ fn wav_seconds(data: &[u8]) -> Result<u32> {
     bail!(DAMAGED)
 }
 
-/// One MPEG Layer III frame header: `(bytes in the frame, samples in the frame, sample rate, MPEG-1)`.
-fn frame(data: &[u8]) -> Option<(usize, u64, u64, bool)> {
+/// A valid frame always advances the decoder, even when the last frame is truncated.
+struct Frame {
+    bytes: std::num::NonZeroUsize,
+    samples: u64,
+    rate: u64,
+}
+
+fn frame(data: &[u8]) -> Option<Frame> {
     let header = data.get(..4)?;
     if header[0] != 0xff || header[1] & 0xe0 != 0xe0 || (header[1] >> 1) & 3 != 1 {
         return None;
@@ -94,7 +100,7 @@ fn frame(data: &[u8]) -> Option<(usize, u64, u64, bool)> {
     let samples: u64 = if first { 1152 } else { 576 };
     let padding = usize::from((header[2] >> 1) & 1);
     let bytes = samples as usize / 8 * bitrate / rate as usize + padding;
-    Some((bytes, samples, rate, first))
+    Some(Frame { bytes: std::num::NonZeroUsize::new(bytes)?, samples, rate })
 }
 
 /// Walk every frame: the playing time of a variable-bitrate file is not in its first header.
@@ -104,21 +110,22 @@ fn mp3_seconds(data: &[u8]) -> Result<u32> {
     if data.starts_with(b"ID3") {
         let tag = data.get(..10).filter(|tag| tag[6..].iter().all(|byte| byte & 0x80 == 0));
         let Some(tag) = tag else { bail!(DAMAGED) };
-        let size = tag[6..].iter().fold(0usize, |size, byte| size << 7 | usize::from(*byte));
+        // ID3 stores the size as four base-128 digits, most significant first.
+        let size = tag[6..].iter().fold(0usize, |size, byte| (size << 7) + usize::from(*byte));
         at = 10 + size + if tag[5] & 0x10 != 0 { 10 } else { 0 };
     }
     let audio = data.get(at..).unwrap_or_default();
-    let Some((_, _, rate, first)) = frame(audio) else { bail!(DAMAGED) };
-    let (mut read, mut samples) = (0, 0u64);
-    while let Some((bytes, count, frame_rate, frame_first)) = frame(&audio[read..]) {
-        ensure!(frame_rate == rate && frame_first == first, DAMAGED);
-        samples += count;
-        read = (read + bytes).min(audio.len());
+    let Some(Frame { rate, .. }) = frame(audio) else { bail!(DAMAGED) };
+    let (mut rest, mut samples) = (audio, 0u64);
+    while let Some(next) = frame(rest) {
+        // The three MPEG versions have disjoint sample rates.
+        ensure!(next.rate == rate, DAMAGED);
+        samples += next.samples;
+        rest = rest.get(next.bytes.get()..).unwrap_or_default();
     }
     // What follows the last frame is a trailing tag, or the file is not what its start claims.
-    let rest = &audio[read..];
     let tagged = [&b"TAG"[..], b"APETAGEX", b"LYRICSBEGIN"].iter().any(|tag| rest.starts_with(tag));
-    ensure!(rest.is_empty() || tagged || rest.len() * 10 <= audio.len(), DAMAGED);
+    ensure!(tagged || rest.len() * 10 <= audio.len(), DAMAGED);
     whole_seconds(samples, rate)
 }
 
@@ -192,6 +199,35 @@ mod tests {
         let mut endless = good;
         endless[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(refused(&endless), "This WAV file is damaged");
+    }
+
+    #[test]
+    fn layer_three_headers_determine_rate_padding_and_sample_count() {
+        for (version, encoding, bytes, samples, rate) in [
+            (0xfb, 0x90, 417, 1152, 44_100),
+            (0xfb, 0x96, 385, 1152, 48_000),
+            (0xf3, 0x84, 192, 576, 24_000),
+            (0xe3, 0x88, 576, 576, 8_000),
+        ] {
+            let header = frame(&[0xff, version, encoding, 0]).unwrap();
+            assert_eq!((header.bytes.get(), header.samples, header.rate), (bytes, samples, rate));
+        }
+        // Each invalid field must reject the frame independently.
+        for header in [
+            [0xfe, 0xfb, 0x90, 0], [0xff, 0x1b, 0x90, 0], [0xff, 0xfd, 0x90, 0],
+            [0xff, 0xeb, 0x90, 0], [0xff, 0xfb, 0x9c, 0], [0xff, 0xfb, 0xf0, 0],
+        ] {
+            assert!(frame(&header).is_none(), "{header:x?}");
+        }
+    }
+
+    #[test]
+    fn an_id3_tag_with_a_multibyte_size_and_footer_precedes_the_first_frame() {
+        let mut tagged = b"ID3\x04\0\x10\0\0\x01\x01".to_vec();
+        tagged.resize(10 + 129, 0);
+        tagged.extend(b"3DI\x04\0\x10\0\0\x01\x01");
+        tagged.extend(mp3(39));
+        assert_eq!(clip(&tagged).seconds, 2);
     }
 
     #[test]

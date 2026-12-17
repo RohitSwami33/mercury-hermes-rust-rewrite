@@ -536,6 +536,20 @@ mod tests {
     }
 
     #[test]
+    fn audio_context_counts_decoded_bytes_and_caps_long_recordings() {
+        let clip = |length| json!({
+            "type": "input_audio",
+            "input_audio": {"format": "mp3", "data": "A".repeat(length)}
+        });
+        assert_eq!(tokens(&clip(4)), 1);
+        // 400 base64 characters encode 300 bytes, or three audio tokens.
+        assert_eq!(tokens(&clip(400)), 3);
+        assert_eq!(tokens(&clip(1_600_400)), 12_000);
+        let text = json!({"type": "text", "text": "A".repeat(400)});
+        assert_eq!(tokens(&text), 105);
+    }
+
+    #[test]
     fn a_turn_counts_its_prompt_context_and_entries() {
         let mut sized = turn("12345678", "");
         sized.context = "abcd".into();
