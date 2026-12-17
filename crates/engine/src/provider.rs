@@ -34,6 +34,7 @@ const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
 mod checkpoints;
 pub(crate) use checkpoints::RefitRequired;
 mod inference;
+mod dialing;
 pub(crate) use responses_reasoning::clear_replay;
 mod responses_reasoning;
 
@@ -1729,7 +1730,7 @@ impl Provider {
         let builder = if config.kind == ProviderKind::CliProxyApi {
             cliproxyapi::direct_client(builder, &config.base_url, &endpoint)?
         } else {
-            builder
+            dialing::apply(builder, &endpoint)
         };
         let client = builder.build().map_err(|error| {
             if let Some(path) = ca_bundle.as_deref() {
