@@ -668,6 +668,10 @@ pub(crate) mod goal {
             }
             let unparked = json!({"goal":{"title":"x","status":"active","turns_used":0,"max_turns":0,"parked":null},"revision":"r","updated_at":1.0});
             assert!(!parse(&unparked).unwrap().goal.unwrap().parked);
+            for (raw, status) in [("active", Status::Active), ("paused", Status::Paused), ("done", Status::Done)] {
+                let row = json!({"goal":{"title":"x","status":raw,"turns_used":0,"max_turns":0},"revision":"r","updated_at":1.0});
+                assert_eq!(parse(&row).unwrap().goal.unwrap().status, status, "{raw}");
+            }
             // A shape the parser cannot trust reads as nothing at all.
             for broken in [
                 json!(null),
@@ -795,6 +799,10 @@ pub(crate) mod goal {
             assert!(state.wants_read(Some("chat-a"), 1));
             state.failed("again".into());
             assert!(state.wants_read(Some("chat-a"), 1), "the budget restarted");
+            // A plain loop has no goal to age out.
+            let plain = json!({"control":{"goal":null,"loop":null,"revision":"","updated_at":0.0}});
+            state.learn(&plain, "chat-a", 1, 0);
+            assert!(!state.wants_read(Some("chat-a"), 1), "no goal, no timer");
         }
 
         #[tokio::test]
@@ -845,13 +853,27 @@ pub(crate) mod goal {
             // Every hold at once is still a hold: a chain of conditions, not any one of them.
             let held = request("chat-a");
             app.chat.goal.pending = Some(held.clone());
-            app.chat.goal.reading = Some(held);
+            app.chat.goal.reading = Some(held.clone());
             assert!(!app.chat.goal.wants_read(Some("chat-b"), epoch + 1));
+            // One hold at a time: each condition alone keeps the timer from reading.
+            app.chat.goal.pending = Some(held.clone());
+            app.chat.goal.reading = None;
+            assert!(!app.chat.goal.wants_read(Some("chat-a"), epoch), "a dismissal in flight holds the timer");
+            app.chat.goal.pending = None;
+            assert!(!app.chat.goal.wants_read(Some("chat-a"), epoch + 1), "another generation holds nothing");
+            assert!(app.chat.goal.wants_read(Some("chat-a"), epoch));
+            app.chat.goal.reading = Some(held.clone());
+            assert!(!app.chat.goal.wants_read(Some("chat-a"), epoch), "a read in flight holds the timer");
             assert!(!app.chat.goal.may_read(true, true, false), "a read in flight holds the next one");
             app.chat.goal.pending = None;
             app.chat.goal.reading = None;
             assert!(app.chat.goal.may_read(true, true, false));
 
+            // A closed socket sends nothing: the read guard is a refusal, not a pass.
+            app.chat.goal.reading = None;
+            let _ = app.refresh_goal();
+            assert!(app.chat.goal.reading.is_none(), "a closed socket sends no read");
+            
             // Resetting and dropping the state cancel the work they own.
             let token = CancellationToken::new();
             app.chat.goal.pending = Some(Arc::new(Request {
