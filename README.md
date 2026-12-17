@@ -121,7 +121,7 @@ Desktop can connect to multiple gateways. Each gateway accepts its enrolled owne
 
 Mercury releases use the desktop launcher from the `mercury-cliproxyapi-launcher` crate. It registers the stock provider plugin with the engine and starts the Mercury desktop. The stock `mercury-gateway` and `mercury-desktop` crates build independently.
 
-Under **Providers → Custom Endpoints**, choose **Add CLIProxyAPI endpoint**. Enter the proxy URL and its client API key, then choose **Discover models**. The default URL is `http://127.0.0.1:8317/v1`. Mercury reads the proxy's public catalogs for context and output limits, image input, and supported reasoning levels. The model picker groups models by provider and uses the appropriate Chat Completions, Anthropic Messages, or Responses protocol.
+Under **Providers → Custom Endpoints**, choose **CLIProxyAPI** under **Add an endpoint**. Enter the proxy URL and its client API key, then choose **Test connection**. The default URL is `http://127.0.0.1:8317/v1`. Mercury reads the proxy's public catalogs for context and output limits, image input, and supported reasoning levels. The model picker groups models by provider and uses the appropriate Chat Completions, Anthropic Messages, or Responses protocol.
 
 Add a **Management key** to group models by the upstream providers that serve them. A shared model appears under each provider. The management pass reads credential listings, sampled model lists, and model definitions. Mercury falls back to public grouping if management is unavailable and stops checking a key after the proxy rejects it with HTTP 401.
 
@@ -200,7 +200,7 @@ Sign in to Cognition from CLIProxyAPI. On Windows, run the login command from yo
 .\cli-proxy-api.exe -config .\config.yaml -devin-login
 ```
 
-Start the proxy with the same config, then enter its URL and client API key in Mercury. Choose **Discover models** and select a `devin/...` model under **Devin**. CLIProxyAPI holds the Cognition login and sends requests through the Devin credentials configured in the proxy. Your Cognition plan governs model access and usage. Leave the billing gateway URL blank for a direct connection to CLIProxyAPI. Add a separate **Management key** to check account health and quota from local chat.
+Start the proxy with the same config, then enter its URL and client API key in Mercury. Choose **Test connection** and select a `devin/...` model under **Devin**. CLIProxyAPI holds the Cognition login and sends requests through the Devin credentials configured in the proxy. Your Cognition plan governs model access and usage. Leave the billing gateway URL blank for a direct connection to CLIProxyAPI. Add a separate **Management key** to check account health and quota from local chat.
 
 | Command | Result |
 | --- | --- |
