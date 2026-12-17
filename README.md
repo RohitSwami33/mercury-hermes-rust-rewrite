@@ -81,6 +81,18 @@ Follow the [platform build instructions](docs/configuration-reference.md#build-f
 
 This is an independent community project, not an official Nous Research release. [Hermes Agent](https://github.com/NousResearch/hermes-agent) · [Upstream PR](https://github.com/NousResearch/hermes-agent/pull/159125)
 
+## How close is Mercury to Hermes parity?
+
+Mercury covers everyday Hermes Desktop workflows, but it isn’t a 1:1 replacement for every integration or gateway client.
+
+- **Core desktop workflows:** Streaming chats, attachments, tool approvals, subagents, skills and MCP, scheduled routines, and webhooks.
+- **History:** Import individual Hermes chats into independent copies. The desktop importer doesn’t bring over attachments, profile settings, or sign-ins. [Switching guide](docs/switch-from-hermes.md)
+- **Messaging:** Discord, Telegram, Slack, and WhatsApp are bundled. Feishu/Lark, Weixin, and QQ Bot have catalog entries but no bundled Mercury transport. [Messaging scope](FEATURE_PARITY.md#messaging-scope)
+- **Plugins:** Compatible Hermes plugins can register tools, hooks, and commands. Plugins that rely on unavailable private Hermes modules or desktop extensions for docked panes, themes, the command palette, or the composer won’t work as-is. [Plugin compatibility](docs/configuration-reference.md#python-plugins)
+- **Gateway:** Mercury has its own native gateway. Clients built for the stock Hermes gateway should check the methods they use rather than assume they all match. [Gateway method comparison](FEATURE_PARITY.md#gateway-contract-inventory)
+
+See the [full feature matrix](FEATURE_PARITY.md) for the workflow-by-workflow comparison.
+
 ## License
 
 MIT; see [LICENSE](LICENSE). The app is derived from Hermes Agent by Nous Research, also MIT. Its notice is in [LICENSE-UPSTREAM-AGENT](LICENSE-UPSTREAM-AGENT). Official binaries embed MPL-2.0 Reliquary; see [RELIQUARY-NOTICE](RELIQUARY-NOTICE) for the pinned source and license. The Hermes name, wordmark and icon belong to Nous Research.
