@@ -33,3 +33,23 @@ fn stock_refresh_keeps_the_live_suffix_and_continues_after_a_correction() {
         assert!(separate.turns[0].entries.is_empty());
     });
 }
+
+#[test]
+fn streamed_output_after_a_hidden_prompt_lands_on_the_heartbeat_turn_not_the_answer() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let heartbeat = "[Heartbeat] Check the queue.";
+        let history = remote::history(&json!({"running": true, "messages": [
+            {"role": "user", "text": "compare the two options"},
+            {"role": "assistant", "text": "ORIGINAL ANSWER"},
+            {"role": "user", "text": heartbeat, "display_kind": "hidden"}
+        ], "inflight": {"user": heartbeat, "display_kind": "hidden", "assistant": ""}})).unwrap();
+        app.accept_snapshot(history);
+        let _ = app.gateway_update(remote::Update::Deltas(vec![json!({"payload": {"offset": 0, "text": "Checking the queue."}})]));
+        assert_eq!(app.history.turns.len(), 2, "the heartbeat keeps its own turn");
+        assert_eq!(app.history.turns[0].status, mercury_engine::Status::Complete, "the answer keeps its status");
+        assert!(app.history.turns[0].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "ORIGINAL ANSWER")), "the answer keeps its text");
+        assert!(app.history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "Checking the queue.")), "the streamed output landed on the heartbeat turn");
+        assert!(!app.history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::User { .. })), "no phantom user message");
+    });
+}

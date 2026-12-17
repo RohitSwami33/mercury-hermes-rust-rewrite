@@ -132,6 +132,64 @@ fn stock_continuations_keep_one_visible_reply_and_preserve_a_real_stop() {
 }
 
 #[test]
+fn a_hidden_prompt_starts_its_own_turn_unless_it_nudges_or_continues_a_stop() {
+    assert!(starts_hidden_turn("[Heartbeat] check the queue", false), "a heartbeat after a live reply opens its own turn");
+    assert!(!starts_hidden_turn("[Heartbeat] check the queue", true), "a heartbeat behind a stopped reply continues it");
+    assert!(!starts_hidden_turn("[System: the reply was cut off; continue.]", false), "a recovery nudge never opens a boundary");
+    assert!(!starts_hidden_turn("   [System: continue.]", true), "leading space still marks a nudge");
+    assert!(starts_hidden_turn("  [Heartbeat]", false), "leading space does not make a heartbeat a nudge");
+}
+
+#[test]
+fn a_hidden_heartbeat_after_a_completed_answer_keeps_the_answer_on_its_own_turn() {
+    let heartbeat = "[Heartbeat] Check the queue.";
+    let snap = json!({"running": true, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER", "display_metadata": {"submission_id": "a1"}},
+        {"role": "user", "text": heartbeat, "display_kind": "hidden", "display_metadata": {"submission_id": "h1"}}
+    ], "inflight": {"user": heartbeat, "display_kind": "hidden", "assistant": "", "display_metadata": {"submission_id": "h1"}}});
+    let history = history(&snap).unwrap();
+    assert_eq!(history.turns.len(), 2, "the heartbeat is its own turn, not appended to the answer");
+    assert_eq!(history.turns[0].prompt, "compare the two options");
+    assert_eq!(history.turns[0].status, Status::Complete, "the earlier answer keeps its status");
+    assert!(history.turns[0].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "ORIGINAL ANSWER")), "the earlier answer keeps its text");
+    assert_eq!(history.turns[1].prompt, "", "the hidden prompt stays private");
+    assert!(!history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::User { .. })), "no phantom user message");
+    assert_eq!(history.turns[1].status, Status::Running, "the running flag lands on the heartbeat, not the answer");
+}
+
+#[test]
+fn a_recovery_nudge_after_a_hidden_prompt_keeps_the_boundary_without_a_user_row() {
+    let snap = json!({"running": false, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER"},
+        {"role": "user", "text": "[Heartbeat] Check the queue.", "display_kind": "hidden"},
+        {"role": "user", "text": "[System: the reply was cut off; continue.]", "display_kind": "hidden"},
+        {"role": "assistant", "text": "LATER REPLY"}
+    ]});
+    let history = history(&snap).unwrap();
+    assert_eq!(history.turns.len(), 2, "the heartbeat opens one turn; the nudge opens none");
+    assert_eq!(history.turns[1].prompt, "", "the heartbeat prompt stays private");
+    assert!(history.turns.iter().flat_map(|turn| &turn.entries).all(|entry| !matches!(entry, Entry::User { .. })), "no phantom user message");
+    assert!(history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "LATER REPLY")), "the heartbeat's reply groups into its turn");
+}
+
+#[test]
+fn a_completed_heartbeat_keeps_the_older_reply_complete_and_rebuilds_once() {
+    let snap = json!({"running": false, "latest_outcome": {"status": "complete"}, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER"},
+        {"role": "user", "text": "[Heartbeat] Check the queue.", "display_kind": "hidden"},
+        {"role": "assistant", "text": "LATER REPLY"}
+    ]});
+    let first = history(&snap).unwrap();
+    assert_eq!(first, history(&snap).unwrap(), "a refresh rebuilds the same transcript; the new output appears once");
+    assert_eq!(first.turns.len(), 2);
+    assert_eq!(first.turns[0].status, Status::Complete, "the older reply stays complete");
+    assert_eq!(first.turns[1].status, Status::Complete, "the heartbeat's outcome lands on its own turn");
+}
+
+#[test]
 fn a_stored_session_without_a_title_reads_as_the_composer_placeholder() {
     let root = tempfile::tempdir().unwrap();
     let title = |row: Value| remote_summary(root.path(), "view", &row).unwrap().title;

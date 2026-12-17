@@ -1104,6 +1104,15 @@ pub(super) fn scoped_sessions(sessions: Vec<mercury_library::SessionSummary>, sc
 
 mod inflight;
 
+/// Whether a stored row that draws nothing starts a turn of its own. A hidden prompt (a heartbeat,
+/// a muted notice's wake, a goal control, a widget intent) is its own admitted turn, so the reply
+/// before it never folds into the work that follows. A `[System:` recovery nudge, and a prompt that
+/// continues a stopped reply, go on with the turn they are in: neither starts a boundary. Mirrors
+/// the upstream desktop's hidden-turn.ts.
+fn starts_hidden_turn(text: &str, stopped: bool) -> bool {
+    !text.trim_start().starts_with("[System:") && !stopped
+}
+
 pub(super) fn history(snapshot: &Value) -> Result<History, String> {
     if let Some(native) = snapshot.get("native_history") {
         return serde_json::from_value(native.clone())
@@ -1125,6 +1134,9 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
             .or_else(|| row["content"].as_str())
             .unwrap_or_default()
             .to_owned();
+        // A reply that was interrupted and nothing continued is stopped: a hidden prompt behind it
+        // goes on with that turn instead of opening one of its own.
+        let stopped = history.turns.last().is_some_and(|turn| turn.status == Status::Interrupted);
         match row["role"].as_str() {
             Some("user") if !hidden && saved_prompt.is_some_and(|prompt| index > prompt) => {
                 if let Some(turn) = history.turns.last_mut() { turn.entries.push(Entry::User { text }); }
@@ -1138,6 +1150,21 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
                 entries: vec![],
                 status: Status::Complete,
             }),
+            // A hidden prompt (a heartbeat, a muted notice's wake, a goal control) draws no row, so
+            // it keeps its own turn: a private prompt and no user entry. That keeps the reply before
+            // it from folding into the work that follows. A recovery nudge and a prompt continuing a
+            // stopped reply fall through and go on with the turn they are in.
+            Some("user") if hidden && starts_hidden_turn(&text, stopped) => {
+                history.turns.push(Turn {
+                    message_times: vec![],
+                    context: String::new(),
+                    attachments: vec![],
+                    prompt: String::new(),
+                    model: row["model"].as_str().unwrap_or(model).into(),
+                    entries: vec![],
+                    status: Status::Complete,
+                });
+            }
             Some("assistant") => {
                 if let Some(turn) = history.turns.last_mut() {
                     let metadata = &row["display_metadata"];
