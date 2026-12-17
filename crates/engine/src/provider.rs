@@ -34,6 +34,7 @@ const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
 mod checkpoints;
 pub(crate) use checkpoints::RefitRequired;
 mod inference;
+mod limits;
 pub(crate) use responses_reasoning::clear_replay;
 mod responses_reasoning;
 
@@ -1248,14 +1249,22 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
                 "invalid access token", "access token expired"].iter().any(|text| normalized.contains(text))) {
         return Authentication;
     }
-    // A body larger than the provider accepts is an overflow, so compaction can trigger.
-    if status == Some(413)
-        || has_code(&["request_too_large", "payload_too_large", "content_too_large"]) {
+    // A refused request body names the limit it enforced: a byte or token cap compacts, while
+    // a quota behind the same status only needs a wait.
+    if let Some(limit) = limits::refused(status, message) {
+        return if limit == limits::Limit::Throttle { RateLimit } else { Overflow };
+    }
+    if has_code(&["request_too_large", "payload_too_large", "content_too_large"]) {
         return Overflow;
     }
     if has_code(&["context_length_exceeded", "context_window_exceeded", "model_context_window_exceeded", "prompt_too_long", "max_tokens_exceeded"])
         || crate::context::is_overflow(&anyhow!("{message}"))
     {
+        return Overflow;
+    }
+    // A proxy that re-wraps the body cap without a status leaves nothing else to recognize it,
+    // and compaction is the only recovery that changes what is sent.
+    if status.is_none() && limits::byte_cap(message) {
         return Overflow;
     }
     if has_code(&[
