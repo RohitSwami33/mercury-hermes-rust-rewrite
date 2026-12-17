@@ -1790,10 +1790,10 @@ impl Mercury {
         else {
             return Task::none();
         };
-        if !self.chat.ready
-            || !connection.is_open()
-            || connection.is_stock()
-            || self.chat.goal.reading.is_some()
+        if !self
+            .chat
+            .goal
+            .may_read(self.chat.ready, connection.is_open(), connection.is_stock())
         {
             return Task::none();
         }
@@ -1827,19 +1827,10 @@ impl Mercury {
         else {
             return Task::none();
         };
-        if !self.chat.ready
-            || !self
-                .chat
-                .goal
-                .can_dismiss(Some(&sid), self.run_id, now, self.running)
-        {
-            return Task::none();
-        }
         let Some(revision) = self
             .chat
             .goal
-            .fresh(Some(&sid), self.run_id, now)
-            .map(|snapshot| snapshot.revision.clone())
+            .dismissal(&sid, self.run_id, now, self.running, self.chat.ready)
         else {
             return Task::none();
         };

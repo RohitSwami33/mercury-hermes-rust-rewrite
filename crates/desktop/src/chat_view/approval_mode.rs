@@ -571,6 +571,29 @@ pub(crate) mod goal {
             self.wants_read(sid, epoch) && self.fresh(sid, epoch, now_ms).is_none()
         }
 
+        /// Whether a control read may go out now: an attached session on an open native socket,
+        /// with none already in flight.
+        pub(crate) fn may_read(&self, ready: bool, open: bool, stock: bool) -> bool {
+            ready && open && !stock && self.reading.is_none()
+        }
+
+        /// The revision a dismissal would send, when one is allowed: the session is attached and a
+        /// fresh snapshot of this chat says the goal is idle.
+        pub(crate) fn dismissal(
+            &self,
+            sid: &str,
+            epoch: u64,
+            now_ms: u64,
+            busy: bool,
+            ready: bool,
+        ) -> Option<String> {
+            if !ready || !self.can_dismiss(Some(sid), epoch, now_ms, busy) {
+                return None;
+            }
+            self.fresh(Some(sid), epoch, now_ms)
+                .map(|snapshot| snapshot.revision.clone())
+        }
+
         pub(crate) fn learn(&mut self, value: &Value, sid: &str, epoch: u64, now_ms: u64) {
             match parse(&value["control"]) {
                 Some(snapshot) => {
@@ -713,6 +736,46 @@ pub(crate) mod goal {
             assert_eq!(row(Status::Active, 93.0 * 3600.0, true).unwrap(), "Goal active · 3/20");
         }
 
+        #[tokio::test]
+        async fn only_the_control_update_event_reaches_the_goal() {
+            if !in_isolated_profile() {
+                return;
+            }
+            let (mut app, _) = crate::chat_view::goal_test_app();
+            app.chat.sid = Some("chat-a".into());
+            app.chat.ready = true;
+            let epoch = app.run_id;
+            app.chat.goal.learn(&control("paused", 1.0, "rev-1"), "chat-a", epoch, 0);
+            // Any other event kind is left to the transcript dispatch.
+            app.accept_other_event(&json!({"type":"message.delta","payload":control("active", 2.0, "rev-2")}));
+            assert_eq!(app.chat.goal.current(Some("chat-a"), epoch).unwrap().revision, "rev-1");
+            // The owner's control update replaces the shown snapshot.
+            app.accept_other_event(&json!({"type":"session.control.update","payload":control("active", 2.0, "rev-2")}));
+            assert_eq!(app.chat.goal.current(Some("chat-a"), epoch).unwrap().revision, "rev-2");
+        }
+
+        #[test]
+        fn a_read_needs_an_attached_session_on_an_open_native_socket() {
+            let state = State::default();
+            assert!(state.may_read(true, true, false));
+            for (ready, open, stock) in [(false, true, false), (true, false, false), (true, true, true)] {
+                assert!(!state.may_read(ready, open, stock), "ready={ready} open={open} stock={stock}");
+            }
+        }
+
+        #[test]
+        fn a_dismissal_is_offered_only_for_a_fresh_idle_goal_of_an_attached_session() {
+            let now = 10 * HOUR;
+            let mut state = State::default();
+            assert_eq!(state.dismissal("chat-a", 1, now, false, true), None, "nothing read yet");
+            state.learn(&control("paused", 1.0, "rev-1"), "chat-a", 1, now);
+            assert_eq!(state.dismissal("chat-a", 1, now, false, true).as_deref(), Some("rev-1"));
+            assert_eq!(state.dismissal("chat-a", 1, now, false, false), None, "no attached session");
+            assert_eq!(state.dismissal("chat-a", 1, now, true, true), None, "a turn is running");
+            assert_eq!(state.dismissal("chat-b", 1, now, false, true), None, "another chat");
+            assert_eq!(state.dismissal("chat-a", 1, now + FRESH_FOR_MS + 1, false, true), None, "stale evidence");
+        }
+
         #[test]
         fn retries_are_bounded_and_belong_to_one_chat() {
             let mut state = State::default();
@@ -778,6 +841,52 @@ pub(crate) mod goal {
             assert!(!app.chat.goal.wants_read(Some("chat-b"), epoch));
             let _ = app.finish_goal(Reply { request: stale, op: Op::Read, result: Ok(control("paused", 1.0, "rev-2")) });
             assert!(!app.chat.goal.can_dismiss(Some("chat-b"), epoch, now, false), "the old chat's reply cannot enable the new one");
+
+            // Every hold at once is still a hold: a chain of conditions, not any one of them.
+            let held = request("chat-a");
+            app.chat.goal.pending = Some(held.clone());
+            app.chat.goal.reading = Some(held);
+            assert!(!app.chat.goal.wants_read(Some("chat-b"), epoch + 1));
+            assert!(!app.chat.goal.may_read(true, true, false), "a read in flight holds the next one");
+            app.chat.goal.pending = None;
+            app.chat.goal.reading = None;
+            assert!(app.chat.goal.may_read(true, true, false));
+
+            // Resetting and dropping the state cancel the work they own.
+            let token = CancellationToken::new();
+            app.chat.goal.pending = Some(Arc::new(Request {
+                connection: connection.clone(),
+                epoch,
+                sid: "chat-a".into(),
+                revision: String::new(),
+                cancel: token.clone(),
+            }));
+            app.chat.goal.reset();
+            assert!(token.is_cancelled(), "a reset cancels its request");
+            let token = CancellationToken::new();
+            app.chat.goal.pending = Some(Arc::new(Request {
+                connection,
+                epoch,
+                sid: "chat-a".into(),
+                revision: String::new(),
+                cancel: token.clone(),
+            }));
+            drop(std::mem::take(&mut app.chat.goal));
+            assert!(token.is_cancelled(), "dropping the state cancels its request");
+        }
+
+        #[tokio::test]
+        async fn a_subagent_progress_event_still_reaches_the_transcript_dispatch() {
+            if !in_isolated_profile() {
+                return;
+            }
+            let (mut app, _) = crate::chat_view::goal_test_app();
+            let epoch = app.run_id;
+            let _ = app.update_inner(crate::Message::Gateway(epoch, remote::Update::Event(json!({
+                "type": "subagent.progress",
+                "payload": {"id":"child","delegation_id":"delegate","goal":"Subtask","status":"running","task_index":0,"task_count":1}
+            }))));
+            assert_eq!(app.subagents.len(), 1, "the dispatch arm next to the goal's event still runs");
         }
 
         #[test]
@@ -814,6 +923,10 @@ pub(crate) mod goal {
             let now = 10 * HOUR;
             app.chat.goal.learn(&control("active", 0.0, "rev-1"), "chat-a", epoch, now);
             assert!(app.chat.goal.current(Some("chat-a"), epoch).is_some());
+            // A snapshot of another chat, another generation or no chat is not shown.
+            assert!(app.chat.goal.current(Some("chat-b"), epoch).is_none());
+            assert!(app.chat.goal.current(None, epoch).is_none());
+            assert!(app.chat.goal.current(Some("chat-a"), epoch + 1).is_none());
             assert!(!app.chat.goal.can_dismiss(Some("chat-a"), epoch, now, false), "a goal that never ran is not idle");
 
             app.chat.goal.learn(&control("paused", 1.0, "rev-1"), "chat-a", epoch, now);
