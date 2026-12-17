@@ -1556,9 +1556,11 @@ async fn a_prune_stops_when_the_catalog_cannot_be_read() {
     assert_eq!(pruned.deleted, closed[..1]);
 
     // The catalog lock cannot be opened: whether a chat is still eligible is unknown.
+    // Opening the lock creates it, so a reader this test does not wait for can put the file back.
     let catalog_lock = dir.path().join("library.lock");
-    std::fs::remove_file(&catalog_lock).unwrap();
-    std::fs::create_dir(&catalog_lock).unwrap();
+    while std::fs::create_dir(&catalog_lock).is_err() {
+        std::fs::remove_file(&catalog_lock).unwrap();
+    }
     let stopped = shared.prune_each(&closed[1..], PruneMode::Named, &local).await.map(|_| ()).unwrap_err().value();
     assert_eq!(stopped["data"]["prune"], json!({
         "deleted":0,"deleted_ids":[],"skipped_ids":[],"failed_id":closed[1],"left_archived":false,"not_attempted":1,
