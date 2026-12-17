@@ -1096,7 +1096,7 @@ fn enrolled_library(sandbox: &TempDir, provider: &Provider) -> mercury_library::
     let profile = library.create_profile("retention").unwrap();
     let library = Library::open(&profile.path).unwrap();
     let home = library.root();
-    ProfileSettings::update(home, json!({"memory_provider":"reliquary"}).as_object().unwrap()).unwrap();
+    ProfileSettings::update(&library, json!({"memory_provider":"reliquary"}).as_object().unwrap()).unwrap();
     let vault = EndpointStore::open(&home.join("providers")).unwrap();
     let route = |name: &str, embedding| {
         let endpoint = vault.save(Some(name), name, &Config {
@@ -1420,14 +1420,14 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
 
     // Keep this fixture on the explicitly selected Direct path for Memory, Archive and Echo.
     let disabled = json!({"memory_provider":"off","memory_context_enabled":false});
-    ProfileSettings::update(library.root(), disabled.as_object().unwrap()).unwrap();
+    ProfileSettings::update(&library, disabled.as_object().unwrap()).unwrap();
     let gateway = PortableGateway::start(&binary, library.root(), &provider.config()).await;
     assert_eq!(gateway.reconcile_memory().await["enrolled"], false);
     let store = profiles.root().join("plugin-data").join("reliquary_store");
     let state = store.join("work");
     let select = |provider: &str| {
         let settings = json!({"memory_provider":provider, "approval_mode":"manual"});
-        ProfileSettings::update(library.root(), settings.as_object().unwrap()).unwrap();
+        ProfileSettings::update(&library, settings.as_object().unwrap()).unwrap();
     };
     // Automatic keeps an unenrolled profile on its Markdown notes and creates nothing.
     select("auto");
@@ -1605,7 +1605,7 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     let read_related = || -> Value { saved_json(&related_record) };
     let set_provider = |name: &str| {
         let settings = json!({"memory_provider": name});
-        ProfileSettings::update(library.root(), settings.as_object().unwrap()).unwrap();
+        ProfileSettings::update(&library, settings.as_object().unwrap()).unwrap();
     };
     provider.memory_requests.store(0, Ordering::Relaxed);
     next.ok("prompt.submit", json!({"session_id":related_id,"submission_id":"ordinary","text":CONTEXT_PROBE})).await;
@@ -3763,8 +3763,8 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
     let sandbox = TempDir::new().unwrap();
     let profiles = Library::open(sandbox.path().join("data")).unwrap();
     let home = profiles.create_profile("work").unwrap().path;
-    let older_chat = Library::open(&home)
-        .unwrap()
+    let library = Library::open(&home).unwrap();
+    let older_chat = library
         .create_session(None, Some("Chat before enrollment"))
         .unwrap();
     let fixture_phy = fixture.map(|fixture| {
@@ -3797,7 +3797,7 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
         "memory_provider":"reliquary","memory_ego_enabled":true,"timezone":"UTC",
         "mcp_tools":false,"clock_tools":false,"terminal_tools":false,"file_tools":false,"skill_tools":false,
     });
-    ProfileSettings::update(&home, options.as_object().unwrap()).unwrap();
+    ProfileSettings::update(&library, options.as_object().unwrap()).unwrap();
     fs::write(home.join("SOUL.md"), "Host fallback sentinel.").unwrap();
     fs::create_dir_all(home.join("memories")).unwrap();
     fs::write(home.join("memories/MEMORY.md"), "Built-in MEMORY sentinel.").unwrap();
@@ -3914,7 +3914,7 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
     let refreshed = requests.lock().unwrap().last().unwrap().clone();
     assert_eq!(refreshed["messages"][0]["content"].as_str().unwrap().matches(draft).count(), 1);
 
-    ProfileSettings::update(&home, json!({"memory_ego_enabled":false}).as_object().unwrap()).unwrap();
+    ProfileSettings::update(&library, json!({"memory_ego_enabled":false}).as_object().unwrap()).unwrap();
     chat.ok("prompt.submit", json!({
         "session_id":sid,"submission_id":"ego-revoke-identity","text":"Continue with the local persona.",
     })).await;
@@ -3925,7 +3925,7 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
     assert!(revoked_prompt.contains("Host fallback sentinel."));
     assert!(!revoked_prompt.contains(draft));
     assert_eq!(revoked["tools"], refreshed["tools"]);
-    ProfileSettings::update(&home, json!({"memory_ego_enabled":true}).as_object().unwrap()).unwrap();
+    ProfileSettings::update(&library, json!({"memory_ego_enabled":true}).as_object().unwrap()).unwrap();
 
     chat.ok("session.resume", json!({"session_id":older_chat.id})).await;
     chat.ok("prompt.submit", json!({

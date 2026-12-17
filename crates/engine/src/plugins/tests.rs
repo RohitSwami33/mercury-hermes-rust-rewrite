@@ -310,7 +310,7 @@ fn stock_desktop_plugins_install_as_pages_or_say_what_mercury_cannot_show() {
     let profile = dir.path().join("profile");
     fs::create_dir(&profile).unwrap();
     let review = |name: &str, source: &Path| {
-        review_catalog_checkout(profile.canonicalize().unwrap(), CatalogEntry {
+        review_catalog_checkout(profile.canonicalize().unwrap(), None, CatalogEntry {
             name: name.to_owned(), repo: "https://example.test/fixtures/plugins".into(),
             sha: "a".repeat(40), ..Default::default()
         }, source)

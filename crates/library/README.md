@@ -53,7 +53,11 @@ The report is read-only. It counts regular `web-` files strictly older than seve
 
 Webhook subscriptions live per profile in `webhooks.json` (`Library::webhooks`, `create_webhook`, `rotate_webhook_secret`, `set_webhook_enabled`, `delete_webhook`). Each route pins a `SignatureScheme` (`generic` timestamped V2 / Standard Webhooks by default, or `github`, `gitlab`, `linear`), optional declarative `filters`, and optional entity `coalesce` settings. Obsolete body-only generic V1 signatures are rejected.
 
-Every named profile records a random id in `mercury-profile-identity.json`, minted the first time anything opens a profile that predates the record. Loading `SOUL.md` for editing and saving it or a plugin's settings run under the profile mutation lock, the same lock creation, rename, deletion and import take. A save refuses a home that no longer exists or records another id and asks the user to reopen the profile. Creation and import record a fresh id. Opening a retired home is refused.
+Every named profile records a random id in `mercury-profile-identity.json`. Opening an older profile creates its first id. Creating or importing a profile always assigns a fresh id.
+
+Keep the opened `Library` when queuing a settings edit, plugin operation or catalog refresh. A path alone cannot identify the owner of a reused name. The engine's [profile write guard](../engine/src/profile_home.rs) checks the original id under the same registry lock used for creation, rename, deletion and import. The lock covers the local edit, including directory creation. Editing `SOUL.md` and saving plugin configuration use the same registry lock. If the profile is gone, has a different id or is being deleted, reopen the intended profile before retrying.
+
+Catalog requests and dependency downloads run outside the registry lock. The installer stages downloads outside the profile and checks the handle again before publishing. A late refresh cannot write a catalog or a success or failure status into a retired home or its replacement. Browser sign-in and background token refresh also recheck the profile before saving. Plugin startup checks the same identity before opening an installation lock or writing host files.
 
 Named profile exports and imports omit the stock dashboard migration record and its backup directory at the profile root. Those files describe the source machine and can contain its launch environment. Files with the same names inside a project remain portable.
 
@@ -129,6 +133,12 @@ The gateway uses `Library::branch_session_keyed(source_id, title, count, request
 `Library::move_session(id, project)` moves a stored conversation into another project, or out of every project with `None`. Only the catalog's project reference changes: the conversation directory, transcript, attachments, title, creation and activity times and branch lineage stay as they were, so a moved chat keeps its own files and its place in the sidebar. `workspace_for_session(id)` answers the destination project's folder afterwards, so a closed chat runs in that workspace and reads its project instruction files when it is opened again. A bot chat belongs to its roster and is refused, as is a destination the catalog does not have.
 
 ## Roster transcripts
+
+New bots get a profile ID before they appear in the roster. When opening a session for an older bot, `Library::bot_session_profile` checks its roster entry, directory and any recorded ownership before adding a missing ID. A legacy roster with no owner and no marker can start plugins. Removing that bot still retains the directory. Only a marker that matches the recorded owner permits deletion.
+
+For a bot inside a named profile, plugin, roster and settings writes lock the outer registry before the bot registry. A parent rename waits for local writes to finish. Opening a missing bot cannot recreate its parent. Restoring a parent archive replaces existing nested profile IDs before publication, so a writer from before the restore must reopen the bot.
+
+Once the roster records a pending bot deletion, Mercury refuses new opens and writes for that bot even if its directory is still present. Retry deletion from the Bots page to finish cleanup.
 
 Creating a named profile reports an occupied name when another profile owns the destination. A storage failure such as denied write access includes the operating system error.
 

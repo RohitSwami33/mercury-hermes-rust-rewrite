@@ -711,7 +711,7 @@ impl Shared {
             }
             let tools = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                plugins::probe_http_connector(&root, &plugin.name, &slug),
+                plugins::probe_http_connector(&self.library, &plugin.name, &slug),
             ).await;
             return match tools {
                 Ok(Ok(tools)) => Ok(connector_live_tools(&slug, &seed, tools, false)),
@@ -801,12 +801,13 @@ impl Shared {
         let load_failed = StdArc::new(AtomicBool::new(false));
         let next = blocking({
             let root = root.clone();
+            let profile = self.library.clone();
             let url = url.clone();
             let applied = applied.clone();
             let include_refused = include_refused.clone();
             let load_failed = load_failed.clone();
             move || {
-                let settings = ProfileSettings::transact(&root, |previous| {
+                let settings = ProfileSettings::transact(&profile, |previous| {
                     // Re-read the endpoint inside the settings lock: the
                     // URL read above can be stale by the time the lock is
                     // taken, and keying the revision check or the filter

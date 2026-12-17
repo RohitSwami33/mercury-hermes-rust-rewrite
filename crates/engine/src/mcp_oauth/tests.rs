@@ -8,7 +8,7 @@ async fn mcp_oauth_requests_identify_mercury_and_refuse_redirects() {
 use axum::{Json, Router, extract::Query, routing::{get, post}};
 
 async fn token(data: &Path, server: &str) -> Result<Option<String>> {
-    Ok(authorization(data, server).await?.map(|grant| grant.bearer))
+    Ok(authorization(data, data, server).await?.map(|grant| grant.bearer))
 }
 #[tokio::test]
 async fn discovers_registers_signs_in_and_refreshes() {
@@ -33,20 +33,37 @@ async fn discovers_registers_signs_in_and_refreshes() {
         let callback = format!("{}?code=abc&state={}", q("redirect_uri"), q("state"));
         std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); let _ = reqwest::blocking_get(&callback); });
     };
-    sign_in(data.path(), "srv", &format!("{base}/mcp"), open).await.unwrap();
+    sign_in(data.path(), data.path(), "srv", &format!("{base}/mcp"), open).await.unwrap();
     let path = token_path(data.path(), "srv");
     let original: Value = serde_json::from_str(&crate::secret::unseal(&std::fs::read_to_string(&path).unwrap()).unwrap()).unwrap();
-    let grant = authorization(data.path(), "srv").await.unwrap().unwrap();
+    let grant = authorization(data.path(), data.path(), "srv").await.unwrap().unwrap();
     assert_eq!(grant.bearer, "fresh", "an expired token is refreshed");
     let refreshed: Value = serde_json::from_str(&crate::secret::unseal(&std::fs::read_to_string(&path).unwrap()).unwrap()).unwrap();
     assert_eq!(original["authorization_id"], refreshed["authorization_id"]);
     assert!(current_authorization(data.path(), "srv").unwrap().is_some_and(|current| current == grant));
-    sign_in(data.path(), "srv", &format!("{base}/mcp"), open).await.unwrap();
-    let replacement = authorization(data.path(), "srv").await.unwrap().unwrap();
+    sign_in(data.path(), data.path(), "srv", &format!("{base}/mcp"), open).await.unwrap();
+    let replacement = authorization(data.path(), data.path(), "srv").await.unwrap().unwrap();
     assert_ne!(grant.identity, replacement.identity, "explicit sign-in starts a new grant");
     std::fs::remove_file(path).unwrap();
     assert!(current_authorization(data.path(), "srv").unwrap().is_none());
     assert_eq!(token(data.path(), "other").await.unwrap(), None);
+
+    // The sign-in window still belongs to the profile that opened it. A
+    // callback after name reuse cannot even create the token lock file.
+    let home = data.path().join("profiles/work");
+    std::fs::create_dir_all(&home).unwrap();
+    crate::profile_home::write_identity(&home).unwrap();
+    let runtime = crate::plugins::PluginRuntime::new(home.clone(), None);
+    let plugin = home.join("plugin-data/kit");
+    let result = sign_in(runtime.as_ref(), &plugin, "srv", &format!("{base}/mcp"), |url| {
+        let registry = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(data.path().join("profiles.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&registry).expect("browser wait must leave the registry unlocked");
+        crate::profile_home::write_identity(&home).unwrap();
+        open(url);
+    }).await;
+    assert!(format!("{:#}", result.unwrap_err()).contains("created again"));
+    assert!(!plugin.exists());
 }
 
 #[test]
@@ -88,7 +105,7 @@ async fn a_public_grant_refuses_loopback_before_refreshing() {
         "token_endpoint": "http://127.0.0.1:1/token",
         "resource": "https://mcp.example/mcp"
     })).unwrap();
-    let error = authorization(profile.path(), "srv").await.err().expect("public grant must be refused");
+    let error = authorization(profile.path(), profile.path(), "srv").await.err().expect("public grant must be refused");
     assert!(error.to_string().contains("cannot refresh through loopback"), "{error}");
 }
 

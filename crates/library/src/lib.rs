@@ -263,6 +263,7 @@ impl Library {
     fn refuse_incomplete_deletion(home: &Path) -> Result<()> {
         if profiles::name_for_home(home) != "default" {
             if let Some(registry) = profiles::named_registry(home) {
+                mercury_engine::profile_home::check_bot_deletion(&registry, profiles::name_for_home(home))?;
                 ensure!(
                     profiles::read_delete_state(&registry, profiles::name_for_home(home)) != Some(profiles::DeleteState::Incomplete),
                     "Deleting {} did not finish and its remaining files are preserved; finish the deletion from the profile list before opening it",
@@ -366,7 +367,7 @@ impl Library {
         // A rename binds the projection after it moves the folder. One interrupted in between
         // leaves the profile named by its old folder, which the memory host refuses; the repair
         // must not stop a profile from opening when the projection is damaged.
-        let _ = library.recover_projection_binding(held.or(opened.as_ref()));
+        let _ = library.recover_projection_binding(held.or_else(|| opened.last()));
         Ok(library)
     }
 
