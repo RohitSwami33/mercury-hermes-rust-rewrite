@@ -25,6 +25,7 @@ mod stock;
 pub mod storage;
 mod store;
 mod system_audio;
+pub mod tables;
 mod timed;
 mod transport;
 mod types;

@@ -1431,3 +1431,84 @@ async fn delivery_address_is_verified_before_use_and_late_receipts_survive_revoc
     phase(&gateway, &id, 0, "sent").await;
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn delivered_segment_survives_restart_and_a_later_provider_failure() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let driver = Driver::new(Transport::Push, "segment-recovery", true);
+    let config = || {
+        stock(&driver, policy(), EffectCapabilities::default(), |intent| {
+            ["first-row", "last-row"]
+                .map(|key| {
+                    part(
+                        intent,
+                        Effect {
+                            operation_key: Some(key.into()),
+                            ..Effect::default()
+                        },
+                    )
+                })
+                .into()
+        })
+    };
+    let owner = model.gateway(root.path(), vec![config()]).await;
+    let ingress = driver.ready().await;
+    let event = dm("original", "table-room", "send rows");
+    driver.push(event.clone()).await;
+    let first = driver.sent().await;
+    let id = first.attempt.delivery_id.clone();
+    first.finish(confirmed("first-message"));
+    let last = driver.sent().await;
+    assert_eq!(last.attempt.delivery_id, id);
+    assert_eq!(last.attempt.part, 1);
+    last.finish(DeliveryResult::Uncertain);
+    phase(&owner, &id, 1, "uncertain").await;
+    let update = receipt_for(
+        "confirmed-delivery",
+        &event.room,
+        EffectIdentity::OperationKey("last-row".into()),
+        None,
+        "last-message",
+        ProviderDeliveryState::Delivered,
+    );
+    assert_eq!(
+        ingress.observe_delivery(update.clone()).await.unwrap(),
+        ObservationResult::Applied
+    );
+    let before = phase(&owner, &id, 1, "sent").await;
+    let status = &delivery(&before, &id, 1).unwrap()["provider_status"];
+    assert_eq!(status[0]["state"], "delivered");
+    owner.shutdown().await.unwrap();
+
+    let reopened = model.gateway(root.path(), vec![config()]).await;
+    let resumed = driver.ready().await;
+    let late = EffectObservation {
+        event: "delayed-failure".into(),
+        state: ProviderDeliveryState::Failed,
+        observed_at_ms: update.observed_at_ms + 1,
+        ..update
+    };
+    assert_eq!(
+        resumed.observe_delivery(late).await.unwrap(),
+        ObservationResult::Applied
+    );
+    assert!(driver.push(event).await.repeated);
+    let after = reopened.messaging_status().await.unwrap();
+    for ordinal in 0..2 {
+        let row = delivery(&after, &id, ordinal).unwrap();
+        assert_eq!(row["part_state"], "sent");
+        assert_eq!(row["state"], "sent");
+        assert_eq!(
+            row["provider_status"],
+            delivery(&before, &id, ordinal).unwrap()["provider_status"]
+        );
+    }
+    assert_eq!(model.requests().len(), 1);
+    assert!(
+        timeout(Duration::from_millis(250), driver.sent.recv())
+            .await
+            .is_err()
+    );
+    reopened.shutdown().await.unwrap();
+}
