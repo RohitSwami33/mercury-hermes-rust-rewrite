@@ -74,7 +74,26 @@ mercury-gateway gateway chat --data-dir "$home" --profile research --title 'Cloc
 mercury-gateway gateway chat --data-dir "$home" --profile research --session "$sid" --resume --after "$seq" --epoch "$epoch"
 ```
 
-Chat writes one JSON record per line. Save the `session_id` and the last `seq` and `replay_epoch` you received. Closing the terminal disconnects the viewer; it does not cancel the turn. `--resume` never resubmits the prompt. With a valid cursor it prints missed events without repeating the transcript. Omit the cursor for the current transcript; if the owner can no longer replay a cursor, the client recovers from a full snapshot. Sending a follow-up or answering an approval does not print old messages again. To answer a pending approval, use its prompt ID and execution generation:
+For an interactive terminal, start the profile owner and run the first command below. The second command reads one message from a pipe. Place the mode flag before any chat options.
+
+```sh
+mercury-gateway gateway chat --data-dir "$home" --profile research --interactive
+printf '%s' 'Summarize the project' | mercury-gateway gateway chat --data-dir "$home" --profile research --stdin
+```
+
+| Interactive input | Owner operation |
+| --- | --- |
+| `:help`, `:complete /he`, `/help` | Show available controls, complete a prefix, or run the owner's slash command. The owner supplies the current inventory. |
+| `:sessions`, `:attach ID`, `:new`, `:branch TITLE` | List chats in this profile, resume one, create one, or continue in a copy of the attached chat. |
+| `:status`, `:reconnect`, `:quit` | Read the current transcript and pending work, open a fresh connection to the same chat, or detach. Reconnect never repeats a message or decision. |
+| `:once ID`, `:deny ID`, `:cancel ADMISSION` | Answer a displayed prompt using its execution generation, or cancel a specific admission. |
+| `:rewind TURN_ID`, `:rewind 0`, `:confirm` | Preview keeping history through a displayed turn or clearing it. Confirming submits the preview's revision, generation and owner epoch. |
+
+To start attached, use `--interactive --session ID`. Each plain line sends one message. When standard input or output is redirected, interactive mode writes JSON Lines. A recoverable command error produces a `chat.error` record. End input or send `:quit` to detach.
+
+One-shot `--stdin` reads a single nonblank UTF-8 message of at most 256 KiB, preserving newlines. Standard output carries JSON Lines with a `type` and `session_id`. Match `prompt.accepted` to `message.complete` by `admission_id`. A successful command exits zero. A permission refusal, connection failure or cancelled live turn exits nonzero and writes a JSON error to standard error. Read `error.stage` and, when present, `error.code` and `error.reason`. Standard output can already contain the accepted admission and earlier events.
+
+Save the `session_id` and the last `seq` and `replay_epoch` you received. Closing the terminal disconnects the viewer; it does not cancel the turn. `--resume` never resubmits the prompt. With a valid cursor it prints missed events without repeating the transcript. Omit the cursor for the current transcript; if the owner can no longer replay a cursor, the client recovers from a full snapshot. Sending a follow-up or answering an approval does not print old messages again. To answer a pending approval, use its prompt ID and execution generation:
 
 ```sh
 mercury-gateway gateway chat --data-dir "$home" --profile research --session "$sid" \
