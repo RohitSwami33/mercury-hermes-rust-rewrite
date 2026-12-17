@@ -19,8 +19,8 @@ pub(super) enum Action {
     NewSection(Option<String>), RenameSection(String), SectionName(String), SaveSection, DeleteSection(String),
     MoveSection(String, i32), RowMenu(String), MoveTo(String, Option<String>), SectionMenu(String),
     // Group chats
-    NewGroup, GroupName(String), GroupMember(String, bool), SaveGroup, OpenGroup(String), DeleteGroup(String),
-    EditGroup(String), RemoteRefresh, RemoteLoaded(String, u64, u64, bool, Result<Value,String>),
+    NewGroup, GroupName(String), GroupMember(String, bool), SaveGroup, OpenGroup(String, Option<String>), DeleteGroup(String, Option<String>),
+    EditGroup(String, Option<String>), RemoteRefresh, RemoteLoaded(String, u64, u64, bool, Result<Value,String>), RemoteGroupsLoaded(String, u64, u64, Result<GroupListing,String>),
     RemoteOpened(String, u64, u64, bool, String, Result<Value,String>), RemoteSaved(String, u64, u64, bool, String, Result<Value,String>),
 }
 
@@ -29,7 +29,35 @@ struct RemoteBot { id:String, name:String, display_name:String, #[serde(default)
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct RemoteMember { id:String, display_name:String }
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct RemoteGroup { id:String, name:String, #[serde(default)] members:Vec<RemoteMember> }
+pub(super) struct RemoteGroup { id:String, name:String, #[serde(default)] members:Vec<RemoteMember>,
+    /// The profile that stores this group in a host-wide listing.
+    #[serde(default)] profile:Option<String>,
+    /// That profile's stable id, so two groups with one name stay apart.
+    #[serde(default)] profile_id:Option<String> }
+impl RemoteGroup {
+    fn profile_key(&self)->String { self.profile.clone().unwrap_or_default() }
+    fn identity(&self)->String { format!("{}::{}", self.profile_id.as_deref().or(self.profile.as_deref()).unwrap_or(""), self.id) }
+}
+
+/// A group's identity: its id is only unique inside the profile that stores it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GroupKey { id:String, profile:Option<String> }
+impl GroupKey {
+    fn owns(&self, active:Option<&str>)->bool { owns_profile(self.profile.as_deref(), active) }
+}
+
+/// One `groups.list_all` page.
+#[derive(Default, Deserialize)]
+struct HostPage { #[serde(default)] groups:Vec<RemoteGroup>, #[serde(default)] next_offset:Option<usize>, #[serde(default)] unread_profiles:Vec<String> }
+
+/// What the roster listing came back as.
+#[derive(Clone, Debug)]
+pub(super) enum GroupListing {
+    /// Every served profile, with the profiles whose store could not be read.
+    Host { rows: Vec<RemoteGroup>, unread: Vec<String> },
+    /// The caller's own profile, from a gateway without the host inventory.
+    Scoped(Vec<RemoteGroup>),
+}
 
 /// A user-made roster section; bots are assigned by name.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -62,7 +90,11 @@ pub(super) struct State {
     pub groups: Vec<mercury_library::Group>,
     group_form: Option<(String, std::collections::BTreeSet<String>)>,
     remote_key: String, remote_revision:u64, remote_open:u64, remote_write:u64,
-    remote_bots:Vec<RemoteBot>, remote_groups:Vec<RemoteGroup>, remote_editing:Option<String>, remote_busy:bool,
+    remote_bots:Vec<RemoteBot>, remote_groups:Vec<RemoteGroup>, remote_editing:Option<GroupKey>, remote_deleting:Option<GroupKey>, remote_busy:bool,
+    /// The groups last seen on each profile; an unreadable store keeps its rows.
+    remote_group_cache: std::collections::BTreeMap<String, Vec<RemoteGroup>>,
+    /// Profiles whose store the last host listing could not read.
+    remote_unread: Vec<String>,
 }
 
 struct Form { editing: Option<String>, name: String, description: String, emoji: String, soul: text_editor::Content }
@@ -84,7 +116,7 @@ impl Form {
 impl State {
     pub fn clear_remote(&mut self) {
         self.remote_key.clear(); self.remote_revision=self.remote_revision.wrapping_add(1); self.remote_open=self.remote_open.wrapping_add(1); self.remote_write=self.remote_write.wrapping_add(1);
-        self.remote_bots.clear(); self.remote_groups.clear(); self.remote_editing=None; self.remote_busy=false; self.group_form=None; self.deleting=None; self.error=None;
+        self.remote_bots.clear(); self.remote_groups.clear(); self.remote_group_cache.clear(); self.remote_unread.clear(); self.remote_editing=None; self.remote_deleting=None; self.remote_busy=false; self.group_form=None; self.deleting=None; self.error=None;
     }
     pub fn refresh(&mut self, library: Option<&mercury_library::Library>) {
         if let Some(library) = library {
@@ -181,11 +213,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::SaveGroup => {
             let (Some(library), Some((name, members))) = (library.clone(), state.group_form.clone()) else { return Task::none() };
             match library.create_group(&name, &members.into_iter().collect::<Vec<_>>()) {
-                Ok(group) => { state.group_form = None; state.refresh(Some(&library)); return update(app, Action::OpenGroup(group.id)); }
+                Ok(group) => { state.group_form = None; state.refresh(Some(&library)); return update(app, Action::OpenGroup(group.id, None)); }
                 Err(e) => state.error = Some(format!("{e:#}")),
             }
         }
-        Action::OpenGroup(id) => {
+        Action::OpenGroup(id, _) => {
             let Some(library) = library else { return Task::none() };
             if app.running { state.error = Some(tr("Stop the current response before switching chats.").into()); return Task::none(); }
             match library.group_chat(&id) {
@@ -193,7 +225,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 Err(e) => state.error = Some(crate::tr_format!("Could not open this group chat: {e:#}", "无法打开该群聊。{e:#}", "無法開啟該群組聊天。{e:#}")),
             }
         }
-        Action::DeleteGroup(id) => { state.deleting = Some(format!("group:{id}")); state.form = None; app.screen = Screen::Bots; }
+        Action::DeleteGroup(id, _) => { state.deleting = Some(format!("group:{id}")); state.form = None; app.screen = Screen::Bots; }
         Action::New => {
             app.screen = Screen::Bots; state.menu = false; state.deleting = None; state.error = None;
             state.form = Some(Form { editing: None, name: String::new(), description: String::new(), emoji: "🤖".into(), soul: text_editor::Content::new() });
@@ -276,7 +308,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 }
             }
         }
-        Action::EditGroup(_) | Action::RemoteRefresh | Action::RemoteLoaded(..) | Action::RemoteOpened(..) | Action::RemoteSaved(..) => {}
+        Action::EditGroup(..) | Action::RemoteRefresh | Action::RemoteLoaded(..) | Action::RemoteGroupsLoaded(..) | Action::RemoteOpened(..) | Action::RemoteSaved(..) => {}
     }
     Task::none()
 }
@@ -286,6 +318,102 @@ fn remote_current(app:&Mercury,key:&str,epoch:u64)->bool {
 }
 fn remote_view_matches(key:&str,epoch:u64,current_key:Option<&str>,current_epoch:u64,roster_key:&str)->bool {
     current_epoch==epoch && current_key==Some(key) && roster_key==key
+}
+
+/// The most groups one host page returns; the gateway refuses more.
+const HOST_PAGE: usize = 200;
+/// A bound on paging, so a gateway that never clears `next_offset` cannot spin.
+const HOST_PAGES: usize = 20;
+
+/// Whether `groups.list_all` was refused rather than failing. An older gateway
+/// has no such method and a profile-bound client is answered `permission_denied`;
+/// both keep their own `groups.list`.
+fn host_listing_unavailable(reason: Option<&str>) -> bool {
+    matches!(reason, Some("method_not_found" | "unsupported_method" | "unsupported_control" | "permission_denied"))
+}
+
+/// The next page only when the gateway moved the offset forward.
+fn next_page(next_offset: Option<usize>, offset: usize) -> Option<usize> {
+    next_offset.filter(|next| *next > offset)
+}
+
+/// Read the host-wide group inventory, one page at a time, or fall back to the
+/// caller's own profile when the gateway does not offer it.
+async fn list_groups(conn: std::sync::Arc<super::remote::Connection>) -> Result<GroupListing, String> {
+    let mut offset = 0;
+    let mut rows = Vec::new();
+    let mut unread = Vec::new();
+    for _ in 0..HOST_PAGES {
+        match conn.request_reason("groups.list_all", json!({"limit":HOST_PAGE,"offset":offset})).await {
+            Ok(value) => {
+                let page = serde_json::from_value::<HostPage>(value).map_err(|_| tr("The gateway returned an invalid group list.").to_owned())?;
+                rows.extend(page.groups);
+                unread.extend(page.unread_profiles);
+                match next_page(page.next_offset, offset) { Some(next) => offset = next, None => break }
+            }
+            Err((_, reason)) if host_listing_unavailable(reason.as_deref()) => {
+                let value = conn.request("groups.list", json!({})).await?;
+                let rows = serde_json::from_value::<Vec<RemoteGroup>>(value["groups"].clone())
+                    .map_err(|_| tr("The gateway returned an invalid group list.").to_owned())?;
+                return Ok(GroupListing::Scoped(rows));
+            }
+            Err((error, _)) => return Err(error),
+        }
+    }
+    Ok(GroupListing::Host { rows, unread })
+}
+
+/// Fold a host listing into the per-profile cache. A profile named in `unread`
+/// keeps the rows last seen for it; every other profile is replaced by what the
+/// listing returned, so a group it no longer carries is removed.
+fn merge_host_groups(cache: &mut std::collections::BTreeMap<String, Vec<RemoteGroup>>, rows: Vec<RemoteGroup>, unread: &[String]) -> Vec<RemoteGroup> {
+    let mut fresh: std::collections::BTreeMap<String, Vec<RemoteGroup>> = Default::default();
+    for row in rows { fresh.entry(row.profile_key()).or_default().push(row); }
+    let listed: std::collections::BTreeSet<String> = fresh.keys().cloned().collect();
+    for (profile, rows) in fresh { cache.insert(profile, rows); }
+    cache.retain(|profile, _| listed.contains(profile) || unread.iter().any(|name| name == profile));
+    let mut seen = std::collections::HashSet::new();
+    let mut rows: Vec<RemoteGroup> = cache.values().flatten().filter(|row| seen.insert(row.identity())).cloned().collect();
+    rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.profile.clone(), row.id.clone()));
+    rows
+}
+
+/// Whether a roster reply belongs to this window's connection, generation and request.
+fn roster_reply_current(app:&Mercury,key:&str,epoch:u64,revision:u64)->bool {
+    app.chat.route_key().as_deref()==Some(key) && app.run_id==epoch && app.bots.remote_key==key && app.bots.remote_revision==revision
+}
+
+/// The row's label: a group from another profile names it, so repeated names stay apart.
+fn group_label(group: &RemoteGroup, active_profile: Option<&str>) -> String {
+    match group.profile.as_deref().filter(|profile| *profile != active_profile.unwrap_or("default")) {
+        Some(profile) => format!("{} \u{00b7} {}", group.name, profile),
+        None => group.name.clone(),
+    }
+}
+
+/// What the roster says about profiles whose last listing could not be read.
+fn unread_note(unread:&[String])->Option<String> {
+    (!unread.is_empty()).then(|| crate::tr_format!("Showing the last known groups for: {}", "显示以下配置文件的最近已知群聊：{}", "顯示以下設定檔的最近已知群組：{}", unread.join(", ")))
+}
+
+/// Whether the row belongs to the profile this window is attached to.
+fn same_profile(group: &RemoteGroup, active_profile: Option<&str>) -> bool {
+    group.profile.as_deref().is_none_or(|profile| owns_profile(Some(profile), active_profile))
+}
+
+/// Whether a row's profile is the one this window serves.
+fn owns_profile(profile: Option<&str>, active_profile: Option<&str>) -> bool {
+    profile.unwrap_or("default") == active_profile.unwrap_or("default")
+}
+
+/// The profile this window's connection serves, when it names one.
+fn active_profile(app: &Mercury) -> Option<String> {
+    app.chat.connection().and_then(|connection| connection.route.profile().map(str::to_owned))
+}
+
+/// Whether the roster audience is this row, not a same-id row on another profile.
+fn selected_group(group: &RemoteGroup, audience: &Option<mercury_library::RosterAudience>, active: Option<&str>) -> bool {
+    same_profile(group, active) && matches!(audience, Some(mercury_library::RosterAudience::Group{group_id}) if group_id == &group.id)
 }
 #[cfg(test)]
 mod remote_tests {
@@ -320,16 +448,23 @@ fn remote_refresh(app:&mut Mercury)->Task<Message> {
     app.bots.error=None;
     app.bots.remote_revision=app.bots.remote_revision.wrapping_add(1);
     let revision=app.bots.remote_revision; let epoch=app.run_id;
-    let bots=conn.clone(); let bot_key=key.clone();
+    let bots=conn.clone(); let bot_key=key.clone(); let groups=conn; let group_key=key;
     Task::batch([
         Task::perform(async move {bots.request("bots.list",json!({})).await},move |result|Message::Bot(Action::RemoteLoaded(bot_key.clone(),epoch,revision,true,result))),
-        Task::perform(async move {conn.request("groups.list",json!({})).await},move |result|Message::Bot(Action::RemoteLoaded(key.clone(),epoch,revision,false,result))),
+        Task::perform(async move {list_groups(groups).await},move |result|Message::Bot(Action::RemoteGroupsLoaded(group_key.clone(),epoch,revision,result))),
     ])
 }
-fn remote_open(app:&mut Mercury,id:String,bot:bool)->Task<Message> {
+fn remote_open(app:&mut Mercury,id:String,bot:bool,profile:Option<String>)->Task<Message> {
     if app.running || app.bots.remote_busy { app.bots.error=Some(tr("Wait for the current work before switching chats.").into()); return Task::none(); }
     let (Some(key),Some(conn))=(app.chat.route_key(),app.chat.connection()) else { return Task::none() };
     if app.bots.remote_key!=key { return Task::none(); }
+    if let Some(profile)=profile.as_deref().filter(|profile| !owns_profile(Some(profile),conn.route.profile())) {
+        let active=conn.route.profile().unwrap_or("default").to_owned();
+        app.bots.error=Some(crate::tr_format!("This window serves {}. Open {}'s window to reach its group.", "此窗口服务{}。请打开{}的窗口以访问其群聊。", "此視窗服務{}。請開啟{}的視窗以存取其群組。", active, profile));
+        return Task::none();
+    }
+    let key=conn.route.view_key().unwrap_or_default();
+    app.bots.remote_key=key.clone();
     app.bots.remote_open=app.bots.remote_open.wrapping_add(1); let serial=app.bots.remote_open; let epoch=app.run_id;
     let params=if bot {json!({"bot_id":id})} else {json!({"group_id":id})};
     Task::perform(async move {conn.request(if bot {"bots.open"} else {"groups.open"},params).await},move |result|Message::Bot(Action::RemoteOpened(key.clone(),epoch,serial,bot,id.clone(),result)))
@@ -350,18 +485,22 @@ pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
             if on { return remote_refresh(app); }
             app.bots.remote_open=app.bots.remote_open.wrapping_add(1);
             app.bots.remote_write=app.bots.remote_write.wrapping_add(1); app.bots.remote_busy=false;
-            app.bots.group_form=None; app.bots.remote_editing=None; app.bots.deleting=None;
+            app.bots.group_form=None; app.bots.remote_editing=None; app.bots.remote_deleting=None;
             if app.screen==Screen::Bots {app.screen=Screen::Chat;}
             if app.chat.roster_audience.is_some() { return app.select_gateway_scope(None); }
         }
         Action::RemoteRefresh=>return remote_refresh(app),
-        Action::RemoteLoaded(key,epoch,revision,bot,result) if remote_current(app,&key,epoch) && app.bots.remote_revision==revision=>match result {
-            Ok(value) if bot=>match serde_json::from_value::<Vec<RemoteBot>>(value["bots"].clone()) {Ok(rows)=>app.bots.remote_bots=rows,Err(_)=>app.bots.error=Some(tr("The gateway returned an invalid bot list.").into())},
-            Ok(value)=>match serde_json::from_value::<Vec<RemoteGroup>>(value["groups"].clone()) {Ok(rows)=>app.bots.remote_groups=rows,Err(_)=>app.bots.error=Some(tr("The gateway returned an invalid group list.").into())},
-            Err(error)=>{if bot {app.bots.remote_bots.clear()} else {app.bots.remote_groups.clear()} app.bots.error=Some(error);}
+        Action::RemoteLoaded(key,epoch,revision,true,result) if roster_reply_current(app,&key,epoch,revision)=>match result {
+            Ok(value)=>match serde_json::from_value::<Vec<RemoteBot>>(value["bots"].clone()) {Ok(rows)=>app.bots.remote_bots=rows,Err(_)=>app.bots.error=Some(tr("The gateway returned an invalid bot list.").into())},
+            Err(error)=>{app.bots.remote_bots.clear();app.bots.error=Some(error);}
         },
-        Action::Open(id)=>return remote_open(app,id,true),
-        Action::OpenGroup(id)=>return remote_open(app,id,false),
+        Action::RemoteGroupsLoaded(key,epoch,revision,result) if roster_reply_current(app,&key,epoch,revision)=>match result {
+            Ok(GroupListing::Host{rows,unread})=>{app.bots.remote_groups=merge_host_groups(&mut app.bots.remote_group_cache,rows,&unread);app.bots.remote_unread=unread;},
+            Ok(GroupListing::Scoped(rows))=>{app.bots.remote_group_cache.clear();app.bots.remote_unread.clear();app.bots.remote_groups=rows;},
+            Err(error)=>app.bots.error=Some(error),
+        },
+        Action::Open(id)=>return remote_open(app,id,true,None),
+        Action::OpenGroup(id,profile)=>return remote_open(app,id,false,profile),
         Action::RemoteOpened(key,epoch,serial,bot,id,result) if remote_current(app,&key,epoch) && app.bots.remote_open==serial=>match result {
             Ok(value)=>{
                 let Some(root)=app.library.as_ref().map(|l|l.root().to_owned()) else{return Task::none()};
@@ -372,25 +511,43 @@ pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
             }
             Err(error)=>app.bots.error=Some(error),
         },
-        Action::NewGroup=>{app.bots.remote_open=app.bots.remote_open.wrapping_add(1);app.bots.group_form=Some((String::new(),Default::default())); app.bots.remote_editing=None; app.bots.error=None; app.screen=Screen::Bots;}
-        Action::EditGroup(id)=>if let Some(group)=app.bots.remote_groups.iter().find(|g|g.id==id) {
-            app.bots.remote_open=app.bots.remote_open.wrapping_add(1);
-            app.bots.group_form=Some((group.name.clone(),group.members.iter().map(|m|m.id.clone()).collect())); app.bots.remote_editing=Some(id); app.bots.error=None; app.screen=Screen::Bots;
+        Action::NewGroup=>{app.bots.remote_open=app.bots.remote_open.wrapping_add(1);app.bots.group_form=Some((String::new(),Default::default())); app.bots.remote_editing=None; app.bots.remote_deleting=None; app.bots.error=None; app.screen=Screen::Bots;}
+        Action::EditGroup(id,profile)=>{
+            let active=active_profile(app);
+            if !owns_profile(profile.as_deref(),active.as_deref()) {
+                app.bots.error=Some(crate::tr_format!("That group belongs to {}. Open that profile's window to edit it.", "该群聊属于{}。请打开该配置文件的窗口进行编辑。", "該群組屬於{}。請開啟該設定檔的視窗進行編輯。", profile.as_deref().unwrap_or("default")));
+            } else if let Some(group)=app.bots.remote_groups.iter().find(|group|group.id==id && group.profile==profile) {
+                app.bots.remote_open=app.bots.remote_open.wrapping_add(1);
+                app.bots.group_form=Some((group.name.clone(),group.members.iter().map(|member|member.id.clone()).collect())); app.bots.remote_editing=Some(GroupKey{id,profile}); app.bots.error=None; app.screen=Screen::Bots;
+            }
         },
         Action::GroupName(value)=>if let Some(form)=&mut app.bots.group_form {form.0=value.chars().take(120).collect()},
         Action::GroupMember(id,on)=>if let Some(form)=&mut app.bots.group_form {if on {form.1.insert(id);} else {form.1.remove(&id);}},
         Action::SaveGroup=>if let Some((name,members))=&app.bots.group_form {
-            let params=if let Some(id)=&app.bots.remote_editing {json!({"group_id":id,"name":name,"members":members})} else {json!({"name":name,"members":members})};
-            return remote_write(app,if app.bots.remote_editing.is_some(){"groups.update"}else{"groups.create"},params,false,String::new());
+            let editing=app.bots.remote_editing.clone();
+            if let Some(key)=&editing && !key.owns(active_profile(app).as_deref()) {
+                app.bots.error=Some(crate::tr_format!("That group belongs to another profile. Switch to it before saving.", "该群聊属于其他配置文件。保存前请切换到该配置文件。", "該群組屬於其他設定檔。儲存前請切換到該設定檔。"));
+                return Task::none();
+            }
+            let params=if let Some(key)=&editing {json!({"group_id":key.id,"name":name,"members":members})} else {json!({"name":name,"members":members})};
+            return remote_write(app,if editing.is_some(){"groups.update"}else{"groups.create"},params,false,String::new());
         },
-        Action::DeleteGroup(id)=>{app.bots.remote_open=app.bots.remote_open.wrapping_add(1);app.bots.deleting=Some(id);app.bots.error=None;app.screen=Screen::Bots;}
-        Action::ConfirmDelete=>if let Some(id)=app.bots.deleting.clone() {return remote_write(app,"groups.delete",json!({"group_id":id}),true,id);},
+        Action::DeleteGroup(id,profile)=>{
+            let active=active_profile(app);
+            if !owns_profile(profile.as_deref(),active.as_deref()) {
+                app.bots.error=Some(crate::tr_format!("That group belongs to {}. Open that profile's window to delete it.", "该群聊属于{}。请打开该配置文件的窗口进行删除。", "該群組屬於{}。請開啟該設定檔的視窗進行刪除。", profile.as_deref().unwrap_or("default")));
+            } else {app.bots.remote_open=app.bots.remote_open.wrapping_add(1);app.bots.remote_deleting=Some(GroupKey{id,profile});app.bots.error=None;app.screen=Screen::Bots;}
+        },
+        Action::ConfirmDelete=>if let Some(key)=app.bots.remote_deleting.clone() {
+            if !key.owns(active_profile(app).as_deref()) {app.bots.error=Some(crate::tr_format!("That group belongs to another profile. Switch to it before deleting.", "该群聊属于其他配置文件。删除前请切换到该配置文件。", "該群組屬於其他設定檔。刪除前請切換到該設定檔。"));return Task::none();}
+            return remote_write(app,"groups.delete",json!({"group_id":key.id}),true,key.id);
+        },
         Action::RemoteSaved(key,epoch,serial,deleted,id,result) if remote_current(app,&key,epoch) && app.bots.remote_write==serial=>{
             app.bots.remote_busy=false;
             match result {
                 Ok(value)=>{
                     let created=!deleted && app.bots.remote_editing.is_none();
-                    app.bots.group_form=None;app.bots.remote_editing=None;app.bots.deleting=None;app.bots.error=None;app.screen=Screen::Chat;
+                    app.bots.group_form=None;app.bots.remote_editing=None;app.bots.remote_deleting=None;app.bots.error=None;app.screen=Screen::Chat;
                     if created && value["group"]["scope_id"].is_string() {app.note(tr("Group created. An administrator must register its scope and grant access in Teams."));}
                     if deleted && matches!(&app.chat.roster_audience,Some(mercury_library::RosterAudience::Group{group_id}) if *group_id==id) {app.close_deleted_roster();}
                     return remote_refresh(app);
@@ -399,7 +556,7 @@ pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
             }
         }
         Action::RemoteSaved(key,_,serial,_,_,_) if app.chat.route_key().as_deref()==Some(key.as_str()) && app.bots.remote_write==serial=>{app.bots.remote_busy=false;return remote_refresh(app);}
-        Action::Cancel=>{app.bots.remote_write=app.bots.remote_write.wrapping_add(1);app.bots.remote_busy=false;app.bots.group_form=None;app.bots.remote_editing=None;app.bots.deleting=None;app.bots.error=None;app.screen=Screen::Chat;}
+        Action::Cancel=>{app.bots.remote_write=app.bots.remote_write.wrapping_add(1);app.bots.remote_busy=false;app.bots.group_form=None;app.bots.remote_editing=None;app.bots.remote_deleting=None;app.bots.error=None;app.screen=Screen::Chat;}
         _=>{}
     }
     Task::none()
@@ -417,11 +574,14 @@ fn remote_sidebar(app:&Mercury)->Element<'_,Message> {
         content=content.push(button(text(label).size(13)).padding([6,8]).width(Fill).style(move |theme,status|{let mut style=ui::quiet_button(theme,status);if selected {style.background=Some(Color{a:0.08,..p.accent}.into());}style}).on_press(Message::Bot(Action::Open(bot.id.clone()))));
     }
     if !state.remote_groups.is_empty(){content=content.push(text(tr("GROUP CHATS")).size(11).font(ui::medium()).color(p.muted));}
+    if let Some(note)=unread_note(&state.remote_unread) {content=content.push(text(note).size(11).color(p.muted));}
+    let active_profile=app.chat.connection().and_then(|connection|connection.route.profile().map(str::to_owned));
     for group in &state.remote_groups {
-        let selected=matches!(&app.chat.roster_audience,Some(mercury_library::RosterAudience::Group{group_id}) if group_id==&group.id);
-        content=content.push(row![button(text(&group.name).size(13)).padding([6,8]).width(Fill).style(move |theme,status|{let mut style=ui::quiet_button(theme,status);if selected {style.background=Some(Color{a:0.08,..p.accent}.into());}style}).on_press(Message::Bot(Action::OpenGroup(group.id.clone()))),
-            button(text(tr("Edit")).size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::EditGroup(group.id.clone()))),
-            button(text(tr("Delete")).size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::DeleteGroup(group.id.clone())))].align_y(Alignment::Center));
+        let selected=selected_group(group,&app.chat.roster_audience,active_profile.as_deref());
+        let mut actions=row![button(text(group_label(group,active_profile.as_deref())).size(13)).padding([6,8]).width(Fill).style(move |theme,status|{let mut style=ui::quiet_button(theme,status);if selected {style.background=Some(Color{a:0.08,..p.accent}.into());}style}).on_press(Message::Bot(Action::OpenGroup(group.id.clone(),group.profile.clone())))];
+        if same_profile(group,active_profile.as_deref()) {actions=actions.push(button(text(tr("Edit")).size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::EditGroup(group.id.clone(),group.profile.clone()))))
+            .push(button(text(tr("Delete")).size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::DeleteGroup(group.id.clone(),group.profile.clone()))));}
+        content=content.push(actions.align_y(Alignment::Center));
     }
     if state.remote_bots.is_empty() && state.remote_groups.is_empty() && state.error.is_none() {content=content.push(text(tr("No accessible bots or groups.")).size(12).color(p.muted));}
     scrollable(container(content).padding([8,10])).height(Fill).into()
@@ -438,8 +598,8 @@ fn remote_view(app:&Mercury)->Element<'_,Message> {
         for bot in &state.remote_bots {let id=bot.id.clone();body=body.push(iced::widget::checkbox(members.contains(&id)).label(bot.display_name.clone()).on_toggle(move |on|Message::Bot(Action::GroupMember(id.clone(),on))).text_size(13));}
         body=body.push(row![button(text(tr("Cancel")).size(12)).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
             button(text(if state.remote_busy {tr("Saving…")}else{tr("Save group")}).size(12)).padding([6,12]).on_press_maybe((!state.remote_busy&&!name.trim().is_empty()&&(2..=32).contains(&members.len())).then_some(Message::Bot(Action::SaveGroup)))].spacing(8));
-    } else if let Some(id)=&state.deleting {
-        let name=state.remote_groups.iter().find(|g|&g.id==id).map(|g|g.name.as_str()).unwrap_or(tr("group"));
+    } else if let Some(key)=&state.remote_deleting {
+        let name=state.remote_groups.iter().find(|group|group.id==key.id && group.profile==key.profile).map(|group|group.name.as_str()).unwrap_or(tr("group"));
         body=body.push(text(crate::tr_format!("Delete {name}?", "确定删除{name}吗？", "確定刪除{name}嗎？")).size(20).font(ui::medium()))
             .push(row![button(text(tr("Cancel")).size(12)).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
                 button(text(tr("Delete group")).size(12)).padding([6,12]).on_press_maybe((!state.remote_busy).then_some(Message::Bot(Action::ConfirmDelete)))].spacing(8));
@@ -557,9 +717,9 @@ pub(super) fn sidebar(app: &Mercury) -> Element<'_, Message> {
             let selected = open.as_deref() == Some(format!("group:{}", group.id).as_str()) && app.screen == Screen::Chat;
             let names: Vec<String> = group.members.iter().map(|m| state.bots.iter().find(|b| &b.name == m).map_or(m.clone(), |b| b.display_name.clone())).collect();
             let row_content = row![ui::icon("organization", 14, p.muted), column![text(group.name.clone()).size(13), text(clip(&names.join(", "), 30)).size(11).color(p.muted)].spacing(1)].spacing(9).align_y(Alignment::Center);
-            let button = button(row_content).padding([5, 8]).width(Fill).on_press(Message::Bot(Action::OpenGroup(group.id.clone())))
+            let button = button(row_content).padding([5, 8]).width(Fill).on_press(Message::Bot(Action::OpenGroup(group.id.clone(), None)))
                 .style(move |t, s| { let mut style = ui::quiet_button(t, s); if selected { style.background = Some(Color { a: 0.08, ..p.accent }.into()); } style });
-            list = list.push(iced::widget::mouse_area(button).on_right_press(Message::Bot(Action::DeleteGroup(group.id.clone()))));
+            list = list.push(iced::widget::mouse_area(button).on_right_press(Message::Bot(Action::DeleteGroup(group.id.clone(), None))));
         }
     }
     col.push(scrollable(container(list).padding([0, 6])).height(Fill)).into()
@@ -657,3 +817,288 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
 
 #[cfg(test)]
 mod lifecycle_tests;
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    fn row(id:&str, name:&str, profile:&str, profile_id:&str)->RemoteGroup {
+        RemoteGroup { id:id.into(), name:name.into(), members:vec![], profile:Some(profile.into()), profile_id:Some(profile_id.into()) }
+    }
+    fn names(rows:&[RemoteGroup])->Vec<String> {
+        rows.iter().map(|row| format!("{}@{}({})", row.name, row.profile.as_deref().unwrap_or("-"), row.id)).collect()
+    }
+    fn route(profile:Option<&str>, stock:bool)->super::super::remote::Route {
+        super::super::remote::Route::Remote { profile:profile.map(str::to_owned), origin:"http://127.0.0.1:1".into(),
+            stock_base:stock.then(||"http://127.0.0.1:1".to_owned()), token:"fixture".into(), binding:"fixture".into(), tls_ca:None, tls_pin:None }
+    }
+
+    #[test]
+    fn host_pages_report_the_rows_the_next_offset_and_the_unread_profiles() {
+        let page = serde_json::from_value::<HostPage>(json!({"groups":[{"id":"g1","name":"Alpha","profile":"default","profile_id":"p1","members":[]}],
+            "next_offset":1,"unread_profiles":["worker"]})).unwrap();
+        assert_eq!(page.groups.len(), 1);
+        assert_eq!(page.next_offset, Some(1));
+        assert_eq!(page.unread_profiles, ["worker"]);
+        let empty = serde_json::from_value::<HostPage>(json!({"groups":[]})).unwrap();
+        assert_eq!(empty.next_offset, None);
+        assert!(empty.unread_profiles.is_empty());
+    }
+
+    #[test]
+    fn paging_stops_when_the_gateway_does_not_move_the_offset() {
+        assert_eq!(next_page(Some(200), 0), Some(200));
+        assert_eq!(next_page(Some(0), 0), None, "a repeated offset would loop");
+        assert_eq!(next_page(None, 0), None);
+    }
+
+    #[test]
+    fn only_a_refusal_falls_back_to_the_profile_list() {
+        for reason in [Some("method_not_found"), Some("unsupported_method"), Some("unsupported_control"), Some("permission_denied")] {
+            assert!(host_listing_unavailable(reason), "{reason:?}");
+        }
+        for reason in [None, Some("internal_error"), Some("invalid_params")] {
+            assert!(!host_listing_unavailable(reason), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_profile_named_unread_keeps_its_last_rows_until_a_later_listing_reads_it() {
+        let mut cache = Default::default();
+        let first = merge_host_groups(&mut cache, vec![row("g1","Team","alpha","p1"), row("g2","Team","beta","p2")], &[]);
+        assert_eq!(names(&first), ["Team@alpha(g1)", "Team@beta(g2)"], "repeated names stay two rows");
+        let partial = merge_host_groups(&mut cache, vec![row("g1","Team renamed","alpha","p1")], &["beta".into()]);
+        assert_eq!(names(&partial), ["Team@beta(g2)", "Team renamed@alpha(g1)"], "the unread profile keeps what was seen");
+        let confirmed = merge_host_groups(&mut cache, vec![row("g1","Team renamed","alpha","p1")], &[]);
+        assert_eq!(names(&confirmed), ["Team renamed@alpha(g1)"], "a readable profile that no longer lists a group drops it");
+    }
+
+    #[test]
+    fn one_owning_profile_lists_a_group_once() {
+        let mut cache = Default::default();
+        let repeated = merge_host_groups(&mut cache, vec![row("g1","Team","alpha","p1"), row("g1","Team","alpha","p1")], &[]);
+        assert_eq!(repeated.len(), 1);
+        let shared_id = merge_host_groups(&mut cache, vec![row("g1","Team","alpha","p1"), row("g1","Team","beta","p2")], &[]);
+        assert_eq!(shared_id.len(), 2, "the same id on two profiles is two rooms");
+    }
+
+    #[test]
+    fn a_group_from_another_profile_names_it_so_repeated_names_stay_apart() {
+        assert_eq!(group_label(&row("g1","Team","worker","p1"), Some("worker")), "Team");
+        assert_eq!(group_label(&row("g2","Team","studio","p2"), Some("worker")), "Team \u{00b7} studio");
+        assert_eq!(group_label(&row("g3","Team","default","p3"), Some("worker")), "Team \u{00b7} default");
+        assert_eq!(group_label(&row("g4","Team","default","p4"), None), "Team");
+        assert!(same_profile(&row("g1","Team","worker","p1"), Some("worker")));
+        assert!(!same_profile(&row("g2","Team","studio","p2"), Some("worker")));
+        let unlabelled = RemoteGroup { profile:None, profile_id:None, ..row("g5","Team","","") };
+        assert!(same_profile(&unlabelled, Some("worker")), "an old gateway has one profile");
+    }
+
+    #[test]
+    fn the_roster_note_names_only_the_profiles_it_could_not_read() {
+        assert_eq!(unread_note(&[]), None);
+        assert_eq!(unread_note(&["worker".into(), "studio".into()]).unwrap(), "Showing the last known groups for: worker, studio");
+    }
+
+    fn remote_app(app: &mut Mercury) -> String {
+        let route = route(None, false);
+        let key = route.view_key().unwrap();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        app.chat.connection = Some(super::super::remote::Connection::new(root, route, app.config.clone()));
+        app.run_id = 7;
+        app.bots.remote_revision = 3;
+        app.bots.remote_key = key.clone();
+        key
+    }
+
+    #[test]
+    fn a_roster_reply_lands_only_for_its_connection_generation_and_revision() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let key = remote_app(&mut app);
+            let listing = || Ok(GroupListing::Host { rows: vec![row("g1", "Team", "alpha", "p1")], unread: vec![] });
+            let bots = || Ok(json!({"bots":[{"id":"b1","name":"ada","display_name":"Ada"}]}));
+            for (epoch, revision, reply, lands) in [
+                (7, 3, key.clone(), true),
+                (8, 3, key.clone(), false),
+                (7, 4, key.clone(), false),
+                (7, 3, "other".to_owned(), false),
+            ] {
+                app.bots.remote_groups.clear();
+                app.bots.remote_bots.clear();
+                let _ = update_remote(&mut app, Action::RemoteGroupsLoaded(reply.clone(), epoch, revision, listing()));
+                let _ = update_remote(&mut app, Action::RemoteLoaded(reply.clone(), epoch, revision, true, bots()));
+                assert_eq!(!app.bots.remote_groups.is_empty(), lands, "groups: epoch {epoch}, revision {revision}, reply key {reply}");
+                assert_eq!(!app.bots.remote_bots.is_empty(), lands, "bots: epoch {epoch}, revision {revision}, reply key {reply}");
+            }
+        });
+    }
+
+    #[test]
+    fn the_remote_roster_actions_reach_their_work() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let _ = remote_refresh(&mut app);
+            assert!(app.bots.error.is_some(), "a refresh without a gateway says so");
+            app.bots.error = None;
+            app.running = true;
+            let _ = remote_open(&mut app, "g1".into(), false, None);
+            assert!(app.bots.error.is_some(), "opening during a turn is refused");
+            for action in [Action::Open("b1".into()), Action::OpenGroup("g1".into(), None)] {
+                app.bots.error = None;
+                let _ = update_remote(&mut app, action);
+                assert!(app.bots.error.is_some(), "a row open during a turn is refused");
+            }
+            app.running = false;
+            app.bots.error = None;
+            let _ = update_remote(&mut app, Action::RemoteRefresh);
+            assert!(app.bots.error.is_some(), "the refresh arm runs");
+            let _ = update_remote(&mut app, Action::NewGroup);
+            assert!(app.bots.group_form.is_some(), "the new-group arm runs");
+            app.bots.remote_key = "kept".into();
+            app.bots.remote_unread = vec!["worker".into()];
+            app.bots.clear_remote();
+            assert!(app.bots.remote_key.is_empty() && app.bots.remote_unread.is_empty() && app.bots.group_form.is_none());
+        });
+    }
+
+    #[test]
+    fn a_group_from_another_profile_is_refused_without_switching_the_chat() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let _ = remote_app(&mut app);
+            let before = app.chat.connection.clone().unwrap();
+            let _ = remote_open(&mut app, "g1".into(), false, Some("worker".into()));
+            assert!(app.bots.error.is_some(), "a foreign row is refused");
+            assert!(std::sync::Arc::ptr_eq(app.chat.connection.as_ref().unwrap(), &before), "the open chat stays usable");
+            app.bots.error = None;
+            let _ = remote_open(&mut app, "g1".into(), false, Some("default".into()));
+            assert!(app.bots.error.is_none(), "the served profile is addressed");
+        });
+    }
+
+    #[test]
+    fn a_duplicate_group_id_is_read_from_the_profile_that_owns_it() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let _ = remote_app(&mut app);
+            let mut foreign = row("g1", "Alpha foreign", "studio", "p2");
+            foreign.members = vec![RemoteMember { id: "b1".into(), display_name: "Ada".into() }];
+            let mut local = row("g1", "Local only", "default", "p1");
+            local.members = vec![RemoteMember { id: "b2".into(), display_name: "Bo".into() }];
+            app.bots.remote_groups = vec![foreign, local];
+            app.bots.remote_bots = vec![
+                RemoteBot { id:"b1".into(), name:"ada".into(), display_name:"Ada".into(), emoji:String::new(), description:String::new() },
+                RemoteBot { id:"b2".into(), name:"bo".into(), display_name:"Bo".into(), emoji:String::new(), description:String::new() },
+            ];
+            let _ = update_remote(&mut app, Action::EditGroup("g1".into(), Some("studio".into())));
+            assert!(app.bots.error.is_some() && app.bots.group_form.is_none(), "a foreign row is not edited");
+            app.bots.error = None;
+            let _ = update_remote(&mut app, Action::EditGroup("g1".into(), Some("default".into())));
+            let form = app.bots.group_form.as_ref().unwrap();
+            assert_eq!(form.0, "Local only");
+            assert!(form.1.contains("b2") && form.1.len() == 1);
+            assert_eq!(app.bots.remote_editing.as_ref().unwrap().profile.as_deref(), Some("default"));
+            let audience = Some(mercury_library::RosterAudience::Group { group_id: "g1".into() });
+            let groups = app.bots.remote_groups.clone();
+            assert!(selected_group(&groups[1], &audience, Some("default")), "the active profile's row is selected");
+            assert!(!selected_group(&groups[0], &audience, Some("default")), "the same id on another profile is not");
+            let shown = crate::profiles::tests::text_labels(remote_sidebar(&app));
+            assert_eq!(shown.iter().filter(|label| *label == "Edit").count(), 1, "{shown:?}");
+            app.bots.remote_editing = Some(GroupKey { id: "g1".into(), profile: Some("studio".into()) });
+            app.bots.group_form = Some(("Stale".into(), Default::default()));
+            app.bots.error = None;
+            let _ = update_remote(&mut app, Action::SaveGroup);
+            assert!(app.bots.error.is_some(), "a stale edit target is refused before writing");
+            app.bots.error = None;
+            let _ = update_remote(&mut app, Action::DeleteGroup("g1".into(), Some("studio".into())));
+            assert!(app.bots.error.is_some() && app.bots.remote_deleting.is_none(), "a foreign row is not deleted");
+            app.bots.error = None;
+            let _ = update_remote(&mut app, Action::DeleteGroup("g1".into(), Some("default".into())));
+            assert_eq!(app.bots.remote_deleting.as_ref().unwrap().profile.as_deref(), Some("default"));
+            app.bots.remote_deleting = Some(GroupKey { id: "g1".into(), profile: Some("studio".into()) });
+            app.bots.error = None;
+            let _ = update_remote(&mut app, Action::ConfirmDelete);
+            assert!(app.bots.error.is_some(), "a stale delete target is refused before writing");
+            app.bots.group_form = None;
+            app.bots.remote_editing = None;
+            app.bots.remote_deleting = Some(GroupKey { id: "g1".into(), profile: Some("default".into()) });
+            app.bots.error = None;
+            let labels = crate::profiles::tests::text_labels(remote_view(&app));
+            assert!(labels.iter().any(|label| label.contains("Local only")), "{labels:?}");
+        });
+    }
+
+    #[test]
+    fn the_remote_roster_draws_each_group_with_its_profile() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let _ = remote_app(&mut app);
+            app.bots.remote_groups = vec![row("g1", "Team", "default", "p1"), row("g2", "Team", "studio", "p2")];
+            app.bots.remote_unread = vec!["studio".into()];
+            let labels = crate::profiles::tests::text_labels(remote_sidebar(&app));
+            assert!(labels.iter().any(|label| label == "Team"), "{labels:?}");
+            assert!(labels.iter().any(|label| label == "Team \u{00b7} studio"), "{labels:?}");
+            assert!(labels.iter().any(|label| label.contains("Showing the last known groups")), "{labels:?}");
+            assert_eq!(labels.iter().filter(|label| *label == "Edit").count(), 1, "only the row this window owns can be edited: {labels:?}");
+        });
+    }
+
+    #[tokio::test]
+    async fn a_host_listing_falls_back_only_when_the_gateway_refuses_it() {
+        use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
+        use std::sync::{Arc, Mutex};
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let refusal = Arc::new(Mutex::new(true));
+        let router = Router::new()
+            .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket": "fixture"})) }))
+            .route("/api/ws", get({
+                let calls = calls.clone();
+                let refusal = refusal.clone();
+                move |ws: WebSocketUpgrade| {
+                    let calls = calls.clone();
+                    let refusal = refusal.clone();
+                    async move {
+                        ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| {
+                            let calls = calls.clone();
+                            let refusal = refusal.clone();
+                            async move {
+                                while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                                    let request: Value = serde_json::from_str(&text).unwrap();
+                                    let method = request["method"].as_str().unwrap_or_default().to_owned();
+                                    calls.lock().unwrap().push(method.clone());
+                                    let reply = match method.as_str() {
+                                        "groups.list_all" if *refusal.lock().unwrap() => json!({"jsonrpc":"2.0","id":request["id"],
+                                            "error":{"code":4403,"message":"refused","data":{"reason":"permission_denied"}}}),
+                                        "groups.list_all" => json!({"jsonrpc":"2.0","id":request["id"],
+                                            "error":{"code":-32603,"message":"broken","data":{"reason":"internal_error"}}}),
+                                        "groups.list" => json!({"jsonrpc":"2.0","id":request["id"],"result":{"groups":[{"id":"g1","name":"Team"}]}}),
+                                        _ => json!({"jsonrpc":"2.0","id":request["id"],
+                                            "error":{"code":-32601,"message":"missing","data":{"reason":"method_not_found"}}}),
+                                    };
+                                    if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                                }
+                            }
+                        })
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let conn = super::super::remote::Connection::new(root.path().to_owned(), super::super::remote::Route::Remote {
+            profile: None, origin, stock_base: None, token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
+        }, Default::default());
+        match list_groups(conn.clone()).await.unwrap() {
+            GroupListing::Scoped(rows) => assert_eq!(rows.len(), 1, "a refused host listing keeps the profile list"),
+            GroupListing::Host { .. } => panic!("a refused host listing is not host coverage"),
+        }
+        *refusal.lock().unwrap() = false;
+        assert!(list_groups(conn.clone()).await.is_err(), "a broken host listing is reported, not replaced");
+        assert_eq!(calls.lock().unwrap().iter().filter(|method| *method == "groups.list").count(), 1,
+            "the fallback ran once, for the refusal only");
+        conn.close();
+        server.abort();
+    }
+}
