@@ -77,7 +77,7 @@
     "crates/engine/src/environment.rs#legacy": 27,
     "crates/engine/src/lib.rs#execute": 64,
     "crates/engine/src/lib.rs#handle_tool": 50,
-    "crates/engine/src/lib.rs#run_model": 300,
+    "crates/engine/src/lib.rs#run_model": 299,
     "crates/engine/src/mcp_oauth.rs#callback_at": 26,
     "crates/engine/src/memory.rs#parse_operations": 26,
     "crates/engine/src/memory.rs#plan": 29,
