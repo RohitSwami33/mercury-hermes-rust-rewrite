@@ -255,8 +255,25 @@ async fn tool_prompt(
     }
 }
 
-#[tokio::test]
-async fn first_native_tool_for_live_voice_acks_once_and_stops_with_the_turn() {
+// These fixtures run a cold model turn, a tool approval and the voice driver
+// in one debug binary. On macOS the first redaction regex can exhaust a
+// default worker stack. Keep the extra space local to the two voice fixtures.
+fn run_voice_fixture(test: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(4 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(test);
+}
+
+#[test]
+fn first_native_tool_for_live_voice_acks_once_and_stops_with_the_turn() {
+    run_voice_fixture(check_live_voice_ack());
+}
+
+async fn check_live_voice_ack() {
     let root = tempfile::tempdir().unwrap();
     let model = Model::new().await.with_stock_adapter(crate::STOCK_ADAPTER);
     let mut fixture = Fixtures::start().await;
@@ -325,8 +342,12 @@ async fn first_native_tool_for_live_voice_acks_once_and_stops_with_the_turn() {
     gateway.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn disabled_and_unavailable_voice_cues_leave_the_native_tool_unchanged() {
+#[test]
+fn disabled_and_unavailable_voice_cues_leave_the_native_tool_unchanged() {
+    run_voice_fixture(check_unavailable_voice_cues());
+}
+
+async fn check_unavailable_voice_cues() {
     for enabled in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let model = Model::new().await.with_stock_adapter(crate::STOCK_ADAPTER);
