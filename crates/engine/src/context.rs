@@ -166,6 +166,16 @@ pub(crate) fn trim_for_body_cap(provider: &Provider, size: usize) -> usize {
     (ceiling.min(size) * 3 / 4).max(1_024)
 }
 
+/// The budget to retry a refused request with. A byte cap only trims this request; every
+/// other overflow also lowers what the route is believed to take.
+pub(crate) fn overflow_budget(provider: &Provider, size: usize, byte_cap: bool) -> usize {
+    if byte_cap {
+        trim_for_body_cap(provider, size)
+    } else {
+        note_overflow(provider, size)
+    }
+}
+
 /// Bound optional standing context after assembling the native request.
 pub(crate) fn ego_budget(provider: &Provider, used: usize) -> usize {
     let key = route_window_key(provider);
