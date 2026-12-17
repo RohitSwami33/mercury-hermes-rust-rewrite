@@ -104,7 +104,7 @@
     "crates/gateway/src/catalog.rs#delete_bot": 27,
     "crates/gateway/src/client.rs#open": 31,
     "crates/gateway/src/governed_archive.rs#search_governed_archive": 26,
-    "crates/gateway/src/lib.rs#create": 58,
+    "crates/gateway/src/lib.rs#create": 54,
     "crates/gateway/src/lib.rs#dispatch": 163,
     "crates/gateway/src/lib.rs#handle_event": 34,
     "crates/gateway/src/lib.rs#mutate": 48,
