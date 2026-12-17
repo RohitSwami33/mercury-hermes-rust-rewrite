@@ -1116,7 +1116,7 @@ fn starts_hidden_turn(text: &str, stopped: bool) -> bool {
 /// A hidden prompt that draws no row opens its own turn: a private prompt and no user entry, so the
 /// reply before it never folds into the work that follows. A `[System:` recovery nudge, and a prompt
 /// that continues a stopped reply, open nothing. Mirrors the upstream desktop's hidden-turn.ts.
-fn admit_hidden_prompt(history: &mut History, row: &Value, model: &str) {
+fn admit_hidden_prompt(history: &mut History, row: &Value, model: &str, open_hidden: &mut Option<String>) {
     let text = row["text"].as_str().or_else(|| row["content"].as_str()).unwrap_or_default();
     let stopped = history.turns.last().is_some_and(|turn| turn.status == Status::Interrupted);
     if starts_hidden_turn(text, stopped) {
@@ -1129,14 +1129,15 @@ fn admit_hidden_prompt(history: &mut History, row: &Value, model: &str) {
             entries: vec![],
             status: Status::Complete,
         });
+        *open_hidden = inflight::submission(row);
     }
 }
 
 /// A stored user row opens a turn, continues the saved prompt's turn, or - when it is a hidden
 /// prompt - admits a background turn. Extracted so history() stays within the complexity ceiling.
-fn admit_user_row(history: &mut History, row: &Value, text: &str, hidden: bool, saved_prompt: Option<usize>, index: usize, model: &str) {
+fn admit_user_row(history: &mut History, row: &Value, text: &str, hidden: bool, saved_prompt: Option<usize>, index: usize, model: &str, open_hidden: &mut Option<String>) {
     if hidden {
-        admit_hidden_prompt(history, row, model);
+        admit_hidden_prompt(history, row, model, open_hidden);
         return;
     }
     if saved_prompt.is_some_and(|prompt| index > prompt) {
@@ -1154,17 +1155,29 @@ fn admit_user_row(history: &mut History, row: &Value, text: &str, hidden: bool, 
     });
 }
 
-/// A live hidden heartbeat is its own background turn. The snapshot can trail it: when its prompt
-/// row is not stored yet it needs a promptless target, so the running flag and the next delta land
-/// on it instead of the prior visible answer; when the row IS stored, the streamed prefix is
-/// reconciled into that turn so a refresh keeps it and the following delta appends. A correction
-/// continuation is left to the saved-turn path.
-fn admit_hidden_heartbeat(history: &mut History, snapshot: &Value, model: &str) {
+/// A live hidden heartbeat is the unfinished submission. A recovery nudge and a prompt continuing a
+/// stopped reply go on with the turn they are in, so their streamed prefix is reconciled onto it
+/// instead of opening a second turn. A fresh heartbeat matches the turn its saved row opened by its
+/// submission ID when present - a second heartbeat does not reuse the first one's completed turn -
+/// and when its row is not stored yet it gets a promptless target so the running flag and the next
+/// delta land on it instead of the prior visible answer.
+fn admit_hidden_heartbeat(history: &mut History, snapshot: &Value, model: &str, open_hidden: Option<&str>) {
     let Some(live) = (snapshot["running"] == true).then_some(&snapshot["inflight"])
         .filter(|live| live["display_kind"] == "hidden")
         .filter(|live| live["corrections"].as_array().is_none_or(|items| items.is_empty()))
     else { return };
-    let matched = history.turns.last().is_some_and(|turn| turn.prompt.is_empty());
+    let text = live["user"].as_str().or_else(|| live["content"].as_str()).unwrap_or_default();
+    let stopped = history.turns.last().is_some_and(|turn| turn.status == Status::Interrupted);
+    if !starts_hidden_turn(text, stopped) {
+        let matched = !history.turns.is_empty();
+        inflight::restore(history, live, "", matched, model);
+        return;
+    }
+    let live_id = inflight::submission(live);
+    let matched = match live_id.as_deref() {
+        Some(id) => open_hidden == Some(id) && history.turns.last().is_some_and(|turn| turn.prompt.is_empty()),
+        None => history.turns.last().is_some_and(|turn| turn.prompt.is_empty()),
+    };
     inflight::restore(history, live, "", matched, model);
 }
 
@@ -1178,6 +1191,7 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
         .ok_or(tr("The gateway returned no session history"))?;
     let mut history = History::default();
     let model = snapshot["info"]["model"].as_str().unwrap_or_default();
+    let mut open_hidden: Option<String> = None;
     let live = (snapshot["running"] == true).then_some(&snapshot["inflight"])
         .filter(|live| live["display_kind"] != "hidden")
         .and_then(|live| Some((live, live["user"].as_str().filter(|s| !s.is_empty())?)));
@@ -1190,7 +1204,7 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
             .unwrap_or_default()
             .to_owned();
         match row["role"].as_str() {
-            Some("user") => admit_user_row(&mut history, row, &text, hidden, saved_prompt, index, model),
+            Some("user") => admit_user_row(&mut history, row, &text, hidden, saved_prompt, index, model, &mut open_hidden),
             Some("assistant") => {
                 if let Some(turn) = history.turns.last_mut() {
                     let metadata = &row["display_metadata"];
@@ -1243,7 +1257,7 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
     if let Some((live, prompt)) = live {
         inflight::restore(&mut history, live, prompt, saved_prompt.is_some(), model);
     }
-    admit_hidden_heartbeat(&mut history, snapshot, model);
+    admit_hidden_heartbeat(&mut history, snapshot, model, open_hidden.as_deref());
     if let Some(last) = history.turns.last_mut() {
         if snapshot["running"] == true {
             last.status = Status::Running;
