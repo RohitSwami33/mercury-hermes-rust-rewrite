@@ -9,7 +9,7 @@ use mercury_engine::{
     portal,
 };
 use iced::{
-    Alignment, Border, Element, Fill, Font, Length, Task,
+    Alignment, Border, Element, Fill, Length, Task,
     widget::{Space, button, column, container, responsive, row, scrollable, text_input, toggler},
 };
 use serde::{Deserialize, Serialize};
@@ -1371,10 +1371,14 @@ impl Mercury {
     }
 }
 
+fn picker_title() -> iced::widget::Text<'static> {
+    text(tr("Select a model")).size(16).font(ui::medium())
+}
+
 pub(super) fn picker(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let head = row![
-        text(tr("Select a model")).size(16).font(medium()),
+        picker_title(),
         Space::new().width(Fill),
         button(text("×").size(20))
             .on_press(Message::Models(Action::Close))
@@ -1414,7 +1418,7 @@ pub(super) fn picker(app: &Mercury) -> Element<'_, Message> {
             query.is_empty() || normalize(&format!("{} {} {label}", model.id, model.name)).contains(&query)
         }).take(150 - count).peekable();
         if matches.peek().is_some() && app.config.kind == ProviderKind::CliProxyApi {
-            list = list.push(container(text(label.to_owned()).size(12).font(medium()).color(p.muted))
+            list = list.push(container(text(label.to_owned()).size(12).font(ui::medium()).color(p.muted))
                 .padding([6, 8]));
         }
         for model in matches {
@@ -1941,12 +1945,6 @@ fn normalize(value: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .collect()
 }
-fn medium() -> Font {
-    Font {
-        weight: iced::font::Weight::Medium,
-        ..Font::DEFAULT
-    }
-}
 
 fn group_label<'a>(config: &'a Config, group: &'a str) -> &'a str {
     config.cliproxyapi.as_ref().map_or_else(
@@ -1997,6 +1995,88 @@ const FOCUS_TARGETS: [&str; 11] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_title_keeps_the_ui_font_when_emphasized() {
+        use iced_core::{
+            layout::Limits,
+            renderer::Headless,
+            text::Paragraph,
+            widget::{Tree, text::State},
+        };
+        type TitleState = State<<iced::Renderer as iced_core::text::Renderer>::Paragraph>;
+
+        crate::interaction_tests::isolated_ui_test(|| {
+            let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+                crate::appearance::UI_FONT, 16.into(), Some("tiny-skia"),
+            )).unwrap();
+            let mut title: Element<'_, Message> = picker_title().into();
+            let mut tree = Tree::new(&title);
+            let _ = title.as_widget_mut().layout(
+                &mut tree, &renderer, &Limits::new(iced::Size::ZERO, iced::Size::new(680.0, 100.0)),
+            );
+            let font = tree.state.downcast_ref::<TitleState>().raw().font();
+            assert_eq!(font.family, crate::appearance::UI_FONT.family);
+            assert_eq!(font.weight, iced::font::Weight::Medium);
+        });
+    }
+
+    #[test]
+    fn picker_shows_cliproxyapi_group_headings_only_for_matching_listed_groups() {
+        use crate::interaction_tests::element_texts;
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config.kind = ProviderKind::CliProxyApi;
+            app.models.catalog = vec![
+                Model {
+                    id: "alpha-model".into(),
+                    name: "Alpha Model".into(),
+                    provider_groups: vec!["team-blue".into()],
+                    ..Default::default()
+                },
+                Model {
+                    id: "beta-model".into(),
+                    name: "Beta Model".into(),
+                    provider_groups: vec!["team-red".into()],
+                    ..Default::default()
+                },
+            ];
+            let blue = group_label(&app.config, "team-blue").to_owned();
+            let red = group_label(&app.config, "team-red").to_owned();
+            let labels = element_texts(picker(&app));
+            assert!(
+                labels.contains(&blue),
+                "a matching CLIProxyAPI group shows its heading: {labels:?}"
+            );
+            assert!(
+                labels.contains(&red),
+                "a matching CLIProxyAPI group shows its heading: {labels:?}"
+            );
+
+            app.models.query = "alpha".into();
+            let labels = element_texts(picker(&app));
+            assert!(
+                labels.contains(&blue),
+                "the matching group keeps its heading: {labels:?}"
+            );
+            assert!(
+                !labels.contains(&red),
+                "a group filtered out by the search hides its heading: {labels:?}"
+            );
+
+            app.models.query.clear();
+            app.config.kind = ProviderKind::Auto;
+            let labels = element_texts(picker(&app));
+            assert!(
+                !labels.contains(&blue),
+                "another provider does not show a CLIProxyAPI group heading: {labels:?}"
+            );
+            assert!(
+                !labels.contains(&red),
+                "another provider does not show a CLIProxyAPI group heading: {labels:?}"
+            );
+        });
+    }
 
     #[test]
     fn presets_keep_their_names_and_bases() {
