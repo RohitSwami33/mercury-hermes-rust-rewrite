@@ -100,6 +100,7 @@ mod gateway_oauth;
 mod bot_screen;
 mod teams;
 mod handoff_ipc;
+mod recovery;
 #[cfg(target_os = "macos")] mod macos_uri;
 static HANDOFF_PRIMARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -123,6 +124,9 @@ fn quick_entry_window_event(event: iced::Event, _status: iced::event::Status, id
         _ => None,
     }
 }
+/// Only the first desktop process owns the recovery records: a secondary window and a handoff
+/// client must neither report a crash nor consume the primary's notice.
+fn owns_recovery(primary: bool, secondary: bool) -> bool { primary && !secondary }
 fn secondary_session() -> Option<String> {
     let mut args = std::env::args();
     while let Some(arg) = args.next() { if arg == "--open-session" { return args.next().filter(|id| !id.is_empty() && id.len() < 200 && !id.starts_with('-')); } }
@@ -602,6 +606,8 @@ struct Mercury {
     sync: sync::State,
     /// A window opened with `--open-session`: it keeps no tab list and runs no background services.
     secondary: bool,
+    /// The notice a previous unexpected exit left, shown once the window is usable.
+    recovery: Option<recovery::Record>,
     main_window_ready: bool,
     stream_mode: tokio::sync::watch::Sender<stream_pacing::Mode>,
     visibility_revision: u64,
@@ -658,7 +664,7 @@ impl Mercury {
             draft_files: attachments::DraftFiles::default(),
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
-            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
+            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, recovery: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
             tabs: tabs::State::default(),
             commands: commands::Commands::default(),
@@ -696,6 +702,7 @@ impl Mercury {
                 app.secondary = requested.is_some();
                 app.pets.load_active(library.root());
                 app.library = Some(library);
+                app.start_recovery();
                 let active = app.startup_catalog(requested.as_deref());
                 app.restore_gateway_chat(active);
             }
@@ -811,6 +818,30 @@ impl Mercury {
         self.banner = Some(Banner { text, error: true });
     }
     fn note(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: false }); }
+    /// The profile folder whose records this window owns, if it is the first desktop process.
+    fn recovery_root(&self) -> Option<PathBuf> {
+        let primary = HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed);
+        if !owns_recovery(primary, self.secondary) { return None; }
+        self.library.as_ref().map(|library| library.root().to_owned())
+    }
+    /// Keep a previous unexpected exit as a pending notice, and record this launch as running.
+    fn start_recovery(&mut self) {
+        if let Some(root) = self.recovery_root() { self.recovery = recovery::begin(&root); }
+    }
+    /// A deliberate exit (quitting, or handing off to the installer): the next launch is normal.
+    fn finish_recovery(&self) {
+        if let Some(root) = self.recovery_root() { recovery::finished(&root); }
+    }
+    /// Show the one notice after the main window can draw it, then consume it.
+    fn notice_recovery(&mut self, was_ready: bool) {
+        if !self.main_window_ready { return; }
+        if was_ready { return; }
+        if self.recovery.take().is_none() { return; }
+        if let Some(root) = self.library.as_ref().map(|library| library.root().to_owned()) {
+            recovery::noticed(&root);
+            self.note(recovery::notice(&root));
+        }
+    }
     /// The machine and profile a project folder is chosen for.
     fn project_owner(&self) -> ProjectOwner {
         (self.connections.config.mode, self.chat.route_event_key(), self.library.as_ref().map(|library| library.root().to_owned()))
@@ -2223,6 +2254,7 @@ impl Mercury {
                 self.messaging.shutdown();
                 self.project_discovery.stop();
                 if let Some(cancel) = self.portal_cancel.take() { cancel.cancel(); }
+                self.finish_recovery();
                 return iced::exit();
             }
             Message::SystemTheme(mode) => {
@@ -2380,6 +2412,7 @@ impl Mercury {
                 // open. The theme lookup delays the open, so the focus task cannot
                 // ride along with the rest of the startup batch.
                 let focus = if self.main_window_ready && !was_ready { widget::operation::focus(COMPOSER_ID) } else { Task::none() };
+                self.notice_recovery(was_ready);
                 // The first window: come forward like any launched app (Electron does), so the window
                 // opens on the Space the user is looking at instead of behind a full-screen app.
                 if self.webview.window.is_none() && let Some(main) = id {
@@ -2870,6 +2903,92 @@ mod project_folder_tests {
             let _ = app.update(Message::AddWorkspace);
             assert_eq!(paths(&app), [folder.path().canonicalize().unwrap()]);
             assert!(app.banner.is_none());
+        });
+    }
+
+    #[test]
+    fn only_the_first_desktop_process_owns_a_recovery_record() {
+        assert!(owns_recovery(true, false));
+        assert!(!owns_recovery(true, true), "a secondary window is not the owner");
+        assert!(!owns_recovery(false, false), "a handoff client is not the owner");
+        assert!(!owns_recovery(false, true));
+    }
+
+    #[test]
+    fn the_recovery_records_belong_to_the_first_desktop_process_only() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            HANDOFF_PRIMARY.store(false, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(app.recovery_root(), None, "a handoff client owns nothing");
+            HANDOFF_PRIMARY.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(app.recovery_root(), Some(root.clone()));
+            app.start_recovery();
+            assert_eq!(app.recovery, None, "a fresh profile has no notice");
+            assert!(recovery::begin(&root).is_some(), "the primary launch recorded itself");
+            recovery::noticed(&root);
+            app.finish_recovery();
+            app.secondary = true;
+            assert_eq!(app.recovery_root(), None, "a secondary window owns nothing");
+            app.secondary = false;
+            recovery::begin(&root);
+            app.finish_recovery();
+            assert_eq!(recovery::begin(&root), None, "a deliberate exit clears the running record");
+            recovery::noticed(&root);
+            recovery::finished(&root);
+            HANDOFF_PRIMARY.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn a_recovery_notice_is_shown_once_the_main_window_is_usable() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let _ = recovery::begin(&root);
+            app.recovery = recovery::begin(&root);
+            assert!(app.recovery.is_some(), "an abandoned run leaves a notice");
+            let main = app.webview.window.expect("startup reserves the main window");
+
+            app.main_window_ready = false;
+            app.recovery = recovery::begin(&root);
+            let _ = app.update(Message::WindowId(Some(iced::window::Id::unique())));
+            assert!(app.banner.is_none(), "no notice before the window is ready");
+            assert!(app.recovery.is_some(), "the notice waits for the main window");
+
+            app.main_window_ready = false;
+            app.recovery = None;
+            let _ = app.update(Message::WindowId(Some(main)));
+            assert!(app.banner.is_none(), "a ready window with no notice shows nothing");
+
+            app.main_window_ready = false;
+            app.recovery = recovery::begin(&root);
+            let _ = app.update(Message::WindowId(Some(main)));
+            let notice = app.banner.take().expect("the restored window shows the one notice");
+            assert!(notice.text.contains(&root.display().to_string()), "{}", notice.text);
+            assert!(!notice.error);
+            assert!(!root.join("desktop-recovery.json").exists(), "the shown notice is consumed");
+
+            let _ = app.update(Message::WindowId(Some(main)));
+            assert!(app.banner.is_none(), "a later window event shows nothing again");
+            recovery::finished(&root);
+            assert_eq!(recovery::begin(&root), None, "a clean exit starts normally");
+            recovery::finished(&root);
+        });
+    }
+
+    #[test]
+    fn quitting_clears_the_running_record() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            HANDOFF_PRIMARY.store(true, std::sync::atomic::Ordering::Relaxed);
+            recovery::begin(&root);
+            let _ = app.update(Message::Close);
+            assert_eq!(recovery::begin(&root), None, "quitting is a deliberate exit");
+            recovery::noticed(&root);
+            recovery::finished(&root);
+            HANDOFF_PRIMARY.store(false, std::sync::atomic::Ordering::Relaxed);
         });
     }
 }
