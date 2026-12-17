@@ -2490,6 +2490,30 @@ mod tests {
     }
 
     #[test]
+    fn only_a_listed_model_or_the_portals_auto_can_be_picked() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            let mut pick = |app: &mut crate::Mercury, id: &str, group: Option<&str>| {
+                let _ = app.update(Message::Models(Action::Select(id.into(), group.map(str::to_owned))));
+                app.config.model.clone()
+            };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.models.catalog = vec![route_model("kimi-k3", "responses", &[])];
+            assert_eq!(pick(&mut app, "unlisted", None), "other");
+            assert_eq!(pick(&mut app, "kimi-k3", Some("team")), "other", "the model is not in that group");
+            assert_eq!(pick(&mut app, portal::AUTO_MODEL, None), "other", "Auto belongs to the portal");
+            assert_eq!(pick(&mut app, "kimi-k3", None), "kimi-k3");
+
+            app.config = Config { model: "seed".into(), ..app.portal_config() };
+            assert!(app.is_portal());
+            app.models.catalog.clear();
+            assert_eq!(pick(&mut app, "unlisted", None), "seed");
+            assert_eq!(pick(&mut app, portal::AUTO_MODEL, Some("team")), "seed", "Auto has no group");
+            assert_eq!(pick(&mut app, portal::AUTO_MODEL, None), portal::AUTO_MODEL);
+        });
+    }
+
+    #[test]
     fn presets_choose_their_provider_kind() {
         crate::interaction_tests::isolated_ui_test(|| {
             for (preset, kind) in [
