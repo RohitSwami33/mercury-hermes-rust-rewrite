@@ -20,6 +20,8 @@ A group may contain up to 100 related upstream commits, 80 files and 40 KiB of p
 
 The workflow has a five-minute timeout. Its own job token creates one immutable branch at `port/auto-<digest>` and one unmerged PR per group. The broker can exit after dispatch and proceed to the next group. Reconcile pending submissions against the PR author, branch and head before retrying. A closed PR stays closed. A dispatch receipt alone does not establish publication.
 
+In **Settings → Actions → General → Workflow permissions**, enable **Allow GitHub Actions to create and approve pull requests**. The job only creates PRs. Keep the default token read-only. On retry the publisher compares the complete PR body, including sorted upstream and issue references and the patch digest. A mismatch stops publication and leaves the existing PR untouched.
+
 Run the validator tests with `rustc --edition=2021 --test scripts/port-publisher.rs -o /tmp/port-tests && /tmp/port-tests`.
 
 ## What CI runs

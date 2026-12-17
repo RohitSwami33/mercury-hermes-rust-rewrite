@@ -120,7 +120,40 @@ fn make_commit(tree: &str, base: &str, subject: &str) -> String {
     );
     String::from_utf8(sha).unwrap().trim().to_owned()
 }
+fn provenance(upstream: &str, issues: &str, digest: &str) -> String {
+    let repo = include_str!("upstream-brief.sh")
+        .lines()
+        .find_map(|line| line.strip_prefix("repo=https://github.com/"))
+        .expect("upstream repository");
+    let mut body = String::from("## Upstream changes\n\n");
+    for sha in upstream.split(',').collect::<BTreeSet<_>>() {
+        body.push_str(&format!("- https://github.com/{repo}/commit/{sha}\n"))
+    }
+    for issue in issues
+        .split(',')
+        .filter(|v| !v.is_empty())
+        .collect::<BTreeSet<_>>()
+    {
+        body.push_str(&format!("\nRefs #{issue}\n"))
+    }
+    body.push_str(&format!("\n## Verification\n\nThe publisher checked the paths, modes, patch digest and resulting Git tree. It does not run submitted code.\n\nPatch SHA-256 `{digest}`\n"));
+    body
+}
+
+fn matches_receipt(expected: &str, actual: &str) -> bool {
+    // GitHub may normalize line endings. Never edit a PR to make a retry match.
+    expected.lines().eq(actual.lines())
+}
+
 fn main() {
+    if env::args().nth(1).as_deref() == Some("verify-receipt") {
+        let dir = PathBuf::from(field("RUNNER_TEMP"));
+        let expected = fs::read_to_string(dir.join("port-body")).expect("missing expected body");
+        let actual = fs::read_to_string(dir.join("port-receipt")).expect("missing PR body");
+        check(matches_receipt(&expected, &actual),
+            "PR provenance mismatch (upstream commits, issue references, digest or body). Existing PR left unchanged");
+        return;
+    }
     let base = field("BASE");
     let tree = field("TREE");
     let digest = field("DIGEST");
@@ -165,18 +198,7 @@ fn main() {
         "paths or modes",
     );
     check(git(&["write-tree"]) == tree, "tree mismatch");
-    let repo = include_str!("upstream-brief.sh")
-        .lines()
-        .find_map(|line| line.strip_prefix("repo=https://github.com/"))
-        .expect("upstream repository");
-    let mut body = String::from("## Upstream changes\n\n");
-    for sha in upstream.split(',') {
-        body.push_str(&format!("- https://github.com/{repo}/commit/{sha}\n"))
-    }
-    for issue in issues.split(',').filter(|v| !v.is_empty()) {
-        body.push_str(&format!("\nRefs #{issue}\n"))
-    }
-    body.push_str(&format!("\n## Verification\n\nThe publisher checked the paths, modes, patch digest and resulting Git tree. It does not run submitted code.\n\nPatch SHA-256 `{digest}`\n"));
+    let body = provenance(&upstream, &issues, &digest);
     let commit = make_commit(&tree, &base, &title);
     check(hex(&commit, 40), "commit ID");
     let dir = PathBuf::from(field("RUNNER_TEMP"));
@@ -192,6 +214,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn matching_retry_accepts_the_same_group_in_any_order() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let digest = "c".repeat(64);
+        let actual = provenance(&format!("{a},{b}"), "657,658", &digest);
+        let repeat = provenance(&format!("{b},{a}"), "658,657", &digest);
+        assert!(matches_receipt(&actual, &actual));
+        assert!(matches_receipt(&repeat, &actual.replace('\n', "\r\n")));
+    }
+    #[test]
+    fn same_patch_cannot_claim_other_commits_or_issues() {
+        let sha = "a".repeat(40);
+        let digest = "c".repeat(64);
+        let existing = provenance(&sha, "657", &digest);
+        for requested in [
+            provenance(&"b".repeat(40), "657", &digest),
+            provenance(&sha, "658", &digest),
+            provenance(&sha, "", &digest),
+            provenance(&sha, "657", &"d".repeat(64)),
+        ] {
+            assert!(!matches_receipt(&requested, &existing));
+        }
+    }
     #[test]
     fn batches_keep_multiple_upstream_commits() {
         let a = "a".repeat(40);

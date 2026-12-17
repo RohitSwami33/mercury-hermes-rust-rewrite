@@ -102,8 +102,11 @@ jobs:
             existing=$(gh api "$repo/pulls" -f head="$branch" -f base=main \
               -f title="$(cat "$RUNNER_TEMP/port-title")" -F body=@"$RUNNER_TEMP/port-body" --jq .number)
           fi
-          gh api "$repo/pulls/$existing" | jq -e --arg sha "$commit" --arg repo "$GITHUB_REPOSITORY" '
+          gh api "$repo/pulls/$existing" > "$RUNNER_TEMP/port-pr.json"
+          jq -ej '.body | strings' "$RUNNER_TEMP/port-pr.json" > "$RUNNER_TEMP/port-receipt"
+          env -u GH_TOKEN "$RUNNER_TEMP/publisher" verify-receipt
+          jq -e --arg sha "$commit" --arg repo "$GITHUB_REPOSITORY" '
             select(.user.login == "github-actions[bot]" and .head.repo.full_name == $repo and
-                   .head.sha == $sha and .base.ref == "main") | {html_url,state,merged}'
+                   .head.sha == $sha and .base.ref == "main") | {html_url,state,merged}' "$RUNNER_TEMP/port-pr.json"
           gh api "$repo/commits/$commit" | jq -e '
             .author.login == "github-actions[bot]" and .committer.login == "github-actions[bot]"'
