@@ -474,7 +474,7 @@ enum Message {
     WorkspacePath(String), AddWorkspace, SelectWorkspace(Option<String>), BrowseWorkspace, ProjectDiscovery(project_discovery::Action),
     RenameWorkspace(String), MoveWorkspace(String, bool), WorkspaceName(String), SaveWorkspaceName, CancelWorkspaceRename, WorkspaceMemorySynced(Result<serde_json::Value,String>),
     ArchiveResults(ArchiveScope, Result<serde_json::Value, String>), DismissArchiveResults, OpenPluginPage(plugin_pages::Page), OpenPluginLink(String), Updates(updates::Action), MachineVersions(machine_versions::Action),
-    FolderChosen(u64, Result<Option<PathBuf>, String>), Dismiss,
+    FolderChosen(u64, Result<Option<PathBuf>, String>), Dismiss, DismissRecovery,
     RenameStart, RenameChanged(String), RenameSave, Copy(String), Link(String),
     Scrolled(bool, bool, widget::scrollable::AbsoluteOffset), JumpToLatest, ChatAnchorMeasured(bool, Option<chat_scroll::Anchor>), RestoreChatScroll(u64), ApplyChatScroll(u64, bool, Option<widget::scrollable::AbsoluteOffset>), FinishChatScrollRestore(u64),
     Files(files::Action), Git(git::GitMessage), Import(imports::Message), Close,
@@ -534,7 +534,7 @@ impl fmt::Debug for Message {
             Self::CancelWorkspaceRename => "CancelWorkspaceRename", Self::WorkspaceMemorySynced(_) => "WorkspaceMemorySynced",
             Self::Updates(_) => "Updates", Self::MachineVersions(_) => "MachineVersions", Self::OpenPluginPage(_) => "OpenPluginPage", Self::OpenPluginLink(_) => "OpenPluginLink", Self::ArchiveResults(..) => "ArchiveResults", Self::DismissArchiveResults => "DismissArchiveResults",
             Self::BrowseWorkspace => "BrowseWorkspace", Self::FolderChosen(..) => "FolderChosen", Self::ProjectDiscovery(_) => "ProjectDiscovery",
-            Self::Dismiss => "Dismiss", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
+            Self::Dismiss => "Dismiss", Self::DismissRecovery => "DismissRecovery", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
             Self::RenameSave => "RenameSave", Self::Copy(_) => "Copy", Self::Link(_) => "Link",
             Self::Scrolled(..) => "Scrolled", Self::JumpToLatest => "JumpToLatest", Self::ChatAnchorMeasured(..) => "ChatAnchorMeasured", Self::RestoreChatScroll(_) => "RestoreChatScroll", Self::ApplyChatScroll(..) => "ApplyChatScroll", Self::FinishChatScrollRestore(_) => "FinishChatScrollRestore",
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
@@ -608,6 +608,8 @@ struct Mercury {
     secondary: bool,
     /// The notice a previous unexpected exit left, shown once the window is usable.
     recovery: Option<recovery::Record>,
+    /// A previous unexpected exit's notice, above every screen until dismissed.
+    recovery_notice: Option<String>,
     main_window_ready: bool,
     stream_mode: tokio::sync::watch::Sender<stream_pacing::Mode>,
     visibility_revision: u64,
@@ -664,7 +666,7 @@ impl Mercury {
             draft_files: attachments::DraftFiles::default(),
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
-            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, recovery: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
+            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
             tabs: tabs::State::default(),
             commands: commands::Commands::default(),
@@ -839,7 +841,7 @@ impl Mercury {
         if self.recovery.take().is_none() { return; }
         if let Some(root) = self.library.as_ref().map(|library| library.root().to_owned()) {
             recovery::noticed(&root);
-            self.note(recovery::notice(&root));
+            self.recovery_notice = Some(recovery::notice(&root));
         }
     }
     /// The machine and profile a project folder is chosen for.
@@ -2017,6 +2019,7 @@ impl Mercury {
             Message::BrowseWorkspace => return self.browse_project_folder(false),
             Message::FolderChosen(id, chosen) => return self.project_folder_chosen(id, chosen),
             Message::Dismiss => self.banner = None,
+            Message::DismissRecovery => self.recovery_notice = None,
             Message::RenameStart => self.rename = self.current.as_ref().map(|s| s.title.clone()),
             Message::RenameChanged(value) => self.rename = Some(value),
             Message::RenameSave => {
@@ -2953,28 +2956,62 @@ mod project_folder_tests {
             app.main_window_ready = false;
             app.recovery = recovery::begin(&root);
             let _ = app.update(Message::WindowId(Some(iced::window::Id::unique())));
-            assert!(app.banner.is_none(), "no notice before the window is ready");
+            assert!(app.recovery_notice.is_none(), "no notice before the window is ready");
             assert!(app.recovery.is_some(), "the notice waits for the main window");
 
             app.main_window_ready = false;
             app.recovery = None;
             let _ = app.update(Message::WindowId(Some(main)));
-            assert!(app.banner.is_none(), "a ready window with no notice shows nothing");
+            assert!(app.recovery_notice.is_none(), "a ready window with no notice shows nothing");
 
             app.main_window_ready = false;
             app.recovery = recovery::begin(&root);
             let _ = app.update(Message::WindowId(Some(main)));
-            let notice = app.banner.take().expect("the restored window shows the one notice");
-            assert!(notice.text.contains(&root.display().to_string()), "{}", notice.text);
-            assert!(!notice.error);
+            let notice = app.recovery_notice.clone().expect("the usable window shows the one notice");
+            assert!(notice.contains(&root.display().to_string()), "{notice}");
+            assert!(!notice.contains("restored"), "no restoration claim before Restore finishes");
             assert!(!root.join("desktop-recovery.json").exists(), "the shown notice is consumed");
 
             let _ = app.update(Message::WindowId(Some(main)));
-            assert!(app.banner.is_none(), "a later window event shows nothing again");
+            assert!(app.recovery_notice.is_some(), "a later window event shows nothing new");
+            let _ = app.update(Message::DismissRecovery);
+            assert!(app.recovery_notice.is_none(), "the notice can be dismissed");
             recovery::finished(&root);
             assert_eq!(recovery::begin(&root), None, "a clean exit starts normally");
             recovery::finished(&root);
         });
+    }
+
+    #[test]
+    fn a_settings_launch_shows_the_recovery_notice_and_keeps_a_startup_error() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let _ = recovery::begin(&root);
+            app.recovery = recovery::begin(&root);
+            assert!(app.recovery.is_some(), "an abandoned run leaves a notice");
+            app.screen = Screen::Provider;
+            app.settings_view = settings::View::Gateways;
+            app.banner = Some(Banner { text: "startup failed".into(), error: true });
+            let main = app.webview.window.expect("startup reserves the main window");
+            app.main_window_ready = false;
+            let _ = app.update(Message::WindowId(Some(main)));
+            assert_eq!(
+                app.banner.as_ref().map(|banner| (banner.text.as_str(), banner.error)),
+                Some(("startup failed", true)),
+                "the recovery notice does not replace the startup error"
+            );
+            let notice = app.recovery_notice.clone().expect("the notice shows while a settings page is open");
+            let texts = interaction_tests::element_texts(app.view());
+            assert!(texts.iter().any(|text| text.contains(&notice)), "the settings page draws the notice");
+            recovery::finished(&root);
+        });
+    }
+
+    #[test]
+    fn the_recovery_messages_keep_their_debug_names() {
+        assert_eq!(format!("{:?}", Message::DismissRecovery), "DismissRecovery");
+        assert_eq!(format!("{:?}", Message::Dismiss), "Dismiss");
     }
 
     #[test]

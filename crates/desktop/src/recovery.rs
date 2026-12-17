@@ -63,9 +63,9 @@ pub(super) fn finished(root: &Path) {
 /// What the window tells the user, naming the folder that holds the local diagnostics.
 pub(super) fn notice(root: &Path) -> String {
     crate::tr_format!(
-        "Mercury did not close normally last time. Your chats were restored. Local diagnostics: {}",
-        "Mercury 上次未正常关闭，聊天已恢复。本地诊断信息：{}",
-        "Mercury 上次未正常關閉，對話已還原。本機診斷資訊：{}",
+        "Mercury did not close normally last time. Local diagnostics: {}",
+        "Mercury 上次未正常关闭。本地诊断信息：{}",
+        "Mercury 上次未正常關閉。本機診斷資訊：{}",
         root.display()
     )
 }
@@ -165,5 +165,6 @@ mod tests {
         let text = notice(Path::new("/srv/profile"));
         assert!(text.contains("/srv/profile"), "{text}");
         assert!(text.contains("diagnostics"), "{text}");
+        assert!(!text.contains("restored"), "restoration is not claimed before it finishes: {text}");
     }
 }

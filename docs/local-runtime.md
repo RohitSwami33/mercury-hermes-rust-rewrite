@@ -193,7 +193,7 @@ Without a reservation, keep polling. Dropping a receiver discards its pending ev
 
 ## After an unexpected exit
 
-The main window records that it is running in the profile folder, and removes the record when you quit or hand the app to the installer. If the record is still there at the next launch, the previous window did not reach a clean exit. Once the restored window is usable it shows one notice naming the local profile folder, which holds the diagnostics and saved state (the same folder **Settings → Connections → Diagnostics → Open logs** reveals). Dismiss the notice after checking it.
+The main window records that it is running in the profile folder, and removes the record when you quit or hand the app to the installer. If the record is still there at the next launch, the previous window did not reach a clean exit. Once the main window is usable, one notice above every screen names the local profile folder, which holds the diagnostics and saved state (the same folder **Settings → Connections → Diagnostics → Open logs** reveals). Dismiss the notice after checking it.
 
 The notice is consumed only once it is shown. A launch that stops before the window is usable leaves it for the next one, and a newer crash never replaces it. A protocol handoff to an already running window, a secondary chat window opened with `--open-session`, and the headless `gateway`, `--help` and `--version` commands neither create nor consume the notice.
 

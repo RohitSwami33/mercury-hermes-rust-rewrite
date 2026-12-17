@@ -235,7 +235,12 @@ impl Mercury {
         if !self.flipped && let Some(pane) = self.right_pane { panes = panes.push(hairline(p)).push(self.right_sidebar(pane)); }
         if self.flipped && self.sidebar_open { panes = panes.push(hairline(p)).push(self.sidebar()); }
         }
-        let base = container(if portal { column![panes] } else { column![panes, self.statusbar()] }).width(Fill).height(Fill)
+        // Above the panes of every screen, so a window that opens on a settings page shows it too.
+        let mut shell = column![];
+        if let Some(notice) = &self.recovery_notice { shell = shell.push(self.recovery_notice_view(notice)); }
+        shell = shell.push(panes);
+        shell = if portal { shell } else { shell.push(self.statusbar()) };
+        let base = container(shell).width(Fill).height(Fill)
             .style(move |_| container::Style { background: (!portal).then(|| p.background.into()), text_color: Some(p.foreground), ..Default::default() });
         let mut layers = stack![];
         if portal && let Some(artwork) = self.artwork { layers = layers.push(shell_art::layer(shell_art::for_mode(artwork, dark), dark)); }
@@ -868,6 +873,16 @@ impl Mercury {
         let p = palette(self.dark);
         container(row![text(&banner.text).size(12).color(if banner.error { hex(0xcf222e) } else { p.muted }).width(Fill),
             icon_button("close", tr("Dismiss"), Message::Dismiss, p)].spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
+            .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
+    }
+
+    /// The one notice a previous unexpected exit left. It sits above every screen, apart from
+    /// the generic banner, so a startup error and the notice can show together.
+    fn recovery_notice_view<'a>(&self, notice: &'a str) -> Element<'a, Message> {
+        let p = palette(self.dark);
+        container(row![text(notice).size(12).color(p.muted).width(Fill),
+            icon_button("close", tr("Dismiss"), Message::DismissRecovery, p)]
+            .spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
             .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
     }
 
