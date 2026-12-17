@@ -1870,6 +1870,63 @@ mod tests {
     }
 
     #[test]
+    fn picker_shows_cliproxyapi_group_headings_only_for_matching_listed_groups() {
+        use crate::interaction_tests::element_texts;
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config.kind = ProviderKind::CliProxyApi;
+            app.models.catalog = vec![
+                Model {
+                    id: "alpha-model".into(),
+                    name: "Alpha Model".into(),
+                    provider_groups: vec!["team-blue".into()],
+                    ..Default::default()
+                },
+                Model {
+                    id: "beta-model".into(),
+                    name: "Beta Model".into(),
+                    provider_groups: vec!["team-red".into()],
+                    ..Default::default()
+                },
+            ];
+            let blue = group_label(&app.config, "team-blue").to_owned();
+            let red = group_label(&app.config, "team-red").to_owned();
+            let labels = element_texts(picker(&app));
+            assert!(
+                labels.contains(&blue),
+                "a matching CLIProxyAPI group shows its heading: {labels:?}"
+            );
+            assert!(
+                labels.contains(&red),
+                "a matching CLIProxyAPI group shows its heading: {labels:?}"
+            );
+
+            app.models.query = "alpha".into();
+            let labels = element_texts(picker(&app));
+            assert!(
+                labels.contains(&blue),
+                "the matching group keeps its heading: {labels:?}"
+            );
+            assert!(
+                !labels.contains(&red),
+                "a group filtered out by the search hides its heading: {labels:?}"
+            );
+
+            app.models.query.clear();
+            app.config.kind = ProviderKind::Auto;
+            let labels = element_texts(picker(&app));
+            assert!(
+                !labels.contains(&blue),
+                "another provider does not show a CLIProxyAPI group heading: {labels:?}"
+            );
+            assert!(
+                !labels.contains(&red),
+                "another provider does not show a CLIProxyAPI group heading: {labels:?}"
+            );
+        });
+    }
+
+    #[test]
     fn presets_keep_their_names_and_bases() {
         assert_eq!((Preset::Nous.name(), Preset::Nous.base()), ("Nous Portal", portal::INFERENCE));
         assert_eq!((Preset::OpenRouter.name(), Preset::OpenRouter.base()), ("OpenRouter", mercury_engine::OPENROUTER));

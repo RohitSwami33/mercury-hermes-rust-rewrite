@@ -864,6 +864,59 @@ mod tests {
     }
 
     #[test]
+    fn rendered_group_labels_use_semibold_in_the_ui_family() {
+        use iced_core::{
+            layout::Limits,
+            renderer::Headless,
+            text::Paragraph,
+            widget::{Tree, text::State},
+        };
+        type LabelState = State<<iced::Renderer as iced_core::text::Renderer>::Paragraph>;
+        fn texts(tree: &Tree, found: &mut Vec<(String, iced::Font)>) {
+            if tree.tag == iced_core::widget::tree::Tag::of::<LabelState>() {
+                let state = tree.state.downcast_ref::<LabelState>();
+                found.push((state.content().to_owned(), state.raw().font()));
+            }
+            for child in &tree.children {
+                texts(child, found);
+            }
+        }
+
+        crate::interaction_tests::isolated_ui_test(|| {
+            let mut palette = Commands::default();
+            let _ = palette.open();
+            let _ = palette.update(Message::Query("terminal".into()));
+            let heading = tr(Group::Commands.label()).to_uppercase();
+            let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+                crate::appearance::UI_FONT,
+                16.into(),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+            let mut card = palette.card(true, false);
+            let mut tree = Tree::new(&card);
+            let _ = card.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(
+                    iced::Size::ZERO,
+                    iced::Size::new(1220.0, 800.0),
+                ),
+            );
+            let mut found = Vec::new();
+            texts(&tree, &mut found);
+            let font = found
+                .iter()
+                .find_map(|(content, font)| (content == &heading).then_some(*font))
+                .unwrap_or_else(|| {
+                    panic!("the {heading} group heading was not rendered: {found:?}")
+                });
+            assert_eq!(font.family, crate::appearance::font().family);
+            assert_eq!(font.weight, iced::font::Weight::Semibold);
+        });
+    }
+
+    #[test]
     fn search_highlights_best_match_and_stable_groups_break_ties() {
         let mut palette = Commands::default();
         let _ = palette.open();
