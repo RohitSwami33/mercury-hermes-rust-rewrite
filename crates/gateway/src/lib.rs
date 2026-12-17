@@ -27,6 +27,7 @@ pub use peer_routes::{HostedRoomLease, PeerIdentity, SessionRoute};
 use permissions::{EffectActor, EffectIdentity, Principal, Refusal};
 mod provider;
 mod provider_catalog;
+mod creation;
 mod skill_commands;
 mod skill_consolidation;
 mod skill_curator;
@@ -1331,6 +1332,19 @@ impl RpcError {
     }
     fn internal(error: impl std::fmt::Display) -> Self {
         Self::new(-32603, "internal_error", error.to_string())
+    }
+    /// A reused request identity whose request changed. The fields are names
+    /// only: a value may be a credential or a private path, and this text is
+    /// both logged and framed to the client.
+    fn conflict(fields: &[String]) -> Self {
+        Self {
+            code: 4001,
+            message: format!(
+                "Creation request identity was reused with different options; changed: {}",
+                fields.join(", ")
+            ),
+            data: json!({"reason":"request_conflict","fields":fields}),
+        }
     }
     fn fenced(reason: &str, message: &str, view: &View) -> Self {
         Self {
@@ -2832,18 +2846,19 @@ impl Shared {
         if params.get("generation_options").is_some() || params.get("reasoning_effort").is_some() || provider.group.is_some() {
             creation["generation_options"] = json!(options);
         }
+        let default_model = provider.endpoint.as_ref().map(|_| provider.config.model.clone());
         let fingerprint = creation.to_string();
         // One admission lock covers durable lookup and creation, including reconnect retries.
         let mut creates = self.creates.lock().await;
         let mut existing = None;
         if let Some(key) = &key {
             if let Some((old_fingerprint, id)) = creates.get(key) {
-                if old_fingerprint != &fingerprint {
-                    return Err(RpcError::new(
-                        4001,
-                        "request_conflict",
-                        "Creation request identity was reused with different options",
-                    ));
+                if let Some(error) = creation::conflict(
+                    old_fingerprint,
+                    &fingerprint,
+                    default_model.as_deref(),
+                ) {
+                    return Err(error);
                 }
                 existing = Some(id.clone());
             } else {
@@ -2854,12 +2869,12 @@ impl Shared {
                         continue;
                     };
                     if settings.creation_key.as_ref() == Some(key) {
-                        if settings.creation_fingerprint.as_ref() != Some(&fingerprint) {
-                            return Err(RpcError::new(
-                                4001,
-                                "request_conflict",
-                                "Creation request identity was reused with different options",
-                            ));
+                        if let Some(error) = creation::conflict(
+                            settings.creation_fingerprint.as_deref().unwrap_or_default(),
+                            &fingerprint,
+                            default_model.as_deref(),
+                        ) {
+                            return Err(error);
                         }
                         existing = Some(summary.id);
                         break;
@@ -2901,8 +2916,18 @@ impl Shared {
                 self.library.create_initialized_session_with_workspace(project, Some(title), key.as_deref(), |summary, project_workspace| {
                 if summary.directory.join("gateway.json").exists() {
                     let existing = Settings::read(&summary.directory)?;
-                    ensure!(existing.creation_key == prepared.creation_key && existing.creation_fingerprint == prepared.creation_fingerprint,
-                        "Creation identity was previously used with different options");
+                    let conflict = if existing.creation_key != prepared.creation_key {
+                        Some(creation::CreationConflict::request())
+                    } else {
+                        creation::CreationConflict::new(
+                            existing.creation_fingerprint.as_deref(),
+                            prepared.creation_fingerprint.as_deref(),
+                            default_model.as_deref(),
+                        )
+                    };
+                    if let Some(conflict) = conflict {
+                        return Err(anyhow::Error::new(conflict));
+                    }
                 } else {
                     if prepared.accepts_profile_memory() && let Some(memory) = &selected_memory {
                         prepared.memory_binding = memory.binding(summary)?;
@@ -2918,7 +2943,10 @@ impl Shared {
                     prepared.save(&summary.directory)?;
                 }
                 Ok(())
-            }).map_err(RpcError::internal) })?;
+            }).map_err(|error| match error.downcast::<creation::CreationConflict>() {
+                Ok(conflict) => conflict.rpc(),
+                Err(error) => RpcError::internal(error),
+            }) })?;
             summary.id
         };
         if let Some(key) = key {
