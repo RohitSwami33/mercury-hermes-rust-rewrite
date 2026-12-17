@@ -74,6 +74,17 @@ struct Authority {
     current: Arc<dyn Fn(&Path, &crate::settings::ProfileSettings) -> bool + Send + Sync>,
 }
 
+impl Authority {
+    fn check(&self) -> Result<()> {
+        let settings = crate::settings::ProfileSettings::load(&self.profile)?;
+        ensure!(
+            settings.mcp_tools && (self.current)(&self.profile, &settings),
+            "MCP server configuration changed"
+        );
+        Ok(())
+    }
+}
+
 fn server_reply(message: &Value) -> Option<Value> {
     let method = message.get("method")?.as_str()?;
     let id = message.get("id")?;
@@ -328,13 +339,13 @@ impl Mcp {
             }
         } else {
             let response = self.http(body).context("No transport")?.send().await?;
-            ensure!(response.status().is_success(), "MCP {method} returned HTTP {}", response.status());
             let Transport::Http(http) = &mut self.transport else { bail!("No HTTP transport") };
+            http.check_status(method, response.status())?;
             if method == "initialize" {
                 http.session = response.headers().get("Mcp-Session-Id")
                     .map(|header| header.to_str().map(str::to_owned)).transpose()?.filter(|s| !s.is_empty());
             }
-            http.read(response, id, &self.version, self.admission.as_ref()).await?
+            http.read(response, id, &self.version, self.admission.as_ref(), self.authority.as_ref()).await?
         };
         self.check_admission()?;
         ensure!(msg["jsonrpc"] == "2.0" && msg["id"] == id, "Mismatched MCP response");
@@ -407,7 +418,9 @@ impl Mcp {
         self.authority.as_ref().map(|source| source.owner.as_str())
     }
     pub(crate) fn current(&self, profile: &Path, settings: &crate::settings::ProfileSettings) -> bool {
-        settings.mcp_tools && self.authority.as_ref().is_some_and(|source| (source.current)(profile, settings))
+        settings.mcp_tools && self.authority.as_ref().is_some_and(|source| {
+            source.profile == profile && (source.current)(profile, settings)
+        })
     }
     pub(crate) fn matches_spec(&self, name: &str, spec: &Value) -> bool {
         self.tools.get(name).is_some_and(|tool| Self::spec(name, tool) == *spec)
@@ -489,17 +502,54 @@ impl Mcp {
     }
 
     pub(crate) async fn refresh_tools(&mut self) -> Result<()> {
+        if self.session_expired() {
+            return self.reconnect().await;
+        }
         let before = std::mem::take(&mut self.tools);
         if let Err(error) = self.list_tools().await {
             self.tools = before;
+            if self.session_expired() {
+                return self.reconnect().await;
+            }
             return Err(error);
         }
         Ok(())
     }
 
+    fn session_expired(&self) -> bool {
+        matches!(&self.transport, Transport::Http(http) if http.expired())
+    }
+
+    // A session-bound 404 retires that session. Only discovery may start
+    // another one. A tool request can have effects even if its reply was lost.
+    async fn reconnect(&mut self) -> Result<()> {
+        let Transport::Http(http) = &mut self.transport else {
+            bail!("No HTTP transport")
+        };
+        let fresh = Self {
+            transport: Transport::Http(http.replacement()?),
+            admission: self.admission.clone(),
+            authority: self.authority.clone(),
+            prefix: self.prefix.clone(),
+            filter: self.filter.clone(),
+            version: VERSION.into(),
+            next_id: self.next_id,
+            tools: BTreeMap::new(),
+            hooks: vec![],
+            capabilities: Value::Null,
+        };
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let active = tokio::time::timeout(REQUEST_TIMEOUT, fresh.handshake())
+            .await
+            .context("MCP session restart timed out")??;
+        active.check_admission()?;
+        *self = active;
+        Ok(())
+    }
+
     // Schedule before awaiting: dropping a close waiter must not cancel the DELETE.
     fn close_http(&mut self) -> Option<tokio::task::JoinHandle<()>> {
-        if !matches!(&self.transport, Transport::Http(Http { session: Some(_), .. })) { return None; }
+        if self.session_expired() || !matches!(&self.transport, Transport::Http(Http { session: Some(_), .. })) { return None; }
         let req = self.http_request(reqwest::Method::DELETE, true)?;
         let Transport::Http(Http { session, runtime, .. }) = &mut self.transport else { return None };
         session.take()?;
@@ -521,6 +571,12 @@ impl Mcp {
     }
 
     fn check_admission(&self) -> Result<()> {
+        if let Transport::Http(http) = &self.transport {
+            ensure!(!http.expired(), "MCP session expired");
+            if let Some(binding) = &self.authority {
+                binding.check()?;
+            }
+        }
         if let Some(admission) = &self.admission {
             admission.check()?;
         }
@@ -532,7 +588,7 @@ impl Mcp {
 
     async fn verify_admission(&self) -> Result<()> {
         if let Some(admission) = &self.admission {
-            return admission.verify_for_dispatch().await;
+            admission.verify_for_dispatch().await?;
         }
         self.check_admission()
     }
@@ -955,10 +1011,13 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
         assert!(failure.unwrap_err().to_string().contains("404"));
         assert_eq!(ok.unwrap().unwrap()["text"], "independent");
         assert_eq!(fixture.opened.load(SeqCst), 1);
+        assert!(client.close_http().is_none(), "do not delete a retired ID that a replacement may reuse");
+        let stale = call(&mut client, "stale");
+        client.refresh_tools().await.unwrap();
+        assert_eq!(fixture.opened.load(SeqCst), 2);
+        assert!(stale.run().await.unwrap().is_none());
+        assert_eq!(call(&mut client, "fresh").run().await.unwrap().unwrap()["text"], "fresh");
         client.close().await;
-        let mut reconnected = Mcp::connect(&url, None).await.unwrap()
-            .bound(profile.path(), "fixture".into(), |_, _| true);
-        assert_eq!(call(&mut reconnected, "fresh").run().await.unwrap().unwrap()["text"], "fresh");
         let calls = fixture.calls.lock().unwrap();
         assert!(calls.iter().all(|(_, text, _)| !matches!(text.as_str(), "callbacks-enabled" | "revoked")));
         assert_eq!(calls.iter().filter(|(_, text, _)| text == "expired").count(), 1);

@@ -85,6 +85,8 @@ In the calling profile's `agent-settings.json`, add the server's exact configure
 
 Mercury connects and discovers tools before sending the batch. It checks permission and approval for each call, then runs consecutive approved calls to the same negotiated Streamable HTTP session together. Each result belongs to its original call and appears in the model's call order. The default, legacy SSE, stdio, and sessions using sampling or elicitation execute serially.
 
+If a Streamable HTTP server [expires a session with HTTP 404](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#session-management), Mercury stops using its ID. On the next tool refresh, it waits 250 ms and attempts one new handshake with a 60-second deadline. The original profile, credentials and tool filters must still match. A changed tool definition needs a fresh selection. A failed tool call is never replayed by this recovery path.
+
 ## Choose which of a server's tools the agent can use
 
 Under the same `mcp_server_settings` entry for the profile's MCP server, `tools` limits the tools the agent sees and can call. Use the server's own tool names, either exact or as `*` and `?` patterns. `include` keeps only the matching tools, and an empty list keeps none. `exclude` drops the matching tools. When both are set, `include` decides.
