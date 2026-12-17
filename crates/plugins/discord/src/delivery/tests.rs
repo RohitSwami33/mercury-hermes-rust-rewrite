@@ -145,6 +145,7 @@ fn prompts_render_current_grants_and_scoped_component_choices() {
             text: "@everyone".into(),
             allow_session: true,
             allow_persistent: false,
+            deny_only: false,
         },
     )
     .unwrap();
@@ -163,6 +164,26 @@ fn prompts_render_current_grants_and_scoped_component_choices() {
     )
     .unwrap();
     assert_eq!(rows[0]["components"][0]["custom_id"], "mrc:action-3:text");
+}
+
+#[test]
+fn a_deny_only_card_offers_deny_alone_and_its_text_fits_one_message() {
+    let text = "x".repeat(PROMPT_TEXT.limit);
+    let (content, rows) = prompt_payload(
+        "action-4",
+        &crate::messaging::Prompt::Approval {
+            text: text.clone(),
+            allow_session: false,
+            allow_persistent: false,
+            deny_only: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(content, format!("Approval requested\n{text}"));
+    assert_eq!(content.encode_utf16().count(), CONTENT_LIMIT);
+    let buttons = rows[0]["components"].as_array().unwrap();
+    assert_eq!(buttons.len(), 1);
+    assert_eq!(buttons[0]["custom_id"], "mrc:action-4:deny");
 }
 
 #[derive(Clone)]

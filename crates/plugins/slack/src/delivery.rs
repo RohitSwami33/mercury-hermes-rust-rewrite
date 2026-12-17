@@ -16,8 +16,8 @@ use crate::{
 };
 use mercury_gateway_core::messaging::{
     DeliveryBody, DeliveryIntent, DeliveryPart, DeliveryResult, Effect, EffectOperation,
-    EffectVisibility, GatewayError, Ingress, Message, PreparationFailure, RetryScope, Room,
-    SendAttempt, Sender, runtime::db, storage,
+    EffectVisibility, GatewayError, Ingress, Message, PreparationFailure, PromptText, RetryScope,
+    Room, SendAttempt, Sender, runtime::db, storage,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -26,6 +26,11 @@ use tokio_util::sync::CancellationToken;
 use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_TEXT: usize = 2_800;
+/// A prompt's text goes out escaped in its first chunk; the gateway keeps it to one chunk.
+pub(crate) const PROMPT_TEXT: PromptText = PromptText {
+    limit: MAX_TEXT,
+    escaped: true,
+};
 const MAX_PARTS: usize = 128;
 
 pub(crate) fn prepare(

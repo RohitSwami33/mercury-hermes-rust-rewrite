@@ -118,6 +118,8 @@ pub struct ProfileSettings {
     pub skill_tools: bool,
     pub memory_tool: bool,
     pub mcp_tools: bool,
+    /// Whether an attached audio clip is sent to the model as audio.
+    pub audio_input: AudioInput,
     /// Enables the linked Warlock plugin for this profile when present.
     pub warlock: Option<WarlockSettings>,
     /// Tool-call scheduling by canonical MCP endpoint URL in this profile.
@@ -133,6 +135,8 @@ pub struct ProfileSettings {
     /// `manual` asks before every tool; `smart` runs read-only tools and asks before
     /// changes; `off` never asks (approval-mode-menu.tsx).
     pub approval_mode: String,
+    /// Ask before `reload.mcp` refreshes a conversation's tools, which re-sends its full prompt.
+    pub mcp_reload_confirm: bool,
     pub max_turns: usize,
     pub file_read_max_chars:usize,
     pub tool_output_bytes: usize,
@@ -192,14 +196,6 @@ pub struct McpToolFilter {
 }
 
 impl McpToolFilter {
-    pub fn allows(&self, tool: &str) -> bool {
-        let matches = |patterns: &[String]| patterns.iter().any(|pattern| crate::tools::glob_matches(pattern, tool));
-        match &self.include {
-            Some(include) => matches(include),
-            None => !matches(&self.exclude),
-        }
-    }
-
     pub(crate) fn validate(&self) -> Result<()> {
         let entries: Vec<&String> = self.include.iter().flatten().chain(&self.exclude).collect();
         ensure!(entries.len() <= 256, "An MCP tool filter can hold at most 256 names");
@@ -223,13 +219,26 @@ impl Default for McpCallbackSettings {
     }
 }
 
+/// How an attached audio clip reaches the model. `auto` sends it to a model whose catalog entry
+/// lists audio input, `native` sends it to any model on a protocol that carries audio, and `text`
+/// never sends it: the model is told a clip was left out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioInput {
+    #[default]
+    Auto,
+    Native,
+    Text,
+}
+
 impl Default for ProfileSettings {
     fn default()->Self {Self {fallback_providers: None, credential_pool: None, delegation_fallback_providers: None, provider_routing: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
         mcp_server_settings: BTreeMap::new(),
+        audio_input: AudioInput::Auto,
         subscription_compaction: false,
         warlock: None,
         memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
-        user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
+        user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), mcp_reload_confirm:true, max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
         file_read_max_chars:100_000,tool_output_bytes:50000,tool_output_lines:2000,tool_output_line_length:2000,
         delegation: crate::subagents::DelegationSettings::default(),
         auto_archive:false,auto_archive_days:3,keep_awake:false,plugin_auto_update:true, prompt_cache_ttl:"auto".into(), prompt_cache_prices:Vec::new() }}
@@ -312,8 +321,8 @@ impl ProfileSettings {
             server.supports_parallel_tool_calls && !server.sampling.enabled && !server.elicitation.enabled
         })
     }
-    pub fn update(root:&Path, changes:&serde_json::Map<String, serde_json::Value>)->Result<Self>{
-        Self::update_locked(root, |previous| {
+    pub fn update(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), changes:&serde_json::Map<String, serde_json::Value>)->Result<Self>{
+        Self::transact(profile, |previous| {
             let mut current=serde_json::to_value(previous)?;
             let fields=current.as_object_mut().context("Invalid profile settings")?;
             for (key,value) in changes {
@@ -332,8 +341,8 @@ impl ProfileSettings {
     /// sibling edits made concurrently are never overwritten by a stale copy.
     /// Supported fields omitted from the serialized settings while unset
     /// (`fallback_providers`, `provider_routing`) may be set first.
-    pub fn update_dotted(root:&Path, key:&str, value:serde_json::Value)->Result<Self>{
-        Self::update_locked(root, |previous| {
+    pub fn update_dotted(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), key:&str, value:serde_json::Value)->Result<Self>{
+        Self::transact(profile, |previous| {
             let mut current=serde_json::to_value(previous)?;
             let mut segments=key.split('.');
             let top=segments.next().unwrap_or_default();
@@ -390,8 +399,8 @@ impl ProfileSettings {
 
     /// Apply a Warlock control to the current settings under the profile settings lock.
     #[cfg(feature = "warlock")]
-    pub fn update_warlock(root: &Path, edit: impl FnOnce(&mut WarlockSettings)) -> Result<Self> {
-        Self::update_locked(root, |previous| {
+    pub fn update_warlock(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), edit: impl FnOnce(&mut WarlockSettings)) -> Result<Self> {
+        Self::transact(profile, |previous| {
             let mut next = previous.clone();
             edit(next.warlock.get_or_insert_with(WarlockSettings::default));
             Ok(next)
@@ -401,8 +410,8 @@ impl ProfileSettings {
     /// Set one MCP server's tool filter against the settings re-read inside
     /// the settings lock, so sibling edits made concurrently are never
     /// overwritten by a load taken outside the lock.
-    pub fn set_mcp_server_tools(root: &Path, url: &str, tools: McpToolFilter) -> Result<Self> {
-        Self::update_locked(root, |previous| {
+    pub fn set_mcp_server_tools(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), url: &str, tools: McpToolFilter) -> Result<Self> {
+        Self::transact(profile, |previous| {
             let mut next = previous.clone();
             next.mcp_server_settings.entry(url.to_owned()).or_default().tools = tools;
             Ok(next)
@@ -410,7 +419,7 @@ impl ProfileSettings {
     }
 
     /// Retain the saved choice while invalidating deliveries admitted under a removed activation.
-    pub fn invalidate_plugin_memory(root: &Path, plugin_id: &str) -> Result<Self> {
+    pub(crate) fn invalidate_plugin_memory(root: &Path, plugin_id: &str) -> Result<Self> {
         Self::update_locked(root, |previous| {
             let mut next = previous.clone();
             if matches!(&next.memory_provider, MemoryProvider::Plugin(id) if id == plugin_id) {
@@ -425,8 +434,9 @@ impl ProfileSettings {
     /// check inside it cannot race a concurrent writer between the check
     /// and the save. The save (validate, sync, atomic persist) is the
     /// existing `update_locked` path; a no-change result writes nothing.
-    pub fn transact(root: &Path, modify: impl FnOnce(&Self) -> Result<Self>) -> Result<Self> {
-        Self::update_locked(root, modify)
+    pub fn transact(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), modify: impl FnOnce(&Self) -> Result<Self>) -> Result<Self> {
+        let write = profile.lock_for_write()?;
+        Self::update_locked(write.root, modify)
     }
 
     fn advance_memory_provider_revision(&mut self) -> Result<()> {
@@ -465,7 +475,7 @@ impl ProfileSettings {
         match name {
             "get_current_time"=>self.clock_tools,
             "terminal"|"process_manage"=>self.terminal_tools,
-            "list_directory"|"read_file"|"write_file"|"search_files"|crate::channel_attachments::TOOL=>self.file_tools,
+            "list_directory"|"read_file"|"write_file"|"patch"|"search_files"|crate::channel_attachments::TOOL=>self.file_tools,
             "skills_list"|"skill_view"|"skill_manage"=>self.skill_tools,
             "memory"|"memory_query"|"refine_query"|"traverse_graph"|"archive_search"|"archive_read"|"echo_read"|"create_memory"|"memory_context_retrieval"|"memory_read"|"memory_traverse"|"list_pins"|"pin_anchor"|"modify_anchor"|"delete_anchor"=>self.memory_tool,
             "delegate_task"=>true,

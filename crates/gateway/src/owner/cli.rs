@@ -38,7 +38,7 @@ fn help(language: Language) -> String {
         language.select("Mercury gateway", "Mercury 网关", "Mercury 閘道"),
         "\n\n",
         language.select("Usage: ", "用法：", "用法："),
-        "mercury-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms] [--openai-server]
+        "mercury-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]
        mercury-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\n",
         language.select("Provider: ", "提供商：", "供應商："),
         "MERCURY_BASE_URL, MERCURY_MODEL, MERCURY_API_KEY\n",
@@ -102,15 +102,6 @@ fn help(language: Language) -> String {
     ].concat()
 }
 
-fn listener_tls(tls_cert: Option<PathBuf>, tls_key: Option<PathBuf>) -> Result<Option<TlsConfig>> {
-    let tls = match (tls_cert, tls_key) {
-        (Some(cert), Some(key)) => Some(TlsConfig { cert, key }),
-        (None, None) => None,
-        _ => bail!("--tls-cert and --tls-key must be used together"),
-    };
-    Ok(tls)
-}
-
 pub async fn serve(
     args: impl IntoIterator<Item = String>,
     configure_stock_plugins: impl FnOnce(&mut GatewayConfig),
@@ -123,7 +114,6 @@ pub async fn serve(
     let mut root = None;
     let mut ephemeral = false;
     let mut hosted_rooms = false;
-    let mut openai_server = false;
     let mut bound_provider = false;
     let mut token_file = None;
     let mut args = args.into_iter().peekable();
@@ -160,7 +150,6 @@ pub async fn serve(
         match arg.as_str() {
             "--ephemeral-token" => ephemeral = true,
             "--hosted-rooms" => hosted_rooms = true,
-            "--openai-server" => openai_server = true,
             "--version" | "-V" => {
                 println!("mercury-gateway {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -217,7 +206,11 @@ pub async fn serve(
         host.is_loopback() || allow_remote,
         "Only loopback gateway listeners are supported unless --allow-remote is present"
     );
-    let tls = listener_tls(tls_cert, tls_key)?;
+    let tls = match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => Some(TlsConfig { cert, key }),
+        (None, None) => None,
+        _ => bail!("--tls-cert and --tls-key must be used together"),
+    };
     ensure!(
         host.is_loopback() || tls.is_some(),
         "Remote mode requires --tls-cert and --tls-key"
@@ -238,7 +231,6 @@ pub async fn serve(
     let provider = Config::from_profile_env((!bound_provider).then_some(root.as_path()));
     let mut config = GatewayConfig::new(&root, provider);
     config.hosted_rooms = hosted_rooms;
-    config.openai_server = openai_server;
     configure_stock_plugins(&mut config);
     config.bind = (host, port).into();
     config.allow_remote = allow_remote;
@@ -443,12 +435,14 @@ async fn serve_host(
     ensure!(!homes.is_empty(), "Supply at least one --profile home");
     let gateway = GatewayHost::bind((host, port).into()).await?;
     mercury_engine::environment::validate_provider()?;
-    let mut plugins = GatewayConfig::new(&homes[0], Config::from_env());
+    // This template carries plugin registrations only. No default profile
+    // should supply a credential to a mounted profile.
+    let mut plugins = GatewayConfig::new(&homes[0], Config::default());
     configure_stock_plugins(&mut plugins);
     let mut profiles = Vec::new();
     let mut served = 0;
     for home in homes {
-        let mut config = GatewayConfig::new(&home, Config::from_env());
+        let mut config = GatewayConfig::for_profile(&home);
         config.hosted_rooms = hosted_rooms;
         install_host_plugins(&mut config, &plugins);
         profiles.push(match gateway.start_profile(config).await {

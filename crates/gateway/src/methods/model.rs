@@ -193,7 +193,7 @@ fn rotation_relevant(
 impl Shared {
     fn verify_active_credential_target(&self, current: &crate::provider::ProviderState) -> Result<(), RpcError> {
         let latest = lock(&self.provider);
-        if latest.config != current.config || latest.route != current.route {
+        if *latest != *current {
             return Err(provider_changed());
         }
         Ok(())
@@ -322,7 +322,8 @@ impl Shared {
         let storage = storage_fields(providers_dir).await?;
         let sessions = self.sessions.lock().await;
         let _admissions = lock(&self.admissions);
-        let latest = vault.list().map_err(|_| store_failure())?;
+        let snapshot = vault.snapshot().map_err(|_| store_failure())?;
+        let latest = snapshot.profiles();
         if resolve_key_target(&slug, &latest).as_ref() != Some(&target) {
             return Err(provider_changed());
         }
@@ -369,7 +370,7 @@ impl Shared {
                 if !saved.iter().any(|prior| prior.id == id && prior.base_url == profile.base_url && prior.kind == profile.kind) {
                     return Err(provider_changed());
                 }
-                let previous = vault.config(&profile.id).map_err(|_| store_failure())?;
+                let previous = snapshot.config(&profile.id).map_err(|_| store_failure())?;
                 let mut config = previous.clone();
                 config.api_key.clone_from(&key);
                 vault
@@ -424,7 +425,8 @@ impl Shared {
         let target = resolve_key_target(&slug, &saved);
         let sessions = self.sessions.lock().await;
         let _admissions = lock(&self.admissions);
-        let latest = vault.list().map_err(|_| store_failure())?;
+        let snapshot = vault.snapshot().map_err(|_| store_failure())?;
+        let latest = snapshot.profiles();
         if resolve_key_target(&slug, &latest) != target {
             return Err(provider_changed());
         }
@@ -486,7 +488,7 @@ impl Shared {
                 if !saved.iter().any(|prior| prior.id == id && prior.base_url == profile.base_url && prior.kind == profile.kind) {
                     return Err(provider_changed());
                 }
-                let config = vault.config(&profile.id).map_err(|_| store_failure())?;
+                let config = snapshot.config(&profile.id).map_err(|_| store_failure())?;
                 let held = !config.api_key.trim().is_empty();
                 let cleared = vault
                     .clear_credential(&profile.id)

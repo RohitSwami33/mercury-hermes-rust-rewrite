@@ -93,6 +93,6 @@ The workflow publishes the full scan as `architecture-advisories`. Change impact
 The [workspace rules](semantic.json) own every Rust file under `crates/`. The layer rules cover selected module paths within those owners. Keep both the Rust file and its submodule directory in the matching area when splitting code. Add a failing example to [the Rust fixture](../../scripts/test_standards.py) for each new direction. Promote a clean boundary to the full check when it must hold everywhere.
 
 When moving authentication test fixtures, move their registered wire literals to the new test path and recount them there.
-
-The optional OpenAI adapter preserves the stock `X-Hermes-Session-Id` header and `hermes` error key. Keep the naming exceptions limited to the adapter and its wire tests while clients rely on these fields.
 Named MCP fixture exceptions cover the legacy environment aliases and the sealed token marker accepted by older profiles.
+
+After a merge that changes gateway dispatch, run the Standards comparison with `--tighten` against the new base. The measured limit for `profile_method` depends on both the upstream methods and the extracted access checks.

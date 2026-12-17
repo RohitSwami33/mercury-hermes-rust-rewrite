@@ -13,6 +13,7 @@ mod chat_scroll;
 mod sync;
 mod hud_native;
 mod files;
+mod project_folder;
 mod imports;
 #[cfg(target_os = "macos")]
 mod picker;
@@ -99,6 +100,7 @@ mod gateway_oauth;
 mod bot_screen;
 mod teams;
 mod handoff_ipc;
+mod recovery;
 #[cfg(target_os = "macos")] mod macos_uri;
 static HANDOFF_PRIMARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -122,6 +124,9 @@ fn quick_entry_window_event(event: iced::Event, _status: iced::event::Status, id
         _ => None,
     }
 }
+/// Only the first desktop process owns the recovery records: a secondary window and a handoff
+/// client must neither report a crash nor consume the primary's notice.
+fn owns_recovery(primary: bool, secondary: bool) -> bool { primary && !secondary }
 fn secondary_session() -> Option<String> {
     let mut args = std::env::args();
     while let Some(arg) = args.next() { if arg == "--open-session" { return args.next().filter(|id| !id.is_empty() && id.len() < 200 && !id.starts_with('-')); } }
@@ -459,6 +464,7 @@ enum Message {
     GatewayListing(chat_view::listing::Event),
     MachineChats(chat_view::machines::Event),
     ApprovalResult(chat_view::approval_mode::Reply),
+    Goal(chat_view::approval_mode::goal::Action),
     Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(std::sync::Weak<remote::Connection>), Teams(teams::Action),
     NewChat, SelectChat(String), Search(String), Navigate(Screen), GatewayScope(Option<String>), GatewayQueue(String, String, chat_view::QueueAction),
     ChoosePortal(bool), BaseUrl(String), Model(String), ApiKey(String), SaveProvider,
@@ -468,7 +474,7 @@ enum Message {
     WorkspacePath(String), AddWorkspace, SelectWorkspace(Option<String>), BrowseWorkspace, ProjectDiscovery(project_discovery::Action),
     RenameWorkspace(String), MoveWorkspace(String, bool), WorkspaceName(String), SaveWorkspaceName, CancelWorkspaceRename, WorkspaceMemorySynced(Result<serde_json::Value,String>),
     ArchiveResults(ArchiveScope, Result<serde_json::Value, String>), DismissArchiveResults, OpenPluginPage(plugin_pages::Page), OpenPluginLink(String), Updates(updates::Action), MachineVersions(machine_versions::Action),
-    FolderChosen(Result<Option<PathBuf>, String>), Dismiss,
+    FolderChosen(u64, Result<Option<PathBuf>, String>), Dismiss, DismissRecovery,
     RenameStart, RenameChanged(String), RenameSave, Copy(String), Link(String),
     Scrolled(bool, bool, widget::scrollable::AbsoluteOffset), JumpToLatest, ChatAnchorMeasured(bool, Option<chat_scroll::Anchor>), RestoreChatScroll(u64), ApplyChatScroll(u64, bool, Option<widget::scrollable::AbsoluteOffset>), FinishChatScrollRestore(u64),
     Files(files::Action), Git(git::GitMessage), Import(imports::Message), Close,
@@ -515,6 +521,7 @@ impl fmt::Debug for Message {
             Self::GatewayListing(_) => "GatewayListing",
             Self::MachineChats(_) => "MachineChats",
             Self::ApprovalResult(_) => "ApprovalResult",
+            Self::Goal(_) => "Goal",
             Self::Approve(..) => "Approve", Self::Gateway(..) => "Gateway", Self::GatewayPolicy(..) => "GatewayPolicy", Self::GatewayOffline(_) => "GatewayOffline", Self::Teams(_) => "Teams",
             Self::NewChat => "NewChat", Self::SelectChat(_) => "SelectChat", Self::Search(_) => "Search", Self::GatewayScope(_) => "GatewayScope", Self::GatewayQueue(..) => "GatewayQueue",
             Self::Navigate(_) => "Navigate", Self::ChoosePortal(_) => "ChoosePortal", Self::BaseUrl(_) => "BaseUrl",
@@ -526,8 +533,8 @@ impl fmt::Debug for Message {
             Self::RenameWorkspace(_) => "RenameWorkspace", Self::MoveWorkspace(..) => "MoveWorkspace", Self::WorkspaceName(_) => "WorkspaceName", Self::SaveWorkspaceName => "SaveWorkspaceName",
             Self::CancelWorkspaceRename => "CancelWorkspaceRename", Self::WorkspaceMemorySynced(_) => "WorkspaceMemorySynced",
             Self::Updates(_) => "Updates", Self::MachineVersions(_) => "MachineVersions", Self::OpenPluginPage(_) => "OpenPluginPage", Self::OpenPluginLink(_) => "OpenPluginLink", Self::ArchiveResults(..) => "ArchiveResults", Self::DismissArchiveResults => "DismissArchiveResults",
-            Self::BrowseWorkspace => "BrowseWorkspace", Self::FolderChosen(_) => "FolderChosen", Self::ProjectDiscovery(_) => "ProjectDiscovery",
-            Self::Dismiss => "Dismiss", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
+            Self::BrowseWorkspace => "BrowseWorkspace", Self::FolderChosen(..) => "FolderChosen", Self::ProjectDiscovery(_) => "ProjectDiscovery",
+            Self::Dismiss | Self::DismissRecovery => "Dismiss", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
             Self::RenameSave => "RenameSave", Self::Copy(_) => "Copy", Self::Link(_) => "Link",
             Self::Scrolled(..) => "Scrolled", Self::JumpToLatest => "JumpToLatest", Self::ChatAnchorMeasured(..) => "ChatAnchorMeasured", Self::RestoreChatScroll(_) => "RestoreChatScroll", Self::ApplyChatScroll(..) => "ApplyChatScroll", Self::FinishChatScrollRestore(_) => "FinishChatScrollRestore",
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
@@ -550,15 +557,16 @@ impl fmt::Debug for Message {
             Self::Shortcuts(_) => "Shortcuts", Self::GlobalKey(..) => "GlobalKey",
             Self::Vault(_) => "Vault([redacted])", Self::Checkpoint(_) => "Checkpoint",
             #[cfg(feature = "ui-test")]
-            Self::Capture => "Capture",
-            #[cfg(feature = "ui-test")]
-            Self::Captured(_) => "Captured",
+            Self::Capture | Self::Captured(_) => "Capture",
         })
     }
 }
 
 struct Approval { call: ToolCall, generation: u64 }
 struct Banner { text: String, error: bool }
+
+/// Connection mode, gateway route and profile folder.
+type ProjectOwner = (connections::Mode, String, Option<PathBuf>);
 
 #[derive(Clone, PartialEq, Eq)]
 struct ArchiveScope {
@@ -581,7 +589,7 @@ struct Mercury {
     workspace_rename: Option<(String, String)>,
     archive_results: Option<(ArchiveScope, Vec<(String, String)>)>,
     banner: Option<Banner>, approvals: Vec<Approval>, chat: chat_view::View, tls_prompt: Option<tls_prompt::Prompt>,
-    run_id: u64, running: bool, stopping: bool, follow_stream: bool, chat_scroll: Option<widget::scrollable::AbsoluteOffset>, chat_anchor: Option<chat_scroll::Anchor>, pending_scroll_restore: bool, scroll_restore_epoch: u64, rename: Option<String>, browsing: bool,
+    run_id: u64, running: bool, stopping: bool, follow_stream: bool, chat_scroll: Option<widget::scrollable::AbsoluteOffset>, chat_anchor: Option<chat_scroll::Anchor>, pending_scroll_restore: bool, scroll_restore_epoch: u64, rename: Option<String>, project_folder: project_folder::Picker<ProjectOwner>,
     portal_login: Option<portal::DeviceLogin>, portal_cancel: Option<CancellationToken>, portal_starting: bool, portal_id: u64,
     files: files::Files, git: git::GitPanel, imports: imports::ImportPanel, terminal: terminal::TerminalPane, artifacts: artifacts::Artifacts,
     dark: bool, sidebar_open: bool, flipped: bool, right_pane: Option<RightPane>, layout_menu: bool, attach_menu: bool,
@@ -598,6 +606,10 @@ struct Mercury {
     sync: sync::State,
     /// A window opened with `--open-session`: it keeps no tab list and runs no background services.
     secondary: bool,
+    /// The notice a previous unexpected exit left, shown once the window is usable.
+    recovery: Option<recovery::Record>,
+    /// A previous unexpected exit's notice, above every screen until dismissed.
+    recovery_notice: Option<String>,
     main_window_ready: bool,
     stream_mode: tokio::sync::watch::Sender<stream_pacing::Mode>,
     visibility_revision: u64,
@@ -619,7 +631,7 @@ struct Mercury {
     /// scheme file becomes unavailable.
     portal_dark: bool,
     tabs: tabs::State,
-    commands: commands::Commands, palette_open_folder: bool,
+    commands: commands::Commands,
     shortcuts: shortcuts::State,
     vault: vault::State,
     scheduled: scheduled::Scheduled,
@@ -644,7 +656,7 @@ impl Mercury {
             workspace_rename: None,
             archive_results: None,
             banner: None, approvals: vec![], chat: chat_view::View::default(), tls_prompt: None, run_id: 0, running: false, stopping: false,
-            follow_stream: true, chat_scroll: None, chat_anchor: None, pending_scroll_restore: false, scroll_restore_epoch: 0, rename: None, browsing: false, portal_login: None, portal_cancel: None, portal_starting: false, portal_id: 0,
+            follow_stream: true, chat_scroll: None, chat_anchor: None, pending_scroll_restore: false, scroll_restore_epoch: 0, rename: None, project_folder: Default::default(), portal_login: None, portal_cancel: None, portal_starting: false, portal_id: 0,
             files: files::Files::new(), git: git::GitPanel::new(PathBuf::new()), imports: imports::ImportPanel::default(), terminal: terminal::TerminalPane::new(), artifacts: artifacts::Artifacts::default(),
             dark: false, sidebar_open: true, flipped: false, right_pane: None, layout_menu: false, attach_menu: false,
             capabilities:capabilities::State::default(), billing:billing::State::default(), notifications:notifications::State::default(), profile_settings:profile_settings::State::default(), settings_view: settings::View::default(),
@@ -654,10 +666,10 @@ impl Mercury {
             draft_files: attachments::DraftFiles::default(),
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
-            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
+            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
             tabs: tabs::State::default(),
-            commands: commands::Commands::default(), palette_open_folder: false,
+            commands: commands::Commands::default(),
             shortcuts: shortcuts::State::default(),
             vault: vault::State::default(),
             scheduled: scheduled::Scheduled::new(),
@@ -692,6 +704,7 @@ impl Mercury {
                 app.secondary = requested.is_some();
                 app.pets.load_active(library.root());
                 app.library = Some(library);
+                app.start_recovery();
                 let active = app.startup_catalog(requested.as_deref());
                 app.restore_gateway_chat(active);
             }
@@ -775,10 +788,12 @@ impl Mercury {
         // active scheme while the app follows the system appearance.
         let system_theme=if self.appearance.preferences.mode==appearance::Mode::System && appearance::kde_session() {iced::time::every(std::time::Duration::from_secs(5)).map(|_|Message::SystemThemePoll)}else{Subscription::none()};
         let preview=if self.screen==Screen::Artifacts && self.artifacts.html_preview().is_some() {iced::time::every(std::time::Duration::from_millis(500)).map(|_|Message::WebviewTick)}else{Subscription::none()};
+        // Keep an idle goal's age current, so its dismissal appears while the window sits open.
+        let goal=if self.chat.goal.wants_read(self.chat.session_id(), self.run_id) {iced::time::every(std::time::Duration::from_secs(60)).map(|_|Message::Goal(chat_view::approval_mode::goal::Action::Tick))}else{Subscription::none()};
         // The main window's id, for the native preview webview (window::latest can run before it opens).
         let window=iced::window::open_events().map(|id|Message::WindowId(Some(id)));
         let window = if window_frame::INTEGRATED { Subscription::batch([window, window_frame::subscription()]) } else { window };
-        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(paste_image_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), if self.reveal.animating() { iced::window::frames().map(Message::Frame) } else { Subscription::none() }, self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, usage_frames::subscription(self), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
+        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,goal,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(paste_image_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), if self.reveal.animating() { iced::window::frames().map(Message::Frame) } else { Subscription::none() }, self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, usage_frames::subscription(self), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
     }
     /// Read the clipboard's image and attach it. `fallback_to_text` pastes the clipboard's text
     /// when it holds no image (the menu); the Ctrl+V listener passes false.
@@ -805,6 +820,85 @@ impl Mercury {
         self.banner = Some(Banner { text, error: true });
     }
     fn note(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: false }); }
+    /// Dismiss the notice the press belongs to, leaving the other one in place.
+    fn dismiss(&mut self, message: Message) {
+        if matches!(message, Message::DismissRecovery) { self.recovery_notice = None; } else { self.banner = None; }
+    }
+    /// The profile folder whose records this window owns, if it is the first desktop process.
+    fn recovery_root(&self) -> Option<PathBuf> {
+        let primary = HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed);
+        if !owns_recovery(primary, self.secondary) { return None; }
+        self.library.as_ref().map(|library| library.root().to_owned())
+    }
+    /// Keep a previous unexpected exit as a pending notice, and record this launch as running.
+    fn start_recovery(&mut self) {
+        if let Some(root) = self.recovery_root() { self.recovery = recovery::begin(&root); }
+    }
+    /// A deliberate exit (quitting, or handing off to the installer): the next launch is normal.
+    fn finish_recovery(&self) {
+        if let Some(root) = self.recovery_root() { recovery::finished(&root); }
+    }
+    /// Show the one notice after the main window can draw it, then consume it.
+    fn notice_recovery(&mut self, was_ready: bool) {
+        if !self.main_window_ready { return; }
+        if was_ready { return; }
+        if self.recovery.take().is_none() { return; }
+        if let Some(root) = self.library.as_ref().map(|library| library.root().to_owned()) {
+            recovery::noticed(&root);
+            self.recovery_notice = Some(recovery::notice(&root));
+        }
+    }
+    /// The machine and profile a project folder is chosen for.
+    fn project_owner(&self) -> ProjectOwner {
+        (self.connections.config.mode, self.chat.route_event_key(), self.library.as_ref().map(|library| library.root().to_owned()))
+    }
+    /// Projects are folders on this computer. Says so when another machine is selected.
+    fn local_projects(&mut self) -> bool {
+        let local = self.connections.config.mode == connections::Mode::Local;
+        if !local { self.error(tr("Folders on this computer can only be added as projects while This computer is selected.")); }
+        local
+    }
+    /// Switching machine or profile is a message, so the one after it finds a picker request the
+    /// selection has left and drops it. Returning to that selection later cannot revive it.
+    fn retire_stale_project_folder(&mut self) {
+        if self.project_folder.is_open() {
+            let owner = self.project_owner();
+            self.project_folder.retire_unless(&owner);
+        }
+    }
+    /// The palette's Open Folder: refused before leaving the current screen when it cannot run.
+    fn open_folder_as_project(&mut self) -> Task<Message> {
+        if self.running || !self.local_projects() { return Task::none(); }
+        self.screen = Screen::Workspaces;
+        self.browse_project_folder(true)
+    }
+    fn browse_project_folder(&mut self, add: bool) -> Task<Message> {
+        if self.running || !self.local_projects() { return Task::none(); }
+        let Some(id) = self.project_folder.open(self.project_owner(), add) else { return Task::none() };
+        Task::perform(async { tokio::task::spawn_blocking(|| choose_folder(picker::choose)).await.map_err(|e| e.to_string()).and_then(|r| r) }, move |chosen| Message::FolderChosen(id, chosen))
+    }
+    fn project_folder_chosen(&mut self, id: u64, chosen: Result<Option<PathBuf>, String>) -> Task<Message> {
+        let Some(add) = self.project_folder.settle(id, &self.project_owner()) else { return Task::none() };
+        match chosen {
+            Ok(Some(path)) => { self.workspace_path = path.to_string_lossy().into_owned(); if add { return self.add_project_folder(); } }
+            Ok(None) => {}
+            Err(error) => self.error(error),
+        }
+        Task::none()
+    }
+    fn add_project_folder(&mut self) -> Task<Message> {
+        if self.running || !self.local_projects() { return Task::none(); }
+        let Some(library) = &self.library else { return Task::none() };
+        match library.add_project(&expand_path(self.workspace_path.trim())) {
+            Ok(project) => {
+                let root = library.root().to_owned();
+                self.projects = library.projects().unwrap_or_default();
+                self.workspace_path.clear();
+                Task::batch([self.update(Message::SelectWorkspace(Some(project.id))), self.sync_workspace_memory(root)])
+            }
+            Err(error) => { self.error(crate::tr_format!("Could not add workspace: {error:#}", "无法添加工作区：{error:#}", "無法新增工作區：{error:#}")); Task::none() }
+        }
+    }
     fn show_memory_recall(&mut self, status: mercury_engine::RecallStatus) {
         if status.count == 0 {
             self.note(format!("{} recalled context", status.provider_label));
@@ -1011,7 +1105,7 @@ impl Mercury {
             Command::Artifacts => self.update(Message::Navigate(Screen::Artifacts)),
             Command::Routines => self.update(Message::Navigate(Screen::Cron)),
             Command::Starmap => self.update(Message::Navigate(Screen::Starmap)),
-            Command::OpenFolder => { self.screen = Screen::Workspaces; self.palette_open_folder = true; self.update(Message::BrowseWorkspace) }
+            Command::OpenFolder => self.open_folder_as_project(),
             Command::SessionsImport => self.update(Message::Navigate(Screen::Import)),
             Command::Models => self.update(Message::SettingsView(settings::View::Models)),
             Command::Accounts => self.update(Message::SettingsView(settings::View::Accounts)),
@@ -1269,6 +1363,7 @@ impl Mercury {
         self.webview.sync(file, revision, background, scale, Message::WebviewBounds)
     }
     fn update(&mut self, message: Message) -> Task<Message> {
+        self.retire_stale_project_folder();
         let edits_settings = matches!(&message,
             Message::ChoosePortal(_) | Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
             | Message::Models(models::Action::Select(..) | models::Action::Preset(_) | models::Action::UseEndpoint(_)
@@ -1287,6 +1382,7 @@ impl Mercury {
         let before = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
         let draft_edit = matches!(&message, Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
             | Message::Models(models::Action::CliproxyApi(_)));
+        let endpoint_draft = self.endpoint_draft(&message);
         let commit = matches!(&message, Message::SaveProvider | Message::Models(models::Action::SaveEndpoint | models::Action::ApplyProvider(_)));
         let remote_form = match &message {
             Message::Models(models::Action::SaveOptions) => Some(false),
@@ -1297,6 +1393,7 @@ impl Mercury {
         if self.hud.on && matches!(&message, Message::Edit(_) | Message::Send | Message::Gateway(..)) { self.hud.touch(); }
         if matches!(&message,Message::Models(models::Action::Disconnected(_))|Message::PortalStart){self.billing.clear();}
         let work = self.update_inner(message);
+        let drafting = self.settle_endpoint_draft(endpoint_draft);
         accounts::sign_in::retain_local(self);
         let after = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
         let changed = before != after;
@@ -1317,7 +1414,7 @@ impl Mercury {
             } else {
                 Task::none()
             }
-        } else if (changed && !draft_edit) || commit {
+        } else if (changed && !draft_edit && !drafting) || commit {
             if self.running { self.hold_local_settings() } else { self.sync_selected_settings(None) }
         } else {
             Task::none()
@@ -1392,11 +1489,15 @@ impl Mercury {
         }
         task
     }
+    fn focus_commands(&mut self) -> Task<Message> {
+        if self.commands.is_open() { self.commands.focus().map(Message::Commands) } else { Task::none() }
+    }
+
     fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tab(action) => return self.tab_action(action),
             Message::GlobalKey(event, status) => return self.dispatch_keyboard(event, status),
-            Message::FocusCommands => return if self.commands.is_open() { self.commands.focus().map(Message::Commands) } else { Task::none() },
+            Message::FocusCommands => return self.focus_commands(),
             Message::Shortcuts(message) => return self.shortcuts.update(message).map(Message::Shortcuts),
             Message::Vault(message) => return profiles::with_owner(self, |app| vault::update(app, message)),
             Message::OpenCommands => {
@@ -1448,6 +1549,7 @@ impl Mercury {
             Message::GatewayListing(event) => return self.update_listing(event),
             Message::MachineChats(event) => return self.machine_event(event),
             Message::ApprovalResult(reply) => return self.finish_approval(reply),
+            Message::Goal(action) => return self.update_goal(action),
             Message::GatewayPolicy(route, withdrawn) => {
                 teams::invalidate(self, &route);
                 let selected = route.view_key().is_some_and(|key| self.chat.route_key().as_deref()==Some(key.as_str()));
@@ -1837,23 +1939,7 @@ impl Mercury {
             }
             Message::PortalBegun(..) | Message::PortalFinished(..) => {},
             Message::WorkspacePath(value) => self.workspace_path = value,
-            Message::AddWorkspace if !self.running => {
-                let path = expand_path(self.workspace_path.trim());
-                if let Some(library) = &self.library {
-                    match library.add_project(&path) {
-                        Ok(project) => {
-                            let root = library.root().to_owned();
-                            self.projects = library.projects().unwrap_or_default();
-                            self.workspace_path.clear();
-                            return Task::batch([
-                                self.update(Message::SelectWorkspace(Some(project.id))),
-                                self.sync_workspace_memory(root),
-                            ]);
-                        }
-                        Err(error) => self.error(crate::tr_format!("Could not add workspace: {error:#}", "无法添加工作区：{error:#}", "無法新增工作區：{error:#}")),
-                    }
-                }
-            }
+            Message::AddWorkspace => return self.add_project_folder(),
             Message::SelectWorkspace(id) if !self.running && self.connections.config.mode == connections::Mode::Local => {
                 if let Some(library) = &self.library {
                     match library.select_project(id.as_deref()) {
@@ -1866,7 +1952,7 @@ impl Mercury {
                     }
                 }
             }
-            Message::AddWorkspace | Message::SelectWorkspace(_) => {},
+            Message::SelectWorkspace(_) => {},
             Message::RenameWorkspace(id) => {
                 self.workspace_rename = self.projects.iter().find(|project| project.id == id)
                     .map(|project| (id, project.name.clone()));
@@ -1936,21 +2022,9 @@ impl Mercury {
             Message::Updates(action) => return updates::update(self, action),
             Message::MachineVersions(action) => return machine_versions::update(self, action),
             Message::OpenPluginLink(link) => { self.webview.clear_offer(); return self.update(Message::Link(link)); }
-            Message::BrowseWorkspace if !self.running && !self.browsing => {
-                self.browsing = true;
-                return Task::perform(async { tokio::task::spawn_blocking(|| choose_folder(picker::choose)).await.map_err(|e| e.to_string()).and_then(|r| r) }, Message::FolderChosen);
-            }
-            Message::BrowseWorkspace => {},
-            Message::FolderChosen(result) => {
-                self.browsing = false;
-                let open_project = std::mem::take(&mut self.palette_open_folder);
-                if open_project && let Ok(Some(path)) = &result {
-                    self.workspace_path = path.to_string_lossy().into_owned();
-                    return self.update(Message::AddWorkspace);
-                }
-                match result { Ok(Some(path)) => self.workspace_path = path.to_string_lossy().into_owned(), Ok(None) => {}, Err(error) => self.error(error) }
-            }
-            Message::Dismiss => self.banner = None,
+            Message::BrowseWorkspace => return self.browse_project_folder(false),
+            Message::FolderChosen(id, chosen) => return self.project_folder_chosen(id, chosen),
+            message @ (Message::Dismiss | Message::DismissRecovery) => self.dismiss(message),
             Message::RenameStart => self.rename = self.current.as_ref().map(|s| s.title.clone()),
             Message::RenameChanged(value) => self.rename = Some(value),
             Message::RenameSave => {
@@ -2158,7 +2232,7 @@ impl Mercury {
                 if matches!(&action, backup::Action::Export | backup::Action::Import) && !running {
                     if let Err(error) = self.save_draft() { self.error(crate::tr_format!("Could not save current chat before backup: {error}", "备份前无法保存当前聊天：{error}", "備份前無法儲存目前聊天：{error}")); return Task::none(); }
                 }
-                let imported = matches!(&action, backup::Action::Imported(Ok(_)));
+                let imported = self.backup.imported(&action, self.library.as_ref());
                 let task = self.backup.update(action, self.library.clone(), running).map(Message::Backup);
                 if imported { self.refresh_sessions(); }
                 return task;
@@ -2188,6 +2262,7 @@ impl Mercury {
                 self.messaging.shutdown();
                 self.project_discovery.stop();
                 if let Some(cancel) = self.portal_cancel.take() { cancel.cancel(); }
+                self.finish_recovery();
                 return iced::exit();
             }
             Message::SystemTheme(mode) => {
@@ -2257,6 +2332,10 @@ impl Mercury {
             }
             Message::Tls(action) => return tls_prompt::update(self, action),
             Message::Connection(action) => {
+                let root = self.library.as_ref().map(|library| library.root());
+                let Some(action) = self.connections.accept_reply(root, action) else {
+                    return Task::none();
+                };
                 let disconnecting = matches!(&action, connections::Action::DisconnectSaved(_));
                 let mut purge = Vec::new();
                 if matches!(action, connections::Action::ResetUnreadableGatewaySignIns) {
@@ -2267,7 +2346,7 @@ impl Mercury {
                         if let Some(conn) = self.gateway_pool.remove(&route) { conn.close(); }
                     }
                 }
-                if let connections::Action::GatewaySignedIn(_, url, Ok(())) | connections::Action::GatewaySignedOut(url, Ok(())) = &action {
+                if let connections::Action::GatewaySignedIn(_, url, Ok(_)) | connections::Action::GatewaySignedOut(_, url, Ok(())) = &action {
                     let stale: Vec<_> = self.gateway_pool.keys().filter(|route| route.auth_origin() == Some(url.trim().trim_end_matches('/'))).cloned().collect();
                     for route in stale {
                         if matches!(action, connections::Action::GatewaySignedOut(..)) {
@@ -2279,12 +2358,7 @@ impl Mercury {
                         if let Some(conn) = self.gateway_pool.remove(&route) { conn.close(); }
                     }
                 }
-                let switch = matches!(&action, connections::Action::Save | connections::Action::UseSaved(_) | connections::Action::StockProfile(_)
-                    | connections::Action::Mode(connections::Mode::Local)
-                    | connections::Action::GatewaySignedIn(_, _, Ok(()))
-                    | connections::Action::ResetUnreadableGatewaySignIns
-                    | connections::Action::SshConnected(_, Ok(_)) | connections::Action::DisconnectSsh)
-                    || matches!(&action, connections::Action::GatewaySignedOut(url, Ok(())) if url.trim().trim_end_matches('/') == self.connections.config.url.trim().trim_end_matches('/'));
+                let switch = self.connections.switches_gateway(&action);
                 let connection = connections::update(self, action);
                 if switch { self.refresh_gateway_route(); teams::clear(self); }
                 else if disconnecting { teams::clear(self); }
@@ -2346,6 +2420,7 @@ impl Mercury {
                 // open. The theme lookup delays the open, so the focus task cannot
                 // ride along with the rest of the startup batch.
                 let focus = if self.main_window_ready && !was_ready { widget::operation::focus(COMPOSER_ID) } else { Task::none() };
+                self.notice_recovery(was_ready);
                 // The first window: come forward like any launched app (Electron does), so the window
                 // opens on the Space the user is looking at instead of behind a full-screen app.
                 if self.webview.window.is_none() && let Some(main) = id {
@@ -2671,6 +2746,309 @@ mod tests {
         let value = serde_json::to_value(Preferences { base_url: "https://example.test/v1".into(), model: "example".into(), kind: ProviderKind::Auto, endpoint: Some("endpoint-1".into()), ..Default::default() }).unwrap();
         assert_eq!(value.as_object().unwrap().len(), 3); assert!(value.get("api_key").is_none());
         assert_eq!(value["endpoint"], "endpoint-1", "the endpoint is named by its id, never its key");
+    }
+}
+
+#[cfg(test)]
+mod project_folder_tests {
+    use super::*;
+    use crate::interaction_tests::isolated_ui_test;
+
+    const UNAVAILABLE: &str = "Folders on this computer can only be added as projects while This computer is selected.";
+
+    fn open(app: &mut Mercury, add: bool) -> u64 {
+        // The task that would show the system dialog is never run here.
+        let _ = app.browse_project_folder(add);
+        app.project_folder.open_request().expect("a picker is open")
+    }
+
+    fn paths(app: &Mercury) -> Vec<PathBuf> {
+        let saved = app.library.as_ref().unwrap().projects().unwrap();
+        saved.into_iter().map(|project| project.path).collect()
+    }
+
+    #[test]
+    fn a_chosen_folder_answers_only_the_picker_that_is_open() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let folder = tempfile::tempdir().unwrap();
+            let chosen = || Ok(Some(folder.path().to_owned()));
+
+            let id = open(&mut app, false);
+            assert_eq!(open(&mut app, true), id, "one picker at a time");
+            let _ = app.update(Message::FolderChosen(id.wrapping_sub(1), chosen()));
+            assert!(app.workspace_path.is_empty() && app.project_folder.open_request().is_some());
+            let _ = app.update(Message::FolderChosen(id, chosen()));
+            assert_eq!(app.workspace_path, folder.path().to_string_lossy());
+            assert!(app.project_folder.open_request().is_none() && paths(&app).is_empty(), "Browse only fills the field");
+            let _ = app.update(Message::FolderChosen(id, Ok(Some("/answered/twice".into()))));
+            assert_eq!(app.workspace_path, folder.path().to_string_lossy());
+            app.workspace_path.clear();
+
+            // Cancelling or failing leaves nothing behind, and the next request opens.
+            let cancelled = open(&mut app, true);
+            assert_ne!(cancelled, id);
+            let _ = app.update(Message::FolderChosen(cancelled, Ok(None)));
+            let failed = open(&mut app, true);
+            let _ = app.update(Message::FolderChosen(failed, Err("The picker closed".into())));
+            assert_eq!(app.banner.take().map(|banner| (banner.text, banner.error)), Some(("The picker closed".into(), true)));
+            assert!(app.workspace_path.is_empty() && paths(&app).is_empty());
+
+            // The palette's request adds the folder as a project.
+            let adding = open(&mut app, true);
+            let _ = app.update(Message::FolderChosen(adding, chosen()));
+            assert_eq!(paths(&app), [folder.path().canonicalize().unwrap()]);
+            assert!(app.workspace_path.is_empty() && app.project_folder.open_request().is_none());
+
+            app.running = true;
+            let _ = app.browse_project_folder(true);
+            assert!(app.project_folder.open_request().is_none(), "no picker during a reply");
+        });
+    }
+
+    #[test]
+    fn a_folder_chosen_for_another_machine_or_profile_is_dropped() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let folder = tempfile::tempdir().unwrap();
+            let chosen = || Ok(Some(folder.path().to_owned()));
+
+            // The machine changes while the picker is open.
+            let id = open(&mut app, true);
+            app.connections.config.mode = connections::Mode::Remote;
+            let _ = app.update(Message::FolderChosen(id, chosen()));
+            assert!(app.project_folder.open_request().is_none() && app.workspace_path.is_empty() && app.banner.is_none());
+            app.connections.config.mode = connections::Mode::Local;
+            assert!(paths(&app).is_empty());
+
+            // The profile changes while the picker is open.
+            let id = open(&mut app, true);
+            let library = app.library.take();
+            let _ = app.update(Message::FolderChosen(id, chosen()));
+            app.library = library;
+            assert!(app.project_folder.open_request().is_none() && app.workspace_path.is_empty());
+            assert!(paths(&app).is_empty());
+        });
+    }
+
+    #[test]
+    fn leaving_and_returning_to_a_machine_does_not_revive_its_picker() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let folder = tempfile::tempdir().unwrap();
+            let chosen = || Ok(Some(folder.path().to_owned()));
+
+            // A, then B, then A again: the first request was retired while B was selected.
+            let first = open(&mut app, true);
+            app.connections.config.mode = connections::Mode::Remote;
+            let _ = app.update(Message::FocusCommands);
+            assert!(app.project_folder.open_request().is_none(), "the request ends when its machine is left");
+            app.connections.config.mode = connections::Mode::Local;
+            let _ = app.update(Message::FocusCommands);
+
+            // A new picker for A is the only one a reply can answer; the late first reply is dropped.
+            let second = open(&mut app, false);
+            assert_ne!(second, first);
+            let _ = app.update(Message::FolderChosen(first, chosen()));
+            assert!(app.workspace_path.is_empty() && paths(&app).is_empty(), "the late reply adds nothing");
+            assert_eq!(app.project_folder.open_request(), Some(second));
+            let _ = app.update(Message::FolderChosen(second, chosen()));
+            assert_eq!(app.workspace_path, folder.path().to_string_lossy());
+            assert!(paths(&app).is_empty(), "the second request only filled the field");
+
+            // The same holds for a profile that was left and selected again.
+            app.workspace_path.clear();
+            let first = open(&mut app, true);
+            let library = app.library.take();
+            let _ = app.update(Message::FocusCommands);
+            app.library = library;
+            let _ = app.update(Message::FolderChosen(first, chosen()));
+            assert!(app.workspace_path.is_empty() && paths(&app).is_empty());
+        });
+    }
+
+    #[test]
+    fn the_palette_refuses_a_remote_machine_without_leaving_the_chat() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.workspace_path = "typed/by/hand".into();
+            let screen = app.screen;
+            app.connections.config.mode = connections::Mode::Remote;
+
+            let _ = app.palette_command(commands::Command::OpenFolder);
+
+            assert!(app.screen == screen, "the refusal leaves the current screen");
+            assert_eq!(app.workspace_path, "typed/by/hand");
+            assert!(app.project_folder.open_request().is_none());
+            assert_eq!(app.banner.take().map(|banner| (banner.text, banner.error)), Some((UNAVAILABLE.into(), true)));
+
+            app.connections.config.mode = connections::Mode::Local;
+            let _ = app.palette_command(commands::Command::OpenFolder);
+            assert!(app.screen == Screen::Workspaces && app.project_folder.open_request().is_some());
+        });
+    }
+
+    #[test]
+    fn a_remote_machine_is_told_local_folders_are_unavailable() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let folder = tempfile::tempdir().unwrap();
+            for mode in [connections::Mode::Remote, connections::Mode::Cloud, connections::Mode::Ssh] {
+                app.connections.config.mode = mode;
+                for add in [false, true] {
+                    let _ = app.browse_project_folder(add);
+                    assert!(app.project_folder.open_request().is_none(), "no local picker for {mode:?}");
+                    assert_eq!(app.banner.take().map(|banner| (banner.text, banner.error)), Some((UNAVAILABLE.into(), true)));
+                }
+                // The same folder path typed by hand never reaches this computer's library.
+                app.workspace_path = folder.path().to_string_lossy().into_owned();
+                let _ = app.update(Message::AddWorkspace);
+                assert_eq!(app.banner.take().map(|banner| banner.text).as_deref(), Some(UNAVAILABLE));
+                assert_eq!(app.workspace_path, folder.path().to_string_lossy());
+                assert!(paths(&app).is_empty());
+            }
+            app.connections.config.mode = connections::Mode::Local;
+            let _ = app.update(Message::AddWorkspace);
+            assert_eq!(paths(&app), [folder.path().canonicalize().unwrap()]);
+            assert!(app.banner.is_none());
+        });
+    }
+
+    #[test]
+    fn only_the_first_desktop_process_owns_a_recovery_record() {
+        assert!(owns_recovery(true, false));
+        assert!(!owns_recovery(true, true), "a secondary window is not the owner");
+        assert!(!owns_recovery(false, false), "a handoff client is not the owner");
+        assert!(!owns_recovery(false, true));
+    }
+
+    #[test]
+    fn the_recovery_records_belong_to_the_first_desktop_process_only() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            HANDOFF_PRIMARY.store(false, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(app.recovery_root(), None, "a handoff client owns nothing");
+            HANDOFF_PRIMARY.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(app.recovery_root(), Some(root.clone()));
+            app.start_recovery();
+            assert_eq!(app.recovery, None, "a fresh profile has no notice");
+            assert!(recovery::begin(&root).is_some(), "the primary launch recorded itself");
+            recovery::noticed(&root);
+            app.finish_recovery();
+            app.secondary = true;
+            assert_eq!(app.recovery_root(), None, "a secondary window owns nothing");
+            app.secondary = false;
+            recovery::begin(&root);
+            app.finish_recovery();
+            assert_eq!(recovery::begin(&root), None, "a deliberate exit clears the running record");
+            recovery::noticed(&root);
+            recovery::finished(&root);
+            HANDOFF_PRIMARY.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn a_recovery_notice_is_shown_once_the_main_window_is_usable() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let _ = recovery::begin(&root);
+            app.recovery = recovery::begin(&root);
+            assert!(app.recovery.is_some(), "an abandoned run leaves a notice");
+            let main = app.webview.window.expect("startup reserves the main window");
+
+            app.main_window_ready = false;
+            app.recovery = recovery::begin(&root);
+            let _ = app.update(Message::WindowId(Some(iced::window::Id::unique())));
+            assert!(app.recovery_notice.is_none(), "no notice before the window is ready");
+            assert!(app.recovery.is_some(), "the notice waits for the main window");
+
+            app.main_window_ready = false;
+            app.recovery = None;
+            let _ = app.update(Message::WindowId(Some(main)));
+            assert!(app.recovery_notice.is_none(), "a ready window with no notice shows nothing");
+
+            app.main_window_ready = false;
+            app.recovery = recovery::begin(&root);
+            let _ = app.update(Message::WindowId(Some(main)));
+            let notice = app.recovery_notice.clone().expect("the usable window shows the one notice");
+            assert!(notice.contains(&root.display().to_string()), "{notice}");
+            assert!(!notice.contains("restored"), "no restoration claim before Restore finishes");
+            assert!(!root.join("desktop-recovery.json").exists(), "the shown notice is consumed");
+
+            let _ = app.update(Message::WindowId(Some(main)));
+            assert!(app.recovery_notice.is_some(), "a later window event shows nothing new");
+            let _ = app.update(Message::DismissRecovery);
+            assert!(app.recovery_notice.is_none(), "the notice can be dismissed");
+            recovery::finished(&root);
+            assert_eq!(recovery::begin(&root), None, "a clean exit starts normally");
+            recovery::finished(&root);
+        });
+    }
+
+    #[test]
+    fn a_settings_launch_shows_the_recovery_notice_and_keeps_a_startup_error() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let _ = recovery::begin(&root);
+            app.recovery = recovery::begin(&root);
+            assert!(app.recovery.is_some(), "an abandoned run leaves a notice");
+            app.screen = Screen::Provider;
+            app.settings_view = settings::View::Gateways;
+            app.banner = Some(Banner { text: "startup failed".into(), error: true });
+            let main = app.webview.window.expect("startup reserves the main window");
+            app.main_window_ready = false;
+            let _ = app.update(Message::WindowId(Some(main)));
+            assert_eq!(
+                app.banner.as_ref().map(|banner| (banner.text.as_str(), banner.error)),
+                Some(("startup failed", true)),
+                "the recovery notice does not replace the startup error"
+            );
+            let notice = app.recovery_notice.clone().expect("the notice shows while a settings page is open");
+            let texts = interaction_tests::element_texts(app.view());
+            assert!(texts.iter().any(|text| text.contains(&notice)), "the settings page draws the notice");
+            assert!(texts.iter().any(|text| text == "Backend unavailable" || text == "Backend ready"), "the status bar stays under the notice: {texts:?}");
+            recovery::finished(&root);
+        });
+    }
+
+    #[test]
+    fn the_recovery_messages_keep_their_debug_names() {
+        assert_eq!(format!("{:?}", Message::DismissRecovery), "Dismiss");
+        assert_eq!(format!("{:?}", Message::Dismiss), "Dismiss");
+    }
+
+    #[test]
+    fn dismissing_one_notice_leaves_the_other() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.banner = Some(Banner { text: "startup failed".into(), error: true });
+            app.recovery_notice = Some("recovered".into());
+            let _ = app.update(Message::DismissRecovery);
+            assert!(app.recovery_notice.is_none());
+            assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()), Some("startup failed"));
+            app.recovery_notice = Some("recovered".into());
+            let _ = app.update(Message::Dismiss);
+            assert!(app.banner.is_none());
+            assert_eq!(app.recovery_notice.as_deref(), Some("recovered"));
+        });
+    }
+
+    #[test]
+    fn quitting_clears_the_running_record() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            HANDOFF_PRIMARY.store(true, std::sync::atomic::Ordering::Relaxed);
+            recovery::begin(&root);
+            let _ = app.update(Message::Close);
+            assert_eq!(recovery::begin(&root), None, "quitting is a deliberate exit");
+            recovery::noticed(&root);
+            recovery::finished(&root);
+            HANDOFF_PRIMARY.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
     }
 }
 

@@ -11,7 +11,7 @@ pub use script::{Preflight, has_preflight, preflight, preflight_with_cancel};
 pub use schedule::{Schedule, instant, stamp};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
-pub use store::{ExternalFire, ExternalReceipt, ExternalTicket, Store, export};
+pub use store::{DraftConflict, DraftExpired, draft_key_expired, is_draft_key, ExternalFire, ExternalReceipt, ExternalTicket, Store, export};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Repeat {

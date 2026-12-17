@@ -116,7 +116,7 @@ async fn verification_status_reports_recorded_evidence_and_stale_edits() {
 
     // A recorded edit after that run makes the evidence stale.
     let edits = json!({"checkpoints_enabled":true});
-    ProfileSettings::update(&profile, edits.as_object().unwrap()).unwrap();
+    ProfileSettings::update(&shared.library, edits.as_object().unwrap()).unwrap();
     let edited = folder.join("src.rs");
     let later = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let index = json!({"records":[{
@@ -773,8 +773,8 @@ async fn tools_show_lists_registered_tools_with_their_settings_state() {
     let local = peer(true);
     let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
     let shown = call("tools.show", json!({})).await.unwrap();
-    assert_eq!(shown["total"], 13);
-    for advertised in ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment"] {
+    assert_eq!(shown["total"], 14);
+    for advertised in ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment", "patch"] {
         assert!(shown["sections"].as_array().unwrap().iter()
             .flat_map(|s| s["tools"].as_array().into_iter().flatten())
             .any(|t| t["name"] == advertised), "{advertised} missing from tools.show listing");
@@ -824,6 +824,14 @@ async fn tools_configure_persists_toolset_changes_tools_show_reflects() {
     let listed = call("tools.list", json!({})).await.unwrap();
     let file = listed["toolsets"].as_array().unwrap().iter().find(|ts| ts["name"] == "file").unwrap();
     assert_eq!(file["enabled"], false);
+
+    let patch = call("tools.show", json!({"name":"patch"})).await.unwrap();
+    assert_eq!(patch["sections"][0]["name"], "file");
+    assert_eq!(patch["sections"][0]["tools"][0]["enabled"], false);
+    let patch = call("tools.configure", json!({"action":"enable","names":["patch"]})).await.unwrap();
+    assert_eq!(patch["changed"], json!(["patch"]));
+    assert!(ProfileSettings::load(shared.library.root()).unwrap().file_tools);
+    call("tools.configure", json!({"action":"disable","names":["patch"]})).await.unwrap();
 
     // Enabling by tool name re-enables its toolset.
     let configured = call("tools.configure", json!({"action":"enable","names":["read_file"]})).await.unwrap();

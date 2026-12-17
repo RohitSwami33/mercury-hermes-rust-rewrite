@@ -9,7 +9,7 @@ use mercury_engine::{
     portal,
 };
 use iced::{
-    Alignment, Border, Element, Fill, Font, Length, Task,
+    Alignment, Border, Element, Fill, Length, Task,
     widget::{Space, button, column, container, responsive, row, scrollable, text_input, toggler},
 };
 use serde::{Deserialize, Serialize};
@@ -73,7 +73,12 @@ pub(super) enum Preset {
     Anthropic,
     OpenCodeGo,
     CommandCode,
-    Local,
+    /// An endpoint the user describes from scratch: no name and no address to delete first.
+    Custom,
+    Ollama,
+    LmStudio,
+    LlamaCpp,
+    Vllm,
     CliProxyApi,
 }
 impl Preset {
@@ -85,8 +90,21 @@ impl Preset {
             Self::Anthropic => "Anthropic",
             Self::OpenCodeGo => "OpenCode Go",
             Self::CommandCode => "Command Code",
-            Self::Local => "Local / custom endpoint",
+            Self::Custom => "",
+            Self::Ollama => "Ollama",
+            Self::LmStudio => "LM Studio",
+            Self::LlamaCpp => "llama.cpp",
+            Self::Vllm => "vLLM",
             Self::CliProxyApi => "CLIProxyAPI",
+        }
+    }
+    /// The settings page a preset is set up on. Servers the user runs or names belong to Custom
+    /// Endpoints, and a vendor that only needs a key belongs to API keys.
+    fn page(self) -> settings::View {
+        match self {
+            Self::Nous => settings::View::Accounts,
+            Self::Custom | Self::Ollama | Self::LmStudio | Self::LlamaCpp | Self::Vllm | Self::CliProxyApi => settings::View::CustomEndpoints,
+            Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
         }
     }
     fn base(self) -> &'static str {
@@ -97,7 +115,12 @@ impl Preset {
             Self::Anthropic => mercury_engine::ANTHROPIC,
             Self::OpenCodeGo => OPENCODE_GO,
             Self::CommandCode => mercury_engine::COMMANDCODE,
-            Self::Local => "http://localhost:11434/v1",
+            Self::Custom => "",
+            // Each local server's documented default address for its OpenAI-compatible API.
+            Self::Ollama => "http://localhost:11434/v1",
+            Self::LmStudio => "http://localhost:1234/v1",
+            Self::LlamaCpp => "http://localhost:8080/v1",
+            Self::Vllm => "http://localhost:8000/v1",
             Self::CliProxyApi => CLIPROXYAPI,
         }
     }
@@ -189,6 +212,11 @@ pub(super) struct State {
     catalog_pending: bool,
     /// Gateway selected when an explicit discovery started.
     catalog_apply_route: Option<remote::Route>,
+    /// The in-flight catalog request only tests the endpoint form: its answer fills the list to
+    /// choose from and saves nothing.
+    catalog_draft: bool,
+    /// The provider in use while the endpoint form is open, put back if the form is left unsaved.
+    held: Option<ActiveProvider>,
     vault: Option<EndpointStore>,
     dir: Option<PathBuf>,
     saved: SavedOptions,
@@ -223,6 +251,8 @@ impl Default for State {
             catalog_retry_at: None,
             catalog_pending: false,
             catalog_apply_route: None,
+            catalog_draft: false,
+            held: None,
             vault: None,
             dir: None,
             saved: SavedOptions::default(),
@@ -417,6 +447,13 @@ impl State {
         }
     }
 
+    /// How many models this endpoint listed when it last answered, for the form that tests it.
+    /// `None` until the address in the form has answered.
+    pub(super) fn listed_models(&self, config: &Config) -> Option<usize> {
+        let scope = scope_for(&config.base_url, config.kind).ok()?;
+        (self.catalog_at.is_some() && self.catalog_scope.as_ref() == Some(&scope)).then_some(self.catalog.len())
+    }
+
     pub fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.loading = false;
@@ -427,6 +464,7 @@ impl State {
         self.catalog_retry_at = None;
         self.catalog_pending = false;
         self.catalog_apply_route = None;
+        self.catalog_draft = false;
         self.error = None;
     }
     pub fn load_options(&mut self, config: &Config) {
@@ -474,6 +512,10 @@ impl State {
                 }
             }
         }
+        self.show_options();
+    }
+    /// Fills the option fields from the options in use.
+    fn show_options(&mut self) {
         self.temperature = self
             .options
             .temperature
@@ -544,6 +586,34 @@ impl State {
     }
 }
 
+/// The provider the chats use: what a message is sent with.
+pub(super) struct ActiveProvider {
+    config: Config,
+    selected_endpoint: Option<String>,
+    endpoint_name: String,
+    options: GenerationOptions,
+}
+
+impl ActiveProvider {
+    /// The saved endpoint was removed. A provider that used it keeps its address and model and
+    /// loses the key and the selection, so it cannot bring the removed credential back.
+    fn forget_endpoint(&mut self, id: &str) {
+        if self.selected_endpoint.as_deref() == Some(id) {
+            self.config.api_key.clear();
+            self.config.cliproxyapi = None;
+            self.selected_endpoint = None;
+        }
+    }
+}
+
+/// What one message means for the endpoint form, noted before the message is applied.
+pub(super) struct EndpointDraft {
+    /// The provider in use, when the form was not open yet.
+    active: Option<ActiveProvider>,
+    /// The message chooses a saved endpoint to use, which is not a draft.
+    uses_saved: bool,
+}
+
 pub(super) fn image_endpoint(config: &Config) -> Option<String> {
     let scope = scope_for(&config.base_url, config.kind).ok()?;
     if portal::is_portal(&scope) && config.api_key.is_empty() {
@@ -563,6 +633,124 @@ impl Mercury {
         self.load_model_catalog(true)
     }
 
+    /// Lists the models of an endpoint the user just saved or chose to use, and applies the route
+    /// its catalog recommends. Any other request made from the endpoint form is only a test.
+    fn discover_saved_models(&mut self) -> Task<Message> {
+        let listing = self.discover_models();
+        self.models.catalog_draft = false;
+        listing
+    }
+
+    /// The Custom Endpoints form is open. What is typed, tested or picked there is a draft: the
+    /// vault, the model in use and a remote gateway change when the user saves, and not before.
+    pub(super) fn drafting_endpoint(&self) -> bool {
+        self.screen == Screen::Provider && self.settings_view == settings::View::CustomEndpoints
+    }
+
+    fn active_provider(&self) -> ActiveProvider {
+        ActiveProvider {
+            config: self.config.clone(),
+            selected_endpoint: self.models.selected_endpoint.clone(),
+            endpoint_name: self.models.endpoint_name.clone(),
+            options: self.models.options.clone(),
+        }
+    }
+
+    pub(super) fn endpoint_draft(&self, message: &Message) -> EndpointDraft {
+        EndpointDraft {
+            active: (!self.drafting_endpoint()).then(|| self.active_provider()),
+            uses_saved: matches!(message, Message::Models(Action::UseEndpoint(_))),
+        }
+    }
+
+    /// Keeps the endpoint form a draft across one message. Opening the form holds the provider
+    /// that was in use, and leaving it puts that provider back, so a message sent afterwards
+    /// never goes to an address that was only typed or tested. Saving, or choosing a saved
+    /// endpoint to use, replaces what is held. Returns whether the message only moved the draft,
+    /// so the chat's settings are not applied again for it.
+    pub(super) fn settle_endpoint_draft(&mut self, draft: EndpointDraft) -> bool {
+        let drafting = self.drafting_endpoint();
+        let mut restored = false;
+        match (draft.active, drafting) {
+            (Some(active), true) => self.models.held = Some(active),
+            (None, false) => {
+                if let Some(active) = self.models.held.take() {
+                    restored = true;
+                    self.config = active.config;
+                    self.models.selected_endpoint = active.selected_endpoint;
+                    self.models.endpoint_name = active.endpoint_name;
+                    self.models.cliproxyapi_group = Default::default();
+                    self.models.invalidate();
+                    self.models.restore_catalog(&self.config);
+                    self.models.options = active.options;
+                    self.models.show_options();
+                }
+            }
+            _ => {}
+        }
+        restored || (drafting && !draft.uses_saved)
+    }
+
+    /// The form's provider was saved or chosen for use: it is what leaving the form keeps.
+    fn commit_endpoint_draft(&mut self) {
+        if self.models.held.is_some() {
+            self.models.held = Some(self.active_provider());
+        }
+    }
+
+    /// Stops using a removed endpoint, in the provider in use and in the one held for leaving
+    /// the form, so neither can send with its key again.
+    fn forget_endpoint(&mut self, id: &str) {
+        if self.models.selected_endpoint.as_deref() == Some(id) {
+            self.config.api_key.clear();
+            self.config.cliproxyapi = None;
+            self.models.cliproxyapi_group = Default::default();
+            self.models.selected_endpoint = None;
+            self.models.invalidate();
+        }
+        if let Some(held) = &mut self.models.held {
+            held.forget_endpoint(id);
+        }
+    }
+
+    /// Takes the picked model. From the endpoint form it only fills the form in, like typing the
+    /// model ID. Anywhere else it becomes the model in use, here and on a remote gateway.
+    fn select_model(&mut self, id: String, group: Option<String>) -> Task<Message> {
+        let listed = self.models.catalog.iter().any(|model| model.id == id
+            && group.as_ref().map_or(!model.group_only, |group| model.provider_groups.contains(group)));
+        if !listed && !(self.is_portal() && id == portal::AUTO_MODEL && group.is_none()) {
+            return Task::none();
+        }
+        // Enter on the row that is already chosen keeps the options the catalog gives
+        // it and changes nothing this picker has to persist or push.
+        let unchanged = id == self.config.model
+            && group.as_deref() == self.models.options.provider_group.as_deref();
+        self.config.model = id;
+        self.models.load_options(&self.config);
+        self.models.options.provider_group = group;
+        let restore = self.close_model_picker();
+        if unchanged || self.drafting_endpoint() {
+            return restore;
+        }
+        let result = self.persist_provider(false).and_then(|()| {
+            if matches!(self.config.kind, ProviderKind::CliProxyApi) || self.config.kind.uses_catalog_route() {
+                self.models.save_options(&self.config)?;
+            }
+            Ok(())
+        });
+        let push = if let Err(error) = result {
+            self.models.error = Some(error);
+            Task::none()
+        } else if self.running {
+            self.hold_provider_push();
+            Task::none()
+        } else {
+            self.note(tr("Model selected"));
+            self.push_provider_to_remote()
+        };
+        Task::batch([restore, push])
+    }
+
     fn load_model_catalog(&mut self, refresh: bool) -> Task<Message> {
         let key = match scope_for(&self.config.base_url, self.config.kind) {
             Ok(value) => value,
@@ -574,6 +762,7 @@ impl Mercury {
         self.models.generation = self.models.generation.wrapping_add(1);
         self.models.loading = true;
         self.models.catalog_apply_route = if refresh { self.catalog_gateway() } else { None };
+        self.models.catalog_draft = self.drafting_endpoint();
         self.models.error = None;
         let request = CatalogRequest {
             generation: self.models.generation,
@@ -791,8 +980,10 @@ impl Mercury {
                 let remote = matches!(self.connections.config.mode, connections::Mode::Remote | connections::Mode::Ssh);
                 // A passive refresh reads the desktop's provider. It cannot establish ownership
                 // of the remote route, especially after a different client changed the gateway.
-                let apply_route = !remote || (!coalesced && gateway.is_some()
-                    && gateway == self.catalog_gateway());
+                // Nor can a test of the endpoint form: that route is not saved yet.
+                let draft = std::mem::take(&mut self.models.catalog_draft);
+                let apply_route = !draft && (!remote || (!coalesced && gateway.is_some()
+                    && gateway == self.catalog_gateway()));
                 let mut next = Task::none();
                 match result {
                     Ok((endpoint, catalog)) => {
@@ -859,50 +1050,13 @@ impl Mercury {
                 }
                 return next;
             }
-            Action::Select(id, group) => {
-                let listed = self.models.catalog.iter().any(|model| model.id == id
-                    && group.as_ref().map_or(!model.group_only, |group| model.provider_groups.contains(group)));
-                if listed || (self.is_portal() && id == portal::AUTO_MODEL && group.is_none()) {
-                    // Enter on the row that is already chosen keeps the options the catalog gives
-                    // it and changes nothing this picker has to persist or push.
-                    let unchanged = id == self.config.model
-                        && group.as_deref() == self.models.options.provider_group.as_deref();
-                    self.config.model = id;
-                    self.models.load_options(&self.config);
-                    self.models.options.provider_group = group;
-                    let restore = self.close_model_picker();
-                    if unchanged {
-                        return restore;
-                    }
-                    let result = self.persist_provider(false).and_then(|()| {
-                        if matches!(self.config.kind, ProviderKind::CliProxyApi) || self.config.kind.uses_catalog_route() {
-                            self.models.save_options(&self.config)?;
-                        }
-                        Ok(())
-                    });
-                    let push = if let Err(error) = result {
-                        self.models.error = Some(error);
-                        Task::none()
-                    } else if self.running {
-                        self.hold_provider_push();
-                        Task::none()
-                    } else {
-                        self.note(tr("Model selected"));
-                        self.push_provider_to_remote()
-                    };
-                    return Task::batch([restore, push]);
-                }
-            }
+            Action::Select(id, group) => return self.select_model(id, group),
             Action::CliproxyApi(action) if !self.running && self.config.kind == ProviderKind::CliProxyApi => {
                 cliproxyapi::update(self, action);
             }
             Action::Fallback(action) if !self.running => fallbacks::update(self, action),
             Action::Preset(preset) if !self.running => {
-                self.settings_view = match preset {
-                    Preset::Nous => settings::View::Accounts,
-                    Preset::Local | Preset::CliProxyApi => settings::View::CustomEndpoints,
-                    _ => settings::View::ApiKeys,
-                };
+                self.settings_view = preset.page();
                 self.screen = Screen::Provider;
                 self.config = Config {
                     kind: match preset {
@@ -976,8 +1130,9 @@ impl Mercury {
                         if let Err(error) = Preferences::save(&self.config, Some(&id)) {
                             self.models.error = Some(error);
                         }
+                        self.commit_endpoint_draft();
                         let discover = if self.models.catalog_scope.is_none() {
-                            self.discover_models()
+                            self.discover_saved_models()
                         } else {
                             Task::none()
                         };
@@ -1001,13 +1156,7 @@ impl Mercury {
                     .and_then(|vault| vault.remove(&id).map_err(|e| e.to_string()));
                 match result {
                     Ok(()) => {
-                        if self.models.selected_endpoint.as_deref() == Some(&id) {
-                            self.config.api_key.clear();
-                            self.config.cliproxyapi = None;
-                            self.models.cliproxyapi_group = Default::default();
-                            self.models.selected_endpoint = None;
-                            self.models.invalidate();
-                        }
+                        self.forget_endpoint(&id);
                         self.models.reload_endpoints();
                         self.note(tr("Endpoint disconnected"));
                         return self.refresh_perception_runtime();
@@ -1023,7 +1172,7 @@ impl Mercury {
                         let refresh = self.refresh_perception_runtime();
                         let push = self.push_provider_to_remote();
                         if !close {
-                            return Task::batch([self.discover_models(), refresh, push]);
+                            return Task::batch([self.discover_saved_models(), refresh, push]);
                         }
                         return Task::batch([refresh, push]);
                     }
@@ -1213,6 +1362,7 @@ impl Mercury {
             self.models.reload_endpoints();
         }
         Preferences::save(&self.config, self.models.selected_endpoint.as_deref())?;
+        self.commit_endpoint_draft();
         if close {
             self.screen = Screen::Chat;
             self.models.picker = false;
@@ -1221,10 +1371,14 @@ impl Mercury {
     }
 }
 
+fn picker_title() -> iced::widget::Text<'static> {
+    text(tr("Select a model")).size(16).font(ui::medium())
+}
+
 pub(super) fn picker(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let head = row![
-        text(tr("Select a model")).size(16).font(medium()),
+        picker_title(),
         Space::new().width(Fill),
         button(text("×").size(20))
             .on_press(Message::Models(Action::Close))
@@ -1264,7 +1418,7 @@ pub(super) fn picker(app: &Mercury) -> Element<'_, Message> {
             query.is_empty() || normalize(&format!("{} {} {label}", model.id, model.name)).contains(&query)
         }).take(150 - count).peekable();
         if matches.peek().is_some() && app.config.kind == ProviderKind::CliProxyApi {
-            list = list.push(container(text(label.to_owned()).size(12).font(medium()).color(p.muted))
+            list = list.push(container(text(label.to_owned()).size(12).font(ui::medium()).color(p.muted))
                 .padding([6, 8]));
         }
         for model in matches {
@@ -1664,17 +1818,19 @@ pub(super) fn endpoint_rows(app: &Mercury) -> Element<'_, Message> {
                     .width(Fill)
                     .style(button::text),
                     text(
+                        // What is known about the row without asking the server: whether it is
+                        // the endpoint in use, and whether a key is stored for it.
                         if app.models.selected_endpoint.as_deref() == Some(&endpoint.id) {
-                            tr("Selected")
+                            tr("In use")
                         } else if endpoint.has_key {
-                            tr("Connected")
+                            tr("Key saved")
                         } else {
-                            tr("Local")
+                            tr("No key")
                         }
                     )
                     .size(11)
                     .color(p.muted),
-                    button(text(tr("Disconnect")).size(11))
+                    button(text(tr("Remove")).size(11))
                         .on_press_maybe((!app.running).then_some(Message::Models(
                             Action::RemoveEndpoint(endpoint.id.clone())
                         )))
@@ -1789,12 +1945,6 @@ fn normalize(value: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .collect()
 }
-fn medium() -> Font {
-    Font {
-        weight: iced::font::Weight::Medium,
-        ..Font::DEFAULT
-    }
-}
 
 fn group_label<'a>(config: &'a Config, group: &'a str) -> &'a str {
     config.cliproxyapi.as_ref().map_or_else(
@@ -1847,6 +1997,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn picker_title_keeps_the_ui_font_when_emphasized() {
+        use iced_core::{
+            layout::Limits,
+            renderer::Headless,
+            text::Paragraph,
+            widget::{Tree, text::State},
+        };
+        type TitleState = State<<iced::Renderer as iced_core::text::Renderer>::Paragraph>;
+
+        crate::interaction_tests::isolated_ui_test(|| {
+            let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+                crate::appearance::UI_FONT, 16.into(), Some("tiny-skia"),
+            )).unwrap();
+            let mut title: Element<'_, Message> = picker_title().into();
+            let mut tree = Tree::new(&title);
+            let _ = title.as_widget_mut().layout(
+                &mut tree, &renderer, &Limits::new(iced::Size::ZERO, iced::Size::new(680.0, 100.0)),
+            );
+            let font = tree.state.downcast_ref::<TitleState>().raw().font();
+            assert_eq!(font.family, crate::appearance::UI_FONT.family);
+            assert_eq!(font.weight, iced::font::Weight::Medium);
+        });
+    }
+
+    #[test]
+    fn picker_shows_cliproxyapi_group_headings_only_for_matching_listed_groups() {
+        use crate::interaction_tests::element_texts;
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config.kind = ProviderKind::CliProxyApi;
+            app.models.catalog = vec![
+                Model {
+                    id: "alpha-model".into(),
+                    name: "Alpha Model".into(),
+                    provider_groups: vec!["team-blue".into()],
+                    ..Default::default()
+                },
+                Model {
+                    id: "beta-model".into(),
+                    name: "Beta Model".into(),
+                    provider_groups: vec!["team-red".into()],
+                    ..Default::default()
+                },
+            ];
+            let blue = group_label(&app.config, "team-blue").to_owned();
+            let red = group_label(&app.config, "team-red").to_owned();
+            let labels = element_texts(picker(&app));
+            assert!(
+                labels.contains(&blue),
+                "a matching CLIProxyAPI group shows its heading: {labels:?}"
+            );
+            assert!(
+                labels.contains(&red),
+                "a matching CLIProxyAPI group shows its heading: {labels:?}"
+            );
+
+            app.models.query = "alpha".into();
+            let labels = element_texts(picker(&app));
+            assert!(
+                labels.contains(&blue),
+                "the matching group keeps its heading: {labels:?}"
+            );
+            assert!(
+                !labels.contains(&red),
+                "a group filtered out by the search hides its heading: {labels:?}"
+            );
+
+            app.models.query.clear();
+            app.config.kind = ProviderKind::Auto;
+            let labels = element_texts(picker(&app));
+            assert!(
+                !labels.contains(&blue),
+                "another provider does not show a CLIProxyAPI group heading: {labels:?}"
+            );
+            assert!(
+                !labels.contains(&red),
+                "another provider does not show a CLIProxyAPI group heading: {labels:?}"
+            );
+        });
+    }
+
+    #[test]
     fn presets_keep_their_names_and_bases() {
         assert_eq!((Preset::Nous.name(), Preset::Nous.base()), ("Nous Portal", portal::INFERENCE));
         assert_eq!((Preset::OpenRouter.name(), Preset::OpenRouter.base()), ("OpenRouter", mercury_engine::OPENROUTER));
@@ -1854,7 +2086,11 @@ mod tests {
         assert_eq!((Preset::Anthropic.name(), Preset::Anthropic.base()), ("Anthropic", mercury_engine::ANTHROPIC));
         assert_eq!((Preset::OpenCodeGo.name(), Preset::OpenCodeGo.base()), ("OpenCode Go", OPENCODE_GO));
         assert_eq!((Preset::CommandCode.name(), Preset::CommandCode.base()), ("Command Code", mercury_engine::COMMANDCODE));
-        assert_eq!((Preset::Local.name(), Preset::Local.base()), ("Local / custom endpoint", "http://localhost:11434/v1"));
+        assert_eq!((Preset::Custom.name(), Preset::Custom.base()), ("", ""), "a new endpoint starts empty");
+        assert_eq!((Preset::Ollama.name(), Preset::Ollama.base()), ("Ollama", "http://localhost:11434/v1"));
+        assert_eq!((Preset::LmStudio.name(), Preset::LmStudio.base()), ("LM Studio", "http://localhost:1234/v1"));
+        assert_eq!((Preset::LlamaCpp.name(), Preset::LlamaCpp.base()), ("llama.cpp", "http://localhost:8080/v1"));
+        assert_eq!((Preset::Vllm.name(), Preset::Vllm.base()), ("vLLM", "http://localhost:8000/v1"));
         assert_eq!((Preset::CliProxyApi.name(), Preset::CliProxyApi.base()), ("CLIProxyAPI", CLIPROXYAPI));
     }
 
@@ -2334,18 +2570,299 @@ mod tests {
     }
 
     #[test]
+    fn only_a_listed_model_or_the_portals_auto_can_be_picked() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            let pick = |app: &mut crate::Mercury, id: &str, group: Option<&str>| {
+                let _ = app.update(Message::Models(Action::Select(id.into(), group.map(str::to_owned))));
+                app.config.model.clone()
+            };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.models.catalog = vec![route_model("kimi-k3", "responses", &[])];
+            assert_eq!(pick(&mut app, "unlisted", None), "other");
+            assert_eq!(pick(&mut app, "kimi-k3", Some("team")), "other", "the model is not in that group");
+            assert_eq!(pick(&mut app, portal::AUTO_MODEL, None), "other", "Auto belongs to the portal");
+            assert_eq!(pick(&mut app, "kimi-k3", None), "kimi-k3");
+
+            app.config = Config { model: "seed".into(), ..app.portal_config() };
+            assert!(app.is_portal());
+            app.models.catalog.clear();
+            assert_eq!(pick(&mut app, "unlisted", None), "seed");
+            assert_eq!(pick(&mut app, portal::AUTO_MODEL, Some("team")), "seed", "Auto has no group");
+            assert_eq!(pick(&mut app, portal::AUTO_MODEL, None), portal::AUTO_MODEL);
+        });
+    }
+
+    #[test]
     fn presets_choose_their_provider_kind() {
         crate::interaction_tests::isolated_ui_test(|| {
             for (preset, kind) in [
                 (Preset::CliProxyApi, ProviderKind::CliProxyApi),
                 (Preset::OpenCodeGo, ProviderKind::OpenCodeGo),
                 (Preset::CommandCode, ProviderKind::CommandCode),
-                (Preset::Local, ProviderKind::Auto),
+                (Preset::Custom, ProviderKind::Auto),
+                (Preset::Ollama, ProviderKind::Auto),
+                (Preset::Vllm, ProviderKind::Auto),
             ] {
                 let (mut app, _) = crate::Mercury::new();
                 let _ = app.update(Message::Models(Action::Preset(preset)));
                 assert_eq!(app.config.kind, kind, "{preset:?}");
             }
+        });
+    }
+
+    #[test]
+    fn a_preset_changes_nothing_while_a_turn_is_running() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            let (config, screen, view) = (app.config.clone(), app.screen, app.settings_view);
+            app.running = true;
+            let _ = app.update(Message::Models(Action::Preset(Preset::Ollama)));
+            assert!(app.config == config);
+            assert!(app.screen == screen && app.settings_view == view);
+            app.running = false;
+            let _ = app.update(Message::Models(Action::Preset(Preset::Ollama)));
+            assert!(app.config != config);
+        });
+    }
+
+    #[test]
+    fn a_new_custom_endpoint_starts_empty_whatever_was_in_use() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            // Another vendor's endpoint is in use, with its name, address, model and key.
+            let _ = app.update(Message::Models(Action::Preset(Preset::CommandCode)));
+            app.config.api_key = "vendor-key".into();
+            app.config.model = "vendor-model".into();
+            app.models.selected_endpoint = Some("saved".into());
+
+            let _ = app.update(Message::Models(Action::Preset(Preset::Custom)));
+            assert_eq!(app.settings_view, settings::View::CustomEndpoints);
+            assert_eq!(app.config.kind, ProviderKind::Auto);
+            assert_eq!((app.config.base_url.as_str(), app.config.model.as_str(), app.config.api_key.as_str()), ("", "", ""));
+            assert_eq!(app.models.endpoint_name, "");
+            assert_eq!(app.models.selected_endpoint, None, "saving it adds an endpoint instead of replacing one");
+            assert_eq!(app.models.listed_models(&app.config), None, "an empty address has not answered");
+            // Saving it as it stands is refused in the form, not later in a chat.
+            let _ = app.update(Message::Models(Action::SaveEndpoint));
+            assert!(app.models.error.is_some());
+            assert!(app.models.endpoints.is_empty());
+
+            // A named server fills in its documented address and nothing else.
+            let _ = app.update(Message::Models(Action::Preset(Preset::LmStudio)));
+            assert_eq!((app.models.endpoint_name.as_str(), app.config.base_url.as_str()), ("LM Studio", "http://localhost:1234/v1"));
+            assert_eq!((app.config.model.as_str(), app.config.api_key.as_str()), ("", ""));
+        });
+    }
+
+    #[test]
+    fn a_tested_address_reports_its_models_only_for_the_address_in_the_form() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            let _ = app.update(Message::Models(Action::Preset(Preset::Ollama)));
+            assert_eq!(app.models.listed_models(&app.config), None);
+            let _ = app.update(Message::Models(Action::Refresh));
+            assert!(app.models.loading);
+            let request = app.catalog_request();
+            let endpoint = scope_for(&app.config.base_url, app.config.kind).unwrap();
+            let models = vec![route_model("llama3", "chat-completions", &[]), route_model("qwen3", "chat-completions", &[])];
+            let _ = app.update(Message::Models(Action::Loaded(request, Ok((endpoint, models)))));
+            assert!(!app.models.loading);
+            assert_eq!(app.models.listed_models(&app.config), Some(2));
+            // Typing another address is another endpoint that has not answered yet.
+            app.config.base_url = "http://localhost:9999/v1".into();
+            assert_eq!(app.models.listed_models(&app.config), None);
+        });
+    }
+
+    #[test]
+    fn testing_and_choosing_in_the_endpoint_form_save_nothing_until_save() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            app.models.vault = Some(vault.clone());
+            let preferences = || std::fs::read(crate::Preferences::path().unwrap()).ok();
+            // A working provider is in use before the form opens.
+            app.config = Config { kind: ProviderKind::Auto, base_url: "http://127.0.0.1:2/v1".into(), model: "active-before-form".into(), api_key: "active-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.models.selected_endpoint = None;
+            app.models.endpoint_name = "Working".into();
+            app.models.options = GenerationOptions { max_output_tokens: Some(321), ..Default::default() };
+            // What the next local send takes: `submit` clones these two.
+            let in_use = |app: &crate::Mercury| (app.config.base_url.clone(), app.config.model.clone(), app.config.api_key.clone(), app.models.options.max_output_tokens);
+            let working = in_use(&app);
+            let models = vec![route_model("llama3", "chat-completions", &[]), route_model("qwen3", "chat-completions", &[])];
+            let test_and_choose = |app: &mut crate::Mercury| {
+                let _ = app.update(Message::Models(Action::Preset(Preset::Custom)));
+                let _ = app.update(Message::BaseUrl("http://127.0.0.1:1/v1".into()));
+                let _ = app.update(Message::ApiKey("fixture-key".into()));
+                let _ = app.update(Message::Models(Action::Refresh));
+                let request = app.catalog_request();
+                let endpoint = scope_for(&app.config.base_url, app.config.kind).unwrap();
+                let _ = app.update(Message::Models(Action::Loaded(request, Ok((endpoint, models.clone())))));
+                let _ = app.update(Message::Models(Action::Open));
+                let _ = app.update(Message::Models(Action::Select("qwen3".into(), None)));
+                assert_eq!(app.config.model, "qwen3", "the pick fills the form in");
+                assert!(!app.models.picker);
+            };
+            let saved = preferences();
+
+            // Test connection lists the models, and Choose model picks one of them. Nothing is
+            // stored: no endpoint, no key, no model options and no saved model.
+            test_and_choose(&mut app);
+            assert!(vault.list().unwrap().is_empty());
+            assert_eq!(app.models.selected_endpoint, None);
+            assert!(app.models.saved.entries.is_empty());
+            assert_eq!(preferences(), saved);
+
+            // Leaving without saving puts the working provider back, so the next message is not
+            // sent to an address that was only tested.
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            assert_eq!(in_use(&app), working);
+            assert_eq!((app.models.selected_endpoint.as_deref(), app.models.endpoint_name.as_str()), (None, "Working"));
+            assert_eq!(app.models.listed_models(&app.config), None, "the tested list belongs to the other address");
+            assert!(vault.list().unwrap().is_empty());
+            assert_eq!(preferences(), saved);
+
+            // Another settings page is leaving too.
+            test_and_choose(&mut app);
+            let _ = app.update(Message::SettingsView(settings::View::ApiKeys));
+            assert_eq!(in_use(&app), working);
+
+            // Save stores the endpoint, once, and it stays in use after leaving.
+            test_and_choose(&mut app);
+            let _ = app.update(Message::Models(Action::SaveEndpoint));
+            assert!(app.models.error.is_none(), "{:?}", app.models.error);
+            let stored = vault.list().unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(vault.config(&stored[0].id).unwrap().model, "qwen3");
+            assert_ne!(preferences(), saved);
+            // Typing over the saved form and leaving returns to what was saved.
+            let _ = app.update(Message::Model("typed-after-save".into()));
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            assert_eq!((app.config.base_url.as_str(), app.config.model.as_str(), app.config.api_key.as_str()), ("http://127.0.0.1:1/v1", "qwen3", "fixture-key"));
+            assert_eq!(app.models.selected_endpoint.as_deref(), Some(stored[0].id.as_str()));
+
+            // The picker anywhere else still makes its pick the model in use at once.
+            app.models.catalog = models.clone();
+            let _ = app.update(Message::Models(Action::Open));
+            let _ = app.update(Message::Models(Action::Select("llama3".into(), None)));
+            assert_eq!(vault.config(&stored[0].id).unwrap().model, "llama3");
+            assert_eq!(vault.list().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_removed_endpoint_does_not_come_back_when_the_form_is_left() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            app.models.vault = Some(vault.clone());
+            let fill_and_save = |app: &mut crate::Mercury| {
+                let _ = app.update(Message::Models(Action::Preset(Preset::Custom)));
+                let _ = app.update(Message::BaseUrl("http://127.0.0.1:1/v1".into()));
+                let _ = app.update(Message::ApiKey("removed-key".into()));
+                let _ = app.update(Message::Model("qwen3".into()));
+                let _ = app.update(Message::Models(Action::SaveEndpoint));
+                assert!(app.models.error.is_none(), "{:?}", app.models.error);
+                app.models.selected_endpoint.clone().expect("saving selects the endpoint")
+            };
+            let disconnected = |app: &crate::Mercury| {
+                assert!(vault.list().unwrap().is_empty());
+                assert_eq!(app.models.selected_endpoint, None);
+                assert_eq!(app.config.api_key, "", "the removed key is not what the next message is sent with");
+                assert!(app.config.cliproxyapi.is_none());
+            };
+
+            // Save an endpoint, remove it from the same form, then leave.
+            let id = fill_and_save(&mut app);
+            let _ = app.update(Message::Models(Action::RemoveEndpoint(id)));
+            disconnected(&app);
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            disconnected(&app);
+
+            // The endpoint in use is removed while a different, unsaved draft is in the form.
+            let id = fill_and_save(&mut app);
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            let _ = app.update(Message::Models(Action::Preset(Preset::Custom)));
+            let _ = app.update(Message::BaseUrl("http://127.0.0.1:3/v1".into()));
+            let _ = app.update(Message::ApiKey("draft-key".into()));
+            let _ = app.update(Message::Models(Action::RemoveEndpoint(id)));
+            assert!(vault.list().unwrap().is_empty());
+            assert_eq!(app.config.api_key, "draft-key", "the draft in the form is another endpoint");
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            disconnected(&app);
+            assert_eq!((app.config.base_url.as_str(), app.config.model.as_str()), ("http://127.0.0.1:1/v1", "qwen3"), "the address and model stay, as when it is removed while in use");
+
+            // Removing some other endpoint leaves the held provider and its key alone.
+            let id = fill_and_save(&mut app);
+            let other = vault.save(None, "Other", &Config { base_url: "http://127.0.0.1:4/v1".into(), ..app.config.clone() }).unwrap();
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            let _ = app.update(Message::Models(Action::Preset(Preset::Custom)));
+            let _ = app.update(Message::Models(Action::RemoveEndpoint(other.id)));
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            assert_eq!((app.models.selected_endpoint.as_deref(), app.config.api_key.as_str()), (Some(id.as_str()), "removed-key"));
+        });
+    }
+
+    #[test]
+    fn testing_a_saved_endpoint_in_the_form_leaves_its_route_and_the_gateway_alone_until_save() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = crate::Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let origin = "http://127.0.0.1:1";
+            crate::connections::save_test_token(&root, origin, "fixture-token").unwrap();
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = origin.into();
+            app.refresh_gateway_route();
+            app.config = go_config("kimi-k3");
+            app.config.kind = ProviderKind::CommandCode;
+            app.config.base_url = mercury_engine::COMMANDCODE.into();
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            let saved = vault.save(None, "Command Code", &app.config).unwrap();
+            app.models.vault = Some(vault.clone());
+            app.models.endpoints = vault.list().unwrap();
+            app.models.selected_endpoint = Some(saved.id.clone());
+            app.models.endpoint_name = "Command Code".into();
+            app.screen = Screen::Provider;
+            app.settings_view = settings::View::CustomEndpoints;
+            let route = |vault: &EndpointStore| vault.list().unwrap().into_iter().find(|profile| profile.id == saved.id).map(|profile| saved_native_route(&profile)).unwrap();
+            let before = route(&vault);
+            let source = app.config.base_url.clone();
+            let recommended = vec![route_model("kimi-k3", "responses", &[]), route_model("kimi-k4", "responses", &[])];
+
+            // Test connection: the list arrives, and nothing is saved here or sent to the gateway.
+            let _ = app.models_update(Action::Refresh);
+            let request = app.catalog_request();
+            let task = app.models_update(Action::Loaded(request, Ok((source.clone(), recommended.clone()))));
+            assert!(iced_runtime::task::into_stream(task).is_none(), "a test sends the gateway nothing");
+            assert_eq!(app.models.listed_models(&app.config), Some(2));
+            assert_eq!(app.models.options.api_protocol, None);
+            assert!(app.models.saved.entries.is_empty());
+            assert_eq!(route(&vault), before);
+
+            // Choose model: still nothing.
+            let _ = app.models_update(Action::Open);
+            let task = app.models_update(Action::Select("kimi-k4".into(), None));
+            assert_eq!(app.config.model, "kimi-k4");
+            assert_eq!(vault.config(&saved.id).unwrap().model, "kimi-k3");
+            assert!(app.models.saved.entries.is_empty());
+            drop(task);
+
+            // Save stores the pick with the route its catalog entry recommends and sends the
+            // gateway that provider. The list it then asks for saves the model's options.
+            let task = app.models_update(Action::SaveEndpoint);
+            assert!(app.models.error.is_none(), "{:?}", app.models.error);
+            assert!(iced_runtime::task::into_stream(task).is_some(), "saving reaches the gateway");
+            assert_eq!(vault.config(&saved.id).unwrap().model, "kimi-k4");
+            assert_eq!(route(&vault).protocol.as_deref(), Some("responses"));
+            let request = app.catalog_request();
+            let _ = app.models_update(Action::Loaded(request, Ok((source, recommended))));
+            assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"));
+            assert_eq!(app.models.saved.entries.len(), 1);
         });
     }
 

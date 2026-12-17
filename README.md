@@ -48,7 +48,7 @@ Download [Mercury v0.4.0](https://github.com/itsflownium/mercury-hermes-rust-rew
 
 On macOS, open `Mercury-macOS.dmg` and drag `Mercury.app` to Applications. You can keep the official `Hermes.app` alongside it. The legacy ZIP preserves the old bundle name for scripts. Avoid extracting that archive over the official app.
 
-In **Settings › About**, you can check for releases, including scheduled prereleases. Automatic checks run at startup and every six hours when enabled. Mercury downloads a package on request, verifies its SHA-256 checksum and opens the Windows installer, macOS disk image or Linux download folder when asked. You finish installation. Read the [upgrade and recovery steps](docs/local-runtime.md#upgrade-an-existing-installation) before switching versions.
+In **Settings › About**, you can check for releases, including scheduled prereleases. Automatic checks run at startup and every six hours when enabled. Mercury downloads a package on request and checks its SHA-256 checksum at download and again before opening the Windows installer, macOS disk image or Linux download folder. You finish installation. Read the [upgrade and recovery steps](docs/local-runtime.md#upgrade-an-existing-installation) before switching versions.
 
 Mercury is an independent Rust desktop and agent engine for [Hermes Agent](https://github.com/NousResearch/hermes-agent). The [Iced](https://iced.rs) desktop runs the profile gateway. A separate bundled host embeds CPython for [Python plugins](#python-plugins).
 
@@ -88,7 +88,7 @@ In an eligible native Reliquary chat, ask the assistant to remember something an
 - **Chat:**
   - streamed Markdown, tool approvals;
   - `@file`, `@folder`, `@diff` and `@url` references;
-  - attachments, a prompt queue, branches, group chats and subagents;
+  - attachments (text, images, and WAV or MP3 clips for models that accept audio), a prompt queue, branches, group chats and subagents;
   - chats in their own windows, with the chat list kept in sync across windows.
 - **Long chats:** older messages are summarized when a chat outgrows the model. The saved chat stays whole.
 - **Accounts and models:**
@@ -100,7 +100,7 @@ In an eligible native Reliquary chat, ask the assistant to remember something an
   - skills and MCP servers (HTTP, stdio, OAuth 2.1);
   - the plugin catalog, with Agent Plugins v1 packages running natively;
   - Python plugins, run in the built-in Python interpreter.
-- **Routines (cron):** templates, scripts that collect data or are the whole job, monitors that run only on a change, a sidebar section with countdowns, and one chat per routine that streams its run live.
+- **Routines (cron):** templates, scripts that collect data or are the whole job, monitors that run only on a change, a sidebar section with countdowns, and one chat per routine that streams its run live. **Save paused** keeps a new routine without scheduling it until you resume it.
 - **Pages:** artifacts (with HTML preview in the OS webview), messaging, webhooks, profiles, agents, command center, star map.
 - **Floating windows:**
   - HUD mode with native frosted glass, idle fade and click-through;
@@ -121,7 +121,7 @@ Desktop can connect to multiple gateways. Each gateway accepts its enrolled owne
 
 Mercury releases use the desktop launcher from the `mercury-cliproxyapi-launcher` crate. It registers the stock provider plugin with the engine and starts the Mercury desktop. The stock `mercury-gateway` and `mercury-desktop` crates build independently.
 
-Under **Providers → Custom Endpoints**, choose **Add CLIProxyAPI endpoint**. Enter the proxy URL and its client API key, then choose **Discover models**. The default URL is `http://127.0.0.1:8317/v1`. Mercury reads the proxy's public catalogs for context and output limits, image input, and supported reasoning levels. The model picker groups models by provider and uses the appropriate Chat Completions, Anthropic Messages, or Responses protocol.
+Under **Providers → Custom Endpoints**, choose **CLIProxyAPI** under **Add an endpoint**. Enter the proxy URL and its client API key, then choose **Test connection**. The default URL is `http://127.0.0.1:8317/v1`. Mercury reads the proxy's public catalogs for context and output limits, image input, and supported reasoning levels. The model picker groups models by provider and uses the appropriate Chat Completions, Anthropic Messages, or Responses protocol.
 
 Add a **Management key** to group models by the upstream providers that serve them. A shared model appears under each provider. The management pass reads credential listings, sampled model lists, and model definitions. Mercury falls back to public grouping if management is unavailable and stops checking a key after the proxy rejects it with HTTP 401.
 
@@ -200,7 +200,7 @@ Sign in to Cognition from CLIProxyAPI. On Windows, run the login command from yo
 .\cli-proxy-api.exe -config .\config.yaml -devin-login
 ```
 
-Start the proxy with the same config, then enter its URL and client API key in Mercury. Choose **Discover models** and select a `devin/...` model under **Devin**. CLIProxyAPI holds the Cognition login and sends requests through the Devin credentials configured in the proxy. Your Cognition plan governs model access and usage. Leave the billing gateway URL blank for a direct connection to CLIProxyAPI. Add a separate **Management key** to check account health and quota from local chat.
+Start the proxy with the same config, then enter its URL and client API key in Mercury. Choose **Test connection** and select a `devin/...` model under **Devin**. CLIProxyAPI holds the Cognition login and sends requests through the Devin credentials configured in the proxy. Your Cognition plan governs model access and usage. Leave the billing gateway URL blank for a direct connection to CLIProxyAPI. Add a separate **Management key** to check account health and quota from local chat.
 
 | Command | Result |
 | --- | --- |
@@ -234,6 +234,7 @@ Mercury runs compatible Python plugins (`plugin.yaml` and `__init__.py` with `re
   | Linux | `libpython3.13.so.1.0` | `lib/mercury/python` |
 
 - A plugin can register tools, slash commands, hooks, a memory provider, system prompt sections and `@` references. Prompt sections and references take effect at the next prompt snapshot. Mercury records a Python messaging platform registration without starting a native adapter.
+- Mercury keeps its own provider API key and CLIProxyAPI settings out of plugin processes, including when a plugin's own configuration names one of those variables. Python plugin code sees the rest of the app's environment, so a tool whose `requires_env` names a variable you exported still appears. A stdio MCP server that a plugin declares starts with less, as in Hermes Agent: `PATH`, `HOME`, `USER`, `LANG`, `LC_ALL`, `TERM`, `SHELL`, `TMPDIR`, `XDG_*`, the Windows system and location variables, `HERMES_HOME` for the profile, and the `env` and settings the plugin configures.
 - Its tools run beside each other, so a slow one does not hold up other chats. Cancelling a reply stops an async tool at its next `await`; Python cannot interrupt one that blocks.
 - A desktop page (`desktop/plugin.js`) opens from **Capabilities › Plugins** in a web view without network, files or access to your chats. It gets React and the page part of the plugin SDK. Docked panes, themes, command palette and composer extensions remain unsupported.
 - Tool hooks include `pre_tool_call` (which can block a call), `transform_tool_result` and `post_tool_call`. The host also supports `on_session_end` and `on_session_delete`.
