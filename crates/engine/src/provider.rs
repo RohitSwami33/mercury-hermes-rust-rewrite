@@ -1148,6 +1148,9 @@ struct ProviderFailure {
     retry_until: Option<Instant>,
     cooldown_route: Option<[u8; 32]>,
     committed: bool,
+    /// The provider refused the body for its size in bytes, not in tokens. Compaction still
+    /// helps, but the route's learned token window is not what was over the cap.
+    byte_cap: bool,
 }
 
 impl ProviderFailure {
@@ -1159,6 +1162,7 @@ impl ProviderFailure {
             retry_until: None,
             cooldown_route: None,
             committed: false,
+            byte_cap: false,
         }
     }
 
@@ -1166,6 +1170,12 @@ impl ProviderFailure {
         if matches!(self.kind, FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient) {
             self.retry_until = retry_after;
         }
+    }
+
+    /// Record which limit the provider named, when that is why the body was refused.
+    fn note_limit(&mut self, status: Option<u16>, message: &str) {
+        self.byte_cap = self.kind == FailureKind::Overflow
+            && limits::refused(status, message) == Some(limits::Limit::Bytes);
     }
 }
 
@@ -1196,6 +1206,11 @@ pub(crate) fn is_overflow(error: &anyhow::Error) -> Option<bool> {
     error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::Overflow && !failure.committed)
 }
 
+/// Whether the refusal named a byte cap, so the route's learned token window is still right.
+pub(crate) fn is_byte_cap(error: &anyhow::Error) -> Option<bool> {
+    error.downcast_ref::<ProviderFailure>().map(|failure| failure.byte_cap)
+}
+
 /// An error a provider sent inside its stream. `event` is the whole event: the error is its
 /// `error` member when it has one, and the event itself otherwise. Fields beside `error` still
 /// count, because some proxies put the only usable code there.
@@ -1214,6 +1229,7 @@ fn provider_error(event: &Value) -> anyhow::Error {
     let detail = upstream_detail(Some(event), named).unwrap_or_else(|| message.to_owned());
     let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {detail}"));
     failure.status = status;
+    failure.note_limit(status.map(|status| status.as_u16()), message);
     failure.into()
 }
 
@@ -3103,6 +3119,7 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         let mut failure = ProviderFailure::new(kind, message);
         failure.status = Some(status);
         failure.set_retry_after(retry_after);
+        failure.note_limit(Some(status.as_u16()), reason.unwrap_or_default());
         failure.into()
     };
     if let Some(detail) = upstream_detail(value.as_ref(), reason) {

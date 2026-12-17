@@ -155,6 +155,17 @@ pub(crate) fn note_overflow(provider: &Provider, size: usize) -> usize {
     (*window as f64 * FILL) as usize
 }
 
+/// The provider refused the body for its size in bytes. Shrink this request, but leave the
+/// learned window alone: the conversation fit in tokens, and an image-heavy turn reaches a
+/// byte cap at a size the window never described. Teaching the route a smaller window here
+/// would keep every later turn short for the rest of the process.
+pub(crate) fn trim_for_body_cap(provider: &Provider, size: usize) -> usize {
+    let ceiling = window_tokens(provider)
+        .map(|window| (window as f64 * FILL) as usize)
+        .unwrap_or(size);
+    (ceiling.min(size) * 3 / 4).max(1_024)
+}
+
 /// Bound optional standing context after assembling the native request.
 pub(crate) fn ego_budget(provider: &Provider, used: usize) -> usize {
     let key = route_window_key(provider);
@@ -851,6 +862,23 @@ mod tests {
             assert!(is_overflow(&anyhow::anyhow!("{text}")), "{text}");
         }
         assert!(!is_overflow(&anyhow::anyhow!("Could not reach model provider")));
+    }
+
+    #[test]
+    fn a_body_cap_shrinks_the_request_without_relearning_the_window() {
+        let provider = Provider::new(Config {
+            kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+            base_url: "http://127.0.0.1:1/v1".into(), model: "body-cap-fixture".into(), api_key: String::new(),
+        }).unwrap();
+        let key = route_window_key(&provider);
+        WINDOWS.lock().unwrap().insert(key.clone(), 1_000_000);
+        let trimmed = trim_for_body_cap(&provider, 400_000);
+        assert!(trimmed < 400_000, "the request still has to get smaller: {trimmed}");
+        assert_eq!(WINDOWS.lock().unwrap().get(&key).copied(), Some(1_000_000),
+            "a byte cap says nothing about how many tokens this route takes");
+        // A conversation that really outgrew the window still teaches it.
+        note_overflow(&provider, 400_000);
+        assert!(WINDOWS.lock().unwrap().get(&key).copied().unwrap() < 1_000_000);
     }
 
     #[tokio::test]

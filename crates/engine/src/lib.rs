@@ -1243,9 +1243,14 @@ impl Session {
                 }
                 match reply {
                     Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
-                        // The window is smaller than it was thought to be. Fit this request and send it again.
+                        // The window is smaller than it was thought to be, or the body is larger
+                        // in bytes than the provider takes. Fit this request and send it again.
                         hosted_effects::check()?;
-                        let budget = context::note_overflow(&provider, request_size);
+                        let budget = if provider::is_byte_cap(&error) == Some(true) {
+                            context::trim_for_body_cap(&provider, request_size)
+                        } else {
+                            context::note_overflow(&provider, request_size)
+                        };
                         self.fit_model_messages(
                             index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(), events, controls.restricted,
                         ).await?;
