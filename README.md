@@ -88,7 +88,7 @@ Mercury covers everyday Hermes Desktop workflows, but it isn’t a 1:1 replaceme
 - **Core desktop workflows:** Streaming chats, attachments, tool approvals, subagents, skills and MCP, scheduled routines, and webhooks.
 - **History:** Import individual Hermes chats into independent copies. The desktop importer doesn’t bring over attachments, profile settings, or sign-ins. [Switching guide](docs/switch-from-hermes.md)
 - **Messaging:** Discord, Telegram, Slack, and WhatsApp are bundled. Feishu/Lark, Weixin, and QQ Bot have catalog entries but no bundled Mercury transport. [Messaging scope](FEATURE_PARITY.md#messaging-scope)
-- **Plugins:** Compatible Hermes plugins can register tools, hooks, and commands. Plugins that rely on unavailable private Hermes modules or desktop extensions for docked panes, themes, the command palette, or the composer won’t work as-is. [Plugin compatibility](docs/configuration-reference.md#python-plugins)
+- **Plugins:** Mercury runs Hermes Agent Plugins v1 packages natively and compatible Python plugins in a bundled host. Supported Python extensions include tools, slash commands, hooks, memory providers, and standalone desktop pages. Private Hermes imports may fail, and docked panes, themes, command palette entries, and composer extensions aren’t supported. [Plugin compatibility](docs/configuration-reference.md#python-plugins)
 - **Gateway:** Mercury has its own native gateway. Clients built for the stock Hermes gateway should check the methods they use rather than assume they all match. [Gateway method comparison](FEATURE_PARITY.md#gateway-contract-inventory)
 
 See the [full feature matrix](FEATURE_PARITY.md) for the workflow-by-workflow comparison.
