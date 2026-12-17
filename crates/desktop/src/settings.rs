@@ -512,6 +512,18 @@ fn key_is_optional(config: &mercury_engine::Config) -> bool {
     }
 }
 
+/// What to type as the address. A vendor's endpoint comes with its own.
+fn address_hint(kind: mercury_engine::ProviderKind) -> Option<&'static str> {
+    (kind == mercury_engine::ProviderKind::Auto)
+        .then(|| tr("The address the API is served from. Most servers expect it to end in /v1."))
+}
+
+/// The warning under an empty key for a plain endpoint that is not a local server.
+fn missing_key_hint(config: &mercury_engine::Config) -> Option<&'static str> {
+    (config.kind == mercury_engine::ProviderKind::Auto && !key_is_optional(config) && config.api_key.trim().is_empty())
+        .then(|| tr("Hosted endpoints reject requests without a key. Leave this empty only if your server accepts them."))
+}
+
 /// What testing the address in the form found, once it has answered.
 fn connection_result(listed: Option<usize>) -> Option<String> {
     Some(match listed? {
@@ -554,13 +566,9 @@ fn endpoints(app: &Mercury) -> Element<'_, Message> {
     ].spacing(12);
     if let Some(note)=endpoint_note(app.config.kind) {content=content.push(text(note).size(12).color(p.muted));}
     content=content.push(text(tr("Name")).size(12)).push(name).push(text(tr("Base URL")).size(12)).push(endpoint);
-    if app.config.kind == mercury_engine::ProviderKind::Auto {
-        content=content.push(text(tr("The address the API is served from. Most servers expect it to end in /v1.")).size(12).color(p.muted));
-    }
+    if let Some(hint)=address_hint(app.config.kind) {content=content.push(text(hint).size(12).color(p.muted));}
     content=content.push(text(tr("API key")).size(12)).push(key);
-    if app.config.kind == mercury_engine::ProviderKind::Auto && !optional_key && app.config.api_key.trim().is_empty() {
-        content=content.push(text(tr("Hosted endpoints reject requests without a key. Leave this empty only if your server accepts them.")).size(12).color(p.muted));
-    }
+    if let Some(hint)=missing_key_hint(&app.config) {content=content.push(text(hint).size(12).color(p.muted));}
     content=content.push(text(tr("Model")).size(12)).push(model)
         .push(row![button(text(tr("Test connection")).size(12)).on_press_maybe((!app.running && !app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7,10]).style(button::secondary),
             button(text(tr("Choose model")).size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
@@ -864,6 +872,22 @@ mod endpoint_text_tests {
         // A vendor's route decides for itself, wherever it is served from.
         for kind in [ProviderKind::CliProxyApi, ProviderKind::OpenCodeGo, ProviderKind::CommandCode] {
             assert!(!key_is_optional(&at(kind, "http://127.0.0.1:8317/")), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_form_explains_the_address_and_a_missing_key_only_for_a_plain_endpoint() {
+        use mercury_engine::{Config, ProviderKind};
+        assert!(address_hint(ProviderKind::Auto).unwrap().contains("/v1"));
+        let at = |kind, base: &str, key: &str| Config { kind, base_url: base.into(), api_key: key.into(), ..Default::default() };
+        let hosted = "https://llm.example.com/v1";
+        assert!(missing_key_hint(&at(ProviderKind::Auto, hosted, "")).unwrap().contains("reject requests without a key"));
+        assert!(missing_key_hint(&at(ProviderKind::Auto, hosted, "  ")).is_some(), "spaces are not a key");
+        assert_eq!(missing_key_hint(&at(ProviderKind::Auto, hosted, "sk-fixture")), None);
+        assert_eq!(missing_key_hint(&at(ProviderKind::Auto, "http://localhost:11434/v1", "")), None, "a local server needs none");
+        for kind in [ProviderKind::CliProxyApi, ProviderKind::OpenCodeGo, ProviderKind::CommandCode] {
+            assert_eq!(address_hint(kind), None, "{kind:?}");
+            assert_eq!(missing_key_hint(&at(kind, hosted, "")), None, "{kind:?}");
         }
     }
 
