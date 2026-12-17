@@ -537,7 +537,11 @@ fn connection_result(listed: Option<usize>) -> Option<String> {
     })
 }
 
+/// The form and its buttons hold still while a turn is running.
 fn endpoint_inputs_editable(running: bool) -> bool { !running }
+
+/// One connection test at a time, and none while a turn is running.
+fn connection_testable(running: bool, loading: bool) -> bool { !running && !loading }
 
 fn endpoints(app: &Mercury) -> Element<'_, Message> {
     use super::models::{Action,Preset};
@@ -547,8 +551,9 @@ fn endpoints(app: &Mercury) -> Element<'_, Message> {
     let mut model=text_input(tr("Model ID, or choose one after testing"),&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
     let mut key=text_input(if optional_key {tr("API key (optional for a local server)")} else {tr("API key")},&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
     let mut name=text_input(tr("Endpoint name"),&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
-    if endpoint_inputs_editable(app.running) {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
-    let preset=|preset:Preset,label:&'static str| button(text(label).size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(preset)))).padding([6,10]).style(button::secondary);
+    let editable=endpoint_inputs_editable(app.running);
+    if editable {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
+    let preset=|preset:Preset,label:&'static str| button(text(label).size(12)).on_press_maybe(editable.then_some(Message::Models(Action::Preset(preset)))).padding([6,10]).style(button::secondary);
     let mut content=column![section_heading("globe",tr("Custom endpoints"),app.dark),
         text(tr("Connect Mercury to an OpenAI-compatible server, a native Anthropic Messages endpoint or a CLIProxyAPI proxy. Choose a saved endpoint to edit it, or add one.")).size(12).color(p.muted),
         super::models::endpoint_rows(app),
@@ -570,9 +575,9 @@ fn endpoints(app: &Mercury) -> Element<'_, Message> {
     content=content.push(text(tr("API key")).size(12)).push(key);
     if let Some(hint)=missing_key_hint(&app.config) {content=content.push(text(hint).size(12).color(p.muted));}
     content=content.push(text(tr("Model")).size(12)).push(model)
-        .push(row![button(text(tr("Test connection")).size(12)).on_press_maybe((!app.running && !app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7,10]).style(button::secondary),
-            button(text(tr("Choose model")).size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
-            button(text(tr("Save")).size(13)).on_press_maybe((!app.running).then_some(Message::Models(Action::SaveEndpoint))).padding([7,14])].spacing(8));
+        .push(row![button(text(tr("Test connection")).size(12)).on_press_maybe(connection_testable(app.running,app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7,10]).style(button::secondary),
+            button(text(tr("Choose model")).size(12)).on_press_maybe(editable.then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
+            button(text(tr("Save")).size(13)).on_press_maybe(editable.then_some(Message::Models(Action::SaveEndpoint))).padding([7,14])].spacing(8));
     if app.models.loading {
         content=content.push(text(tr("Testing the connection…")).size(12).color(p.muted));
     } else if let Some(error)=&app.models.error {
@@ -848,6 +853,9 @@ mod endpoint_text_tests {
     fn endpoint_inputs_are_editable_only_when_no_turn_is_running() {
         assert!(endpoint_inputs_editable(false));
         assert!(!endpoint_inputs_editable(true));
+        for (running, loading, testable) in [(false, false, true), (true, false, false), (false, true, false), (true, true, false)] {
+            assert_eq!(connection_testable(running, loading), testable, "running {running}, loading {loading}");
+        }
     }
 
     #[test]
