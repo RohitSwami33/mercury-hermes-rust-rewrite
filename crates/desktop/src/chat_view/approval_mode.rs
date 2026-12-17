@@ -873,7 +873,7 @@ pub(crate) mod goal {
             app.chat.goal.reading = None;
             let _ = app.refresh_goal();
             assert!(app.chat.goal.reading.is_none(), "a closed socket sends no read");
-            
+
             // Resetting and dropping the state cancel the work they own.
             let token = CancellationToken::new();
             app.chat.goal.pending = Some(Arc::new(Request {
