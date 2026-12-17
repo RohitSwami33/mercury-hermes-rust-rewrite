@@ -177,7 +177,7 @@ impl Settings {
             );
             ensure!(
                 !title.trim().is_empty()
-                    && !title.chars().any(char::is_control)
+                    && !title.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
                     && title.chars().count() <= 200,
                 "Use a Slack session title of 1 to 200 characters on a single line"
             );

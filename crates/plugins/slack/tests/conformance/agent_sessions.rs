@@ -76,6 +76,8 @@ async fn invalid_titles_are_refused_before_enrollment() {
         (true, false, ""),
         (true, false, "　 "),
         (true, false, "first\nsecond"),
+        (true, false, "first\u{2028}second"),
+        (true, false, "first\u{2029}second"),
         (true, false, long.as_str()),
     ] {
         let mut settings = fixture.settings(FIRST, true);
