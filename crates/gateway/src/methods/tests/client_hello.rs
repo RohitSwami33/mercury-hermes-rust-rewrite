@@ -151,3 +151,153 @@ async fn client_hello_caps_combined_replay_without_partial_windows() {
     assert_eq!(last["truncated"], true);
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn discovery_matches_the_connection_and_preserves_dispatch_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(&dir).await;
+    let local = peer(true);
+    let remote = peer(false);
+    let legacy = Peer {
+        canonical: false,
+        ..peer(false)
+    };
+    for client in [&local, &remote, &legacy] {
+        let call = async |method: &str| gateway.shared.dispatch(method, &json!({}), client).await;
+        let discovery = call("rpc.discover").await.unwrap();
+        let names = discovery["methods"].as_array().unwrap();
+        for method in [
+            "session.create",
+            "session.resume",
+            "prompt.submit",
+            "session.history",
+            "approval.respond",
+            "gateway.ping",
+            "setup.runtime_check",
+            "setup.status",
+            "onboarding.state",
+        ] {
+            assert!(names.contains(&json!(method)), "missing {method}");
+        }
+        for method in [
+            "terminal.resize",
+            "config.set",
+            "cron.submit",
+            "cron.cancel",
+            "image.attach",
+            "messaging.status",
+            "telegram.status",
+            "provider.set",
+            "model.save_key",
+            "model.disconnect",
+            "shell.exec",
+            "memory.providers",
+            "memory.provider.set",
+            "plugins.memory.sync",
+        ] {
+            assert_eq!(
+                names.contains(&json!(method)),
+                client.local_native,
+                "{method}"
+            );
+        }
+        for method in [
+            "session.search",
+            "cron.chat",
+            "cron.trigger",
+            "cron.manage",
+            "plugins.manage",
+            "session.undo",
+            "skills.reload",
+            "prompt.resume_queue",
+            "prompt.resume_parked",
+            "prompt.resolve_unknown",
+        ] {
+            assert_eq!(names.contains(&json!(method)), client.canonical, "{method}");
+        }
+        let features = call("gateway.capabilities").await.unwrap();
+        assert_eq!(features["per_session_exclusive_submit"], true);
+        assert_eq!(
+            call("client.capabilities").await.unwrap()["server_requests"],
+            json!([])
+        );
+        assert_eq!(call("gateway.ping").await.unwrap()["ok"], true);
+        assert!(!names.contains(&json!("fixture.unsupported")));
+        let absent = call("fixture.unsupported").await.unwrap_err();
+        assert_eq!(absent.code, -32601);
+        assert_eq!(absent.data["reason"], "method_not_found");
+    }
+    let admin = Peer {
+        provider_admin: true,
+        ..peer(false)
+    };
+    assert!(admin.advertises("provider.set"));
+    assert!(!admin.advertises("config.set"));
+    assert!(!admin.advertises("messaging.profile.discord.list"));
+    let local_user = Peer {
+        provider_admin: false,
+        ..peer(true)
+    };
+    assert!(!local_user.advertises("model.save_key"));
+    assert!(local_user.advertises("terminal.resize"));
+    for (caller, code, reason) in [
+        (&legacy, 4001, "unsupported_control"),
+        (&remote, 4403, "permission_denied"),
+    ] {
+        let denied = gateway
+            .shared
+            .dispatch("config.set", &json!({}), caller)
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, code);
+        assert_eq!(denied.data["reason"], reason);
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_restart_requires_a_snapshot_and_reuses_the_original_create_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = json!({"source":"gui","title":"Restart","request_id":"stable-create"});
+    let first = start_gateway(&dir).await;
+    let created = first
+        .shared
+        .dispatch("session.create", &request, &peer(true))
+        .await
+        .unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let epoch = first.shared.epoch.clone();
+    let session = first.shared.session(&sid).await.unwrap();
+    let stream = lock(&session.view).replay_epoch.clone();
+    drop(session);
+    first.shutdown().await.unwrap();
+
+    let second = start_gateway(&dir).await;
+    let caller = peer(true);
+    let call =
+        async |method: &str, params: Value| second.shared.dispatch(method, &params, &caller).await;
+    let hello = call(
+        "client.hello",
+        json!({
+            "replay_epoch":epoch,
+            "watermarks":{sid.clone():0},
+            "session_epochs":{sid.clone():stream},
+        }),
+    )
+    .await
+    .unwrap();
+    let replay = &hello["per_session_replay"][0];
+    assert_eq!(replay["session_id"], sid);
+    assert_eq!(replay["snapshot_required"], true);
+    assert_eq!(replay["count"], 0);
+    let snapshot = call("session.resume", json!({"session_id":sid}))
+        .await
+        .unwrap();
+    assert_eq!(snapshot["session_id"], sid);
+    assert_eq!(snapshot["running"], false);
+    assert_eq!(
+        call("session.create", request).await.unwrap()["session_id"],
+        sid
+    );
+    second.shutdown().await.unwrap();
+}

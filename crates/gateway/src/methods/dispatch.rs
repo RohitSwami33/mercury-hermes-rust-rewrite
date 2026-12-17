@@ -1,5 +1,42 @@
 use super::*;
 
+// Legacy startup probes are served before a native session exists. Keep the
+// discovery list and the profile handler on the same transport rules.
+const LEGACY_PROBES: &[&str] = &["onboarding.state", "setup.runtime_check", "setup.status"];
+const LOCAL_WRITES: &[&str] = &["cron.submit", "cron.cancel", "image.attach"];
+const MEMBER_WRITES: &[&str] = &[
+    "session.archive", "session.branch_stored", "session.delete", "session.save",
+    "session.set_hidden", "session.workspace.move", "terminal.resize", "llm.oneshot",
+];
+
+impl Peer {
+    fn profile_write_allowed(&self, method: &str) -> bool {
+        self.local_native || (self.member.is_some() && MEMBER_WRITES.contains(&method))
+    }
+
+    /// A method with a permitted read and restricted actions stays visible.
+    /// Dispatch still checks the action, profile, session and current grants.
+    pub(crate) fn advertises(&self, method: &str) -> bool {
+        match method {
+            "provider.set" | "model.save_key" | "model.disconnect" => self.provider_admin,
+            "cron.chat" | "cron.trigger" | "prompt.resume_queue" | "prompt.resume_parked"
+            | "prompt.resolve_unknown" => self.canonical,
+            "shell.exec" | "memory.providers" | "memory.provider.set" | "plugins.memory.sync" => {
+                self.local_native
+            }
+            name if name.starts_with("messaging.") || name.starts_with("telegram.") => {
+                self.local_native
+            }
+            name if !METHODS.contains(&name) => true,
+            name if !self.canonical => LEGACY_PROBES.contains(&name),
+            name if PRIVATE.contains(&name) || LOCAL_WRITES.contains(&name) => {
+                self.profile_write_allowed(name)
+            }
+            _ => true,
+        }
+    }
+}
+
 /// Which stored sessions one `session.prune` request selects.
 #[derive(Clone, Copy)]
 pub(super) enum PruneMode {
@@ -381,8 +418,7 @@ impl Shared {
             return Err(unknown());
         }
         // Stock Desktop probes readiness on its legacy connection before opening a chat.
-        let startup_read = matches!(method, "onboarding.state" | "setup.runtime_check" | "setup.status");
-        if !peer.canonical && !startup_read {
+        if !peer.canonical && !LEGACY_PROBES.contains(&method) {
             return Err(RpcError::unsupported("A native session is required"));
         }
         // Writes need the private local client, like `cron.manage` changes. Upstream
@@ -398,14 +434,11 @@ impl Shared {
                     "toggle" | "install" | "install_desktop" | "remove_desktop" | "update" | "remove"
                         | "settings" | "update_all" | "auto_update"
                 ))
-            || matches!(method, "cron.submit" | "cron.cancel" | "image.attach")
+            || LOCAL_WRITES.contains(&method)
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
                 && params.get("request_id").is_none_or(|value| value.is_null()));
-        if !peer.local_native
-            && (changes || PRIVATE.contains(&method))
-            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.branch_stored" | "session.delete" | "session.save" | "session.set_hidden" | "session.workspace.move" | "terminal.resize" | "llm.oneshot"))
-        {
+        if (changes || PRIVATE.contains(&method)) && !peer.profile_write_allowed(method) {
             return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
         }
         let library = self.library.clone();

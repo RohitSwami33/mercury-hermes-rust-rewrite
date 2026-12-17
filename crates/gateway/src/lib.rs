@@ -2041,7 +2041,7 @@ impl Shared {
                     .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
                     .map(str::to_owned)
                     .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
-                    .filter(|method| self.allows_method(peer, method)).collect();
+                    .filter(|method| peer.advertises(method)).filter(|method| self.allows_method(peer, method)).collect();
                 Ok(json!({"implementation":"mercury","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
                     "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
             }
