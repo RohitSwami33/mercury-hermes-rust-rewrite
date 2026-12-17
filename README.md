@@ -4,7 +4,7 @@
 
 **Mercury is a native Rust desktop app and agent engine for Hermes. No Electron and no separate Python backend to install.**
 
-[Download Mercury](#downloads) · [Switching from Hermes?](docs/switch-from-hermes.md) · [Start your first chat](docs/first-chat.md)
+[Download Mercury](#downloads) · [Switching from Hermes?](docs/migrate-to-mercury.md) · [Start your first chat](docs/first-chat.md)
 
 ## Why Mercury?
 
@@ -46,7 +46,7 @@ On macOS, use the DMG to install `Mercury.app` alongside `Hermes.app`. The legac
 
 ## Docs
 
-- **Getting started:** [First chat](docs/first-chat.md) · [Move from Hermes](docs/switch-from-hermes.md) · [Local voice](docs/native-voice.md)
+- **Getting started:** [First chat](docs/first-chat.md) · [Move from Hermes](docs/migrate-to-mercury.md) · [Local voice](docs/native-voice.md)
 - **Compatibility:** [Feature parity](FEATURE_PARITY.md) · [Current limits](docs/limits.md)
 - **Setup and operation:** [Local runtime and recovery](docs/local-runtime.md) · [Gateway reference](crates/gateway/README.md) · [Full documentation](docs/INDEX.md)
 
@@ -86,7 +86,7 @@ This is an independent community project, not an official Nous Research release.
 Mercury covers everyday Hermes Desktop workflows, but it isn’t a 1:1 replacement for every integration or gateway client.
 
 - **Core desktop workflows:** Streaming chats, attachments, tool approvals, subagents, skills and MCP, scheduled routines, and webhooks.
-- **History:** Import individual Hermes chats into independent copies. The desktop importer doesn’t bring over attachments, profile settings, or sign-ins. [Switching guide](docs/switch-from-hermes.md)
+- **History:** Import individual Hermes chats into independent copies. The desktop importer doesn’t bring over attachments, profile settings, or sign-ins. [Switching guide](docs/migrate-to-mercury.md)
 - **Messaging:** Discord, Telegram, Slack, and WhatsApp are bundled. Feishu/Lark, Weixin, and QQ Bot have catalog entries but no bundled Mercury transport. [Messaging scope](FEATURE_PARITY.md#messaging-scope)
 - **Plugins:** Mercury runs Hermes Agent Plugins v1 packages natively and compatible Python plugins in a bundled host. Supported Python extensions include tools, slash commands, hooks, memory providers, and standalone desktop pages. Private Hermes imports may fail, and docked panes, themes, command palette entries, and composer extensions aren’t supported. [Plugin compatibility](docs/configuration-reference.md#python-plugins)
 - **Gateway:** Mercury has its own native gateway. Clients built for the stock Hermes gateway should check the methods they use rather than assume they all match. [Gateway method comparison](FEATURE_PARITY.md#gateway-contract-inventory)

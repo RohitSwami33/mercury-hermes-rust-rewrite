@@ -8,7 +8,7 @@ Find detailed platform setup, provider, plugin, and build instructions after get
 
 ## Overview
 
-Start with [first chat](first-chat.md) or [switch from Hermes](switch-from-hermes.md) for basic setup. Use this page when you need to configure or build the app.
+Start with [first chat](first-chat.md) or [switch from Hermes](migrate-to-mercury.md) for basic setup. Use this page when you need to configure or build the app.
 
 ## About the downloads
 
