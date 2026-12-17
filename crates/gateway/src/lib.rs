@@ -1218,6 +1218,18 @@ impl<'a> GroupRoundOutcome<'a> {
 struct OpenGroupRound<'a>(&'a str);
 
 impl View {
+    /// Removed bots stay readable without consulting the current roster.
+    fn round_members(&self, round: &str) -> Vec<Value> {
+        self.authority.round_receipts(round).map(|receipt| {
+            let mut row = json!({
+                "admission_id":receipt.id,
+                "status":receipt.group_round_outcome(self.running).status,
+            });
+            receipt.group.as_ref().expect("round member").attribute(&mut row);
+            row
+        }).collect()
+    }
+
     fn open_group_round<'a>(&self, round: Option<&'a str>) -> Option<OpenGroupRound<'a>> {
         round.filter(|round| {
             self.authority.group_round(round, self.running)
@@ -1770,6 +1782,11 @@ impl Shared {
             && let Some(admission) = &view.current_admission
         {
             params["admission_id"] = json!(admission);
+            if let Some(member) = view.authority.receipts.iter().rev()
+                .find(|receipt| &receipt.id == admission).and_then(|receipt| receipt.group.as_ref())
+            {
+                member.attribute(&mut params);
+            }
         }
         let size = params.to_string().len();
         if size <= MAX_REPLAY_BYTES {
@@ -2557,6 +2574,7 @@ impl Shared {
                 && let Some(outcome) = view.authority.group_round(round, view.running)
             {
                 snapshot["group_round"] = outcome.value(round);
+                snapshot["group_round_members"] = json!(view.round_members(round));
             }
             if peer.canonical && peer.check_native_route(&view).is_ok()
                 && let Some(failure) = view.queued_claim_failure()
@@ -3796,6 +3814,32 @@ impl Shared {
         );
     }
 
+    fn can_run_member(&self, admission: &Receipt, summary: &SessionSummary) -> bool {
+        self.publish_member_turn(admission.member_turn.as_ref(), || ()).is_ok()
+            && admission.group.as_ref().is_none_or(|member| {
+                member.check_owner(&self.library, summary.bot.as_deref()).is_ok()
+            })
+    }
+
+    async fn prepare_member(
+        &self, session: &LiveSession, summary: &SessionSummary, engine: &Session,
+        members: &mut HashMap<String, Session>, admission: &Receipt,
+    ) -> Result<()> {
+        let Some(member) = &admission.group else { return Ok(()) };
+        member.check_owner(&self.library, summary.bot.as_deref())?;
+        let profile = self.library.bot_profile(&member.name)?;
+        if !members.contains_key(&member.name) {
+            let variant = engine.profile_variant(&profile, &summary.id)?;
+            if let Some(controls) = variant.process_controls() {
+                lock(&session.member_controls).insert(member.name.clone(), controls);
+            }
+            members.insert(member.name.clone(), variant);
+        }
+        let target = members.get_mut(&member.name).expect("prepared group member");
+        target.set_plugin_runtime(self.plugin_runtime(&profile).await);
+        Ok(())
+    }
+
     async fn run_turn(
         self: Arc<Self>,
         session: Arc<LiveSession>,
@@ -3807,7 +3851,7 @@ impl Shared {
         let restricted = admission.member_turn.is_some() || governed;
         let summary = lock(&session.summary).clone();
         let id = summary.id.clone();
-        if self.publish_member_turn(admission.member_turn.as_ref(), || ()).is_err() {
+        if !self.can_run_member(&admission, &summary) {
             let mut view = lock(&session.view);
             let mut authority = view.authority.clone();
             if let Some(receipt) = authority.receipts.iter_mut().find(|receipt| receipt.id == admission.id) {
@@ -3937,24 +3981,7 @@ impl Shared {
         let mut engine = session.engine.lock().await;
         let initial_count = engine.history().turns.len();
         let mut members = session.member_engines.lock().await;
-        let preparation: Result<()> = (|| {
-            if let Some(member) = &admission.group {
-                ensure!(self.library.bots()?.iter().any(|bot| bot.name == member.name), "Group member no longer exists");
-                if !members.contains_key(&member.name) {
-                    let profile = self.library.bot_profile(&member.name)?;
-                    let variant = engine.profile_variant(&profile, &id)?;
-                    if let Some(controls) = variant.process_controls() { lock(&session.member_controls).insert(member.name.clone(), controls); }
-                    members.insert(member.name.clone(), variant);
-                }
-            }
-            Ok(())
-        })();
-        if let Some(member) = &admission.group
-            && let Some(target) = members.get_mut(&member.name)
-            && let Ok(profile) = self.library.bot_profile(&member.name)
-        {
-            target.set_plugin_runtime(self.plugin_runtime(&profile).await);
-        }
+        let preparation = self.prepare_member(&session, &summary, &engine, &mut members, &admission).await;
         let prior = engine.history().clone();
         let (result, mut history, reasoning_summaries, effective_route) = if let Err(error) = preparation {
             (Err(error), prior.clone(), Vec::new(), None)
@@ -4003,8 +4030,8 @@ impl Shared {
                 loop {
                     tokio::select! {
                         result=&mut future => break result,
-                        _=recheck.tick(), if restricted => {
-                            if self.publish_member_turn(admission.member_turn.as_ref(), || ()).is_err() {
+                        _=recheck.tick(), if restricted || admission.group.is_some() => {
+                            if !self.can_run_member(&admission, &summary) {
                                 cancel.cancel();
                             }
                             #[cfg(feature = "reliquary")]
@@ -4649,6 +4676,11 @@ fn turn_transcript<'a>(
         message["model"] = json!(turn.model);
         if let Some(timestamp) = timestamp {
             message["timestamp"] = json!(timestamp);
+        }
+        if matches!(entry, Some(Entry::Assistant { .. } | Entry::Tool { .. }))
+            && let Some(member) = receipt.and_then(|r| r.group.as_ref())
+        {
+            member.attribute(&mut message);
         }
         message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
         message["compacted"] = json!(compacted);
