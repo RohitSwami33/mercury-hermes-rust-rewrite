@@ -163,6 +163,14 @@ Use the actual installation path if you installed elsewhere. Without `--data-dir
 
 Mercury uses Git for Windows Bash. If a gateway outlives the desktop and lacks the Program Files environment variables, it also checks absolute Git installation `cmd` and `bin` entries on `PATH`, then the standard Git folders on the system drive. A custom installation on `PATH` needs both `cmd\git.exe` and `bin\bash.exe`. Restart the gateway after changing its environment.
 
+## Wait for a background command
+
+Use `process_manage` with `action: "wait"` and the process ID returned by the same conversation. A timeout leaves the command running. Wait again for the latest status. A process that already exited reports its exit code immediately. Use `log` to read earlier output.
+
+A Rust application embedding the engine can call [`ProcessControls::subscribe_to_completions`](../crates/engine/src/processes/controls.rs) once per conversation. Choose a queue capacity of 1–64 events. A timed-out wait includes `completion_reserved: true` only if the engine reserved a slot for this process. Repeated waits share that slot. The event includes the process ID, an optional exit code and whether the engine lost track of the result. Read output from the original conversation.
+
+Without a reservation, keep polling. Dropping a receiver discards its pending events. After a restart, check the saved process result. External notifications, heartbeats and launch-time notification requests remain unsupported.
+
 ## Recover a chat without resending
 
 Reconnect to the same profile and open the existing chat. If replay reports a gap, fetch the saved history again. Native clients can look up an accepted request with `prompt.receipt` using the original admission ID. If the outcome is `unknown`, reconcile possible external effects before settling the receipt. Use the current execution generation with `prompt.resolve_unknown` to settle the admission and let queued work proceed. [Gateway recovery contract](../crates/gateway/README.md#persistence-and-limits)
