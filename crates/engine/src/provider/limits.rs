@@ -212,4 +212,31 @@ mod tests {
             assert_eq!(refused(status, OPENCODE_GO), None, "{status:?}");
         }
     }
+
+    /// The whole path a person sees: the provider answers 400 with a body cap, and the turn
+    /// has to read it as compactable rather than as a rejected request.
+    #[tokio::test]
+    async fn a_400_that_names_bytes_arrives_as_an_overflow() {
+        let router = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async {
+                (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({
+                    "error": {"message": "Request size exceeds the maximum limit of 1048576 bytes"}
+                })))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/v1/chat/completions"))
+            .json(&serde_json::json!({"model": "fixture"}))
+            .send()
+            .await
+            .unwrap();
+        let error = crate::provider::http_error(response, true, crate::provider::ProviderKind::Auto).await;
+        assert_eq!(crate::provider::is_overflow(&error), Some(true), "{error:#}");
+        assert!(crate::context::is_overflow(&error), "the turn compacts instead of failing");
+        server.abort();
+    }
 }
