@@ -82,9 +82,7 @@ impl Recording {
             discard: discard.clone(),
         };
         std::thread::spawn(move || {
-            // Previews use only a model already on this computer. The final transcript is what
-            // may fetch it, once.
-            let previews = (mode == Mode::Dictation && mercury_engine::transcribe::installed(&data))
+            let previews = shows_previews(mode, mercury_engine::transcribe::installed(&data))
                 .then(|| {
                     Previews::start(
                         recognizer(&data, &speech, &locale),
@@ -190,6 +188,12 @@ struct Take {
     samples: Vec<i16>,
     /// The device failure that ended a manual take before the user stopped it.
     interrupted: Option<String>,
+}
+
+/// Whether a recording shows provisional words. Only dictation does, and only with a model
+/// already on this computer: the final transcript is what may fetch it, once.
+fn shows_previews(mode: Mode, installed: bool) -> bool {
+    mode == Mode::Dictation && installed
 }
 
 /// The words of a finished take. One the device cut short carries the reason, and one with no
@@ -322,8 +326,13 @@ fn recognizer(
             .ok()?
             .block_on(speech.transcribe_installed(data.clone(), samples, locale.clone(), cancelled.clone()))
             .ok()?;
-        (!text.trim().is_empty()).then_some(text)
+        words(text)
     }
+}
+
+/// What was recognized, when it holds any words. Silence shows no preview.
+fn words(text: String) -> Option<String> {
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// Previews reach the window only while their recording is still capturing.
@@ -1170,6 +1179,25 @@ mod tests {
     }
 
     #[test]
+    fn a_recognition_without_words_is_no_preview() {
+        assert_eq!(words("heard so far".into()).as_deref(), Some("heard so far"));
+        assert_eq!(words(" heard ".into()).as_deref(), Some(" heard "));
+        assert_eq!(words(String::new()), None);
+        assert_eq!(words(" \n\t".into()), None);
+    }
+
+    #[test]
+    fn only_dictation_with_an_installed_model_starts_previews() {
+        for mode in [Mode::Dictation, Mode::Conversation, Mode::Wake] {
+            for installed in [true, false] {
+                // A preview never fetches the model, and only dictation shows one.
+                let expected = matches!((mode, installed), (Mode::Dictation, true));
+                assert_eq!(shows_previews(mode, installed), expected);
+            }
+        }
+    }
+
+    #[test]
     fn only_dictation_previews_and_wake_listening_shows_no_level() {
         let now = Instant::now();
         for (mode, level, preview) in [
@@ -1261,6 +1289,14 @@ mod tests {
     fn a_preview_held_when_capture_ends_is_cancelled_and_the_take_still_settles_once() {
         use std::sync::atomic::AtomicUsize;
         static DECODING: AtomicBool = AtomicBool::new(false);
+        /// Waits for the preview to start decoding. A recording that never asks for one still
+        /// ends, so the test fails on what it reported and does not hang.
+        fn await_decoding() {
+            let waiting = Instant::now();
+            while !DECODING.load(Ordering::Acquire) && waiting.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         const SPEECH_ONLY: Microphone = Microphone(|_, captured, _| {
             add(&mut captured.lock().unwrap(), &[0.25, -0.5], None);
             Ok(InputStream { name: "Test".into(), rate: RATE, _stream: None })
@@ -1269,9 +1305,7 @@ mod tests {
         const ENDS_DURING_PREVIEW: Microphone = Microphone(|_, captured, _| {
             add(&mut captured.lock().unwrap(), &[0.25, -0.5], None);
             std::thread::spawn(move || {
-                while !DECODING.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                await_decoding();
                 captured.lock().unwrap().failure = Some("fixture device ended".into());
             });
             Ok(InputStream { name: "Test".into(), rate: RATE, _stream: None })
@@ -1305,9 +1339,7 @@ mod tests {
             let stopper = (!device_ends).then(|| {
                 let stop = stop.clone();
                 std::thread::spawn(move || {
-                    while !DECODING.load(Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
+                    await_decoding();
                     stop.store(true, Ordering::Release);
                 })
             });
@@ -1324,6 +1356,7 @@ mod tests {
             if let Some(stopper) = stopper {
                 stopper.join().unwrap();
             }
+            assert!(DECODING.load(Ordering::Acquire), "the recording asked for a preview");
             assert_eq!(transcriptions, 1);
             let mut signals = Vec::new();
             while let Ok((epoch, signal)) = receiver.try_recv() {

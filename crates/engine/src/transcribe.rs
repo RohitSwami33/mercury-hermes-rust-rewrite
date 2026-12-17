@@ -399,6 +399,8 @@ mod tests {
         }
         let home = tempfile::tempdir()?;
         fs::write(home.path().join("speech-models"), b"blocked model directory")?;
+        // Setup itself fails: no model directory is reported for one that cannot exist.
+        assert!(prepare_model(home.path(), &CancellationToken::new()).await.is_err());
         let error = Speech::default()
             .transcribe(
                 home.path().to_path_buf(),
