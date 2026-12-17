@@ -175,7 +175,8 @@ impl Store {
 }
 fn save(id: &str, state: Value) -> Result<()> { Store::live()?.save(id, state) }
 
-fn upstream_home() -> Option<PathBuf> {
+/// The stock CLI's home, whose `auth.json` holds the sign-ins Mercury reads.
+pub fn upstream_home() -> Option<PathBuf> {
     std::env::var_os("HERMES_HOME").map(PathBuf::from).or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join(".hermes")))
 }
 fn qwen_creds_path() -> Option<PathBuf> { directories::BaseDirs::new().map(|d| d.home_dir().join(".qwen/oauth_creds.json")) }

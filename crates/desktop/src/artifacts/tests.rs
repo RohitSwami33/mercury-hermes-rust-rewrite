@@ -57,6 +57,16 @@ fn explicit_preview_reads_originating_file_and_leaves_original_bytes_unchanged()
 }
 
 #[test]
+fn the_preview_refuses_a_sensitive_file_before_reading_it() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join(".env"), "API_KEY=fixture").unwrap();
+    std::fs::write(temp.path().join("page.html"), "<p>fixture</p>").unwrap();
+    let error = preview(&artifact("./.env", temp.path().into(), Kind::File)).err().unwrap();
+    assert_eq!(error, ".env files are blocked because they commonly contain secrets.");
+    assert!(matches!(preview(&artifact("./page.html", temp.path().into(), Kind::File)).unwrap(), Preview::Html { .. }));
+}
+
+#[test]
 fn preview_bounds_binary_files_and_decodes_real_image_bytes() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(
