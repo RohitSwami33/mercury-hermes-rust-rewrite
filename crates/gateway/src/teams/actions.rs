@@ -158,7 +158,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "bots.create" => on(Profile, &["create_bot"]),
         "bots.update" => on(Bot, &["edit_bot"]),
         "bots.delete" => on(Bot, &["delete_bot"]),
-        "groups.list" => on(GroupCollection, &["view_session"]),
+        "groups.list" | "groups.list_all" => on(GroupCollection, &["view_session"]),
         "groups.get" => on(Group, &["view_session"]),
         "groups.open" => on(Group, &["view_session", "create_session"]),
         "groups.create" => on(Profile, &["create_group"]),

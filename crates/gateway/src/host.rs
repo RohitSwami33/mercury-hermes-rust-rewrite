@@ -47,6 +47,36 @@ fn home_key(id: &str) -> String {
 struct Route {
     router: Router,
     shutdown: CancellationToken,
+    profile: Served,
+}
+
+/// A profile this listener serves, as its private owner may read it.
+#[derive(Clone)]
+pub(super) struct Served {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) library: mercury_library::Library,
+}
+
+/// The profiles mounted beside one another, for reads that span the host.
+/// It only reads: a profile's lock, tickets and sessions stay its own.
+#[derive(Clone)]
+pub(super) struct Directory(Arc<Mutex<Registry>>);
+
+impl Directory {
+    /// Published profiles that are not stopping, ordered by home.
+    pub(super) fn served(&self) -> Vec<Served> {
+        let registry = lock(&self.0);
+        let mut profiles: Vec<&Entry> = registry.profiles.values().collect();
+        profiles.sort_by(|left, right| left.home.cmp(&right.home));
+        profiles
+            .into_iter()
+            .filter(|entry| !entry.stop.is_cancelled())
+            .filter_map(|entry| entry.route.as_ref())
+            .filter(|route| !route.shutdown.is_cancelled())
+            .map(|route| route.profile.clone())
+            .collect()
+    }
 }
 
 struct Entry {
@@ -360,12 +390,19 @@ async fn run_profile(
     )
     .await?;
     let shutdown = runtime.shared.shutdown.clone();
+    let _ = runtime.shared.host.set(Directory(registration.registry.clone()));
+    let profile = Served {
+        id: runtime.shared.profile_id.clone(),
+        name: runtime.shared.profile_name.clone(),
+        library: runtime.shared.library.clone(),
+    };
     let serving = async {
         let control = owner::hosted_control(home.clone(), runtime.shared.clone())?;
         let serve_profile = async {
             registration.publish(Route {
                 router,
                 shutdown: shutdown.clone(),
+                profile,
             })?;
             let connection = owner::discover(&home)
                 .await?
