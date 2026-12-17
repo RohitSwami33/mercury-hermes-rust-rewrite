@@ -403,3 +403,134 @@ fn uncertain_or_ambiguous_results_and_exhausted_budgets_never_replay() {
     history.turns[0].entries.clear();
     assert!(continuation(&history, 3).is_err());
 }
+
+#[test]
+fn a_child_cannot_resume_a_sibling_or_recreate_a_missing_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let batch = "a".repeat(32);
+    let id = format!("{batch}-0");
+    let dir = root.join("subagents").join(&id);
+    let other = root.join("subagents").join(format!("{batch}-1"));
+    for path in [&dir, &other] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("session.lock"), "").unwrap();
+    }
+    let mut row = Progress {
+        id,
+        delegation_id: batch,
+        task_index: 0,
+        task_count: 2,
+        session_dir: dir.clone(),
+        ..Default::default()
+    };
+    check_child_directory(root, &row).unwrap();
+    row.session_dir = other;
+    assert!(check_child_directory(root, &row).is_err());
+    row.session_dir = dir.clone();
+    row.task_index = 1;
+    assert!(check_child_directory(root, &row).is_err());
+    row.task_index = 0;
+    fs::remove_file(dir.join("session.lock")).unwrap();
+    assert!(check_child_directory(root, &row).is_err());
+    assert!(!dir.join("session.lock").exists());
+}
+
+#[test]
+fn plain_assistant_text_does_not_spend_another_round_of_tool_budget() {
+    let mut history = step("read_file", Some("call"));
+    history.turns[0].entries.push(Entry::Assistant {
+        text: "The read completed before the interruption.".into(),
+        continuation: None,
+        calls: Vec::new(),
+    });
+    let (_, calls, remaining) = continuation_prompt(&history, 3).unwrap();
+    assert_eq!((calls, remaining), (1, 2));
+}
+
+#[tokio::test]
+async fn progress_adds_current_calls_to_the_prior_count_without_double_counting_snapshots() {
+    let (tx, snapshots) = async_channel::unbounded();
+    let (updates, rx) = async_channel::unbounded();
+    for result in [None, Some("call")] {
+        tx.send(Event::Snapshot(step("read_file", result)))
+            .await
+            .unwrap();
+    }
+    drop(tx);
+    forward_child_events(snapshots, Some(updates), Progress::default(), 3).await;
+    for pending in [Some("read_file"), None] {
+        let Event::Subagent(progress) = rx.try_recv().unwrap() else {
+            panic!("expected progress")
+        };
+        assert_eq!(progress.tool_count, 4);
+        assert_eq!(progress.current_tool.as_deref(), pending);
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_first_attempt_and_a_cancelled_sibling_keep_distinct_durable_outcomes() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = DelegationControls::open(root.path()).unwrap();
+    let parent = CancellationToken::new();
+    let mut rows = ["one", "two", "three"].map(|id| Progress {
+        id: id.into(),
+        delegation_id: if id == "one" { "left" } else { "right" }.into(),
+        status: "queued".into(),
+        background: true,
+        ..Default::default()
+    });
+    let tokens = ledger.enqueue(&rows, &parent).unwrap();
+    for (row, token) in rows.iter_mut().zip(&tokens) {
+        assert!(ledger.start(row, 3, token).await.unwrap());
+        ledger.bind(row, [7; 32]).unwrap();
+        row.status = "completed".into();
+        row.summary = Some(format!("output from {}", row.id));
+    }
+    assert_eq!(ledger.stop_automatic_resume().unwrap(), 0);
+    assert_eq!(ledger.cancel(Some("missing")).unwrap(), 0);
+    assert_eq!(ledger.cancel(Some("right")).unwrap(), 2);
+    assert_eq!(ledger.cancel(Some("two")).unwrap(), 0);
+    assert!(!tokens[0].is_cancelled());
+    assert!(tokens[1].is_cancelled() && tokens[2].is_cancelled());
+    for row in rows {
+        ledger.finish(row).unwrap();
+    }
+    drop(ledger);
+    let reopened = DelegationControls::open(root.path()).unwrap();
+    assert_eq!(reopened.stop_automatic_resume().unwrap(), 0);
+    for row in reopened.list(None) {
+        let saved = outcome(&row);
+        assert_eq!(saved["recovered"], false);
+        assert_eq!(saved["resume_attempts"], 0);
+        if row.id == "one" {
+            assert_eq!(row.status, "completed");
+            assert_eq!(saved["stopped"], false);
+        } else {
+            assert_eq!(row.status, "interrupted");
+            assert_eq!(saved["stopped"], true);
+            assert_eq!(
+                saved["last_stopped_outcome"],
+                format!("output from {}", row.id)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_parent_fences_an_automatic_attempt_before_the_operator_can_stop_it() {
+    let (_root, ledger, mut job) = interrupted();
+    let parent = CancellationToken::new();
+    let token = ledger.resume(&mut job, true, &parent).unwrap();
+    assert!(ledger.start(&mut job, 1, &token).await.unwrap());
+    parent.cancel();
+    assert!(token.is_cancelled());
+    job.status = "completed".into();
+    job.summary = Some("late report".into());
+    let settled = ledger.finish(job).unwrap();
+    assert_eq!(settled.status, "interrupted");
+    assert_eq!(outcome(&settled)["last_stopped_outcome"], "late report");
+    assert_eq!(outcome(&settled)["recovered"], false);
+    assert_eq!(ledger.stop_automatic_resume().unwrap(), 0);
+}
