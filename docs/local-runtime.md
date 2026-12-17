@@ -93,6 +93,10 @@ Desktop keeps earlier local settings intact. [Messaging notices](first-chat.md#c
 
 In **Settings → Gateways → SSH**, leave **Remote profile** blank to use the remote machine's default selection. Enter a profile ID to launch that profile with the stock CLI's profile flag. An explicit **default** selects its default home. Both save actions check the name. The launch trims spaces and converts ASCII letters to lowercase. Use 1–64 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. The CLI reserves **hermes**, **test**, **tmp**, **root** and **sudo**.
 
+If you switch machines while SSH or browser sign-in is starting, Mercury discards the old result. A sign-in also stops if another window has replaced that gateway's credentials. Reopen Gateways and try again on the selected machine.
+
+Disconnecting SSH closes the local forward. Mercury stops the remote process only when its command still identifies the same store and launch. If the remote system cannot report the command, the process can remain running. A separately started gateway stays independent.
+
 ## Run independent MCP calls on one HTTP session
 
 In the calling profile's `agent-settings.json`, add the server's exact configured URL under `mcp_server_settings`. Enable overlap for an HTTP server whose tools can run independently and whose session runs without sampling or elicitation.
