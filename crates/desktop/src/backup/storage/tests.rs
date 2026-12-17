@@ -241,7 +241,7 @@ fn only_a_successful_restore_invalidates_an_existing_measurement() {
         }),
         ..Default::default()
     };
-    let request = backup.start(lib.clone(), "Importing backup…");
+    let request = backup.start(&lib, "Importing backup…").unwrap();
     let _ = backup.update(
         Action::Imported(request, Err("Read error".into())),
         Some(lib.clone()),
@@ -250,7 +250,7 @@ fn only_a_successful_restore_invalidates_an_existing_measurement() {
     assert!(!backup.busy);
     assert_eq!(backup.error.as_deref(), Some("Read error"));
     assert!(matches!(backup.storage, State::Ready(_)));
-    let request = backup.start(lib.clone(), "Importing backup…");
+    let request = backup.start(&lib, "Importing backup…").unwrap();
     let restored = mercury_library::NativeRestoreReport {
         sessions: 2,
         recovery_directory: tmp.path().join("recovery"),

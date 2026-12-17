@@ -304,6 +304,26 @@ fn publication_rechecks_the_live_identity_after_staging() {
     assert_eq!(library.restore_native_backup(&request).unwrap().sessions, 1);
 }
 
+#[test]
+fn the_same_default_path_and_profile_id_cannot_reuse_a_previous_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("home");
+    let first = Library::open(&path).unwrap();
+    let backup = archive(dir.path(), "source", 1);
+    let request = first.review_native_backup(&backup).unwrap();
+    assert!(request.is_for(&Library::open(&path).unwrap()));
+    fs::rename(&path, dir.path().join("retired")).unwrap();
+    let current = Library::open(&path).unwrap();
+    assert_eq!(first.identity(), None);
+    assert_eq!(current.identity(), None);
+    assert!(!request.is_for(&first));
+    assert!(!request.is_for(&current));
+    assert!(current.restore_native_backup(&request).is_err());
+    let new = current.review_native_backup(&backup).unwrap();
+    assert_ne!(new.operation_id(), request.operation_id());
+    assert_eq!(current.restore_native_backup(&new).unwrap().sessions, 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_replaced_default_home_or_redirected_sessions_directory_is_never_a_destination() {

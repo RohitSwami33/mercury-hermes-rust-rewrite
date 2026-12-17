@@ -10,6 +10,7 @@ use std::{fs, io::Write, path::{Path, PathBuf}, process::Command};
 mod archive;
 mod backup_archive;
 mod backup_identity;
+pub(crate) use backup_identity::open_backup_directory;
 #[cfg(test)]
 mod delete_tests;
 #[cfg(test)]

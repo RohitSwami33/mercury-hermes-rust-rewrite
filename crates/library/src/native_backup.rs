@@ -8,7 +8,7 @@ use ring::digest::{SHA256, digest};
 use std::{collections::HashMap, io::Read};
 
 mod restore;
-pub use restore::NativeRestoreRequest;
+pub use restore::{Destination as NativeRestoreTarget, NativeRestoreRequest};
 pub(super) use restore::{Receipt, Reservation};
 
 const FORMAT: &str = "mercury.native.profile-backup";

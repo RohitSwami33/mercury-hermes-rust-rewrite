@@ -120,7 +120,7 @@ fn a_late_report_cannot_refresh_a_recreated_profile_with_the_same_name() {
     let owner = Library::open(dir.path()).unwrap();
     let path = owner.create_profile("work").unwrap().path;
     let mut state = State::default();
-    let request = state.start(Library::open(&path).unwrap(), "Importing backup…");
+    let request = state.start(&Library::open(&path).unwrap(), "Importing backup…").unwrap();
     owner.delete_profile("work").unwrap();
     owner.create_profile("work").unwrap();
     let current = Library::open(&path).unwrap();
@@ -134,4 +134,59 @@ fn a_late_report_cannot_refresh_a_recreated_profile_with_the_same_name() {
     assert!(!state.imported(&old, Some(&current)));
     let _ = state.update(old, Some(current), false);
     assert!(state.result.is_none() && !state.busy);
+}
+
+#[tokio::test]
+async fn a_replaced_default_home_rejects_the_real_import_reply_and_clears_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("home");
+    let original = Library::open(&path).unwrap();
+    let mut state = backup(dir.path());
+    let inspected = finish(state.update(Action::Inspect, Some(original.clone()), false)).await;
+    let _ = state.update(inspected, Some(original.clone()), false);
+    let action = finish(state.update(Action::Import, Some(original.clone()), false)).await;
+    assert!(state.imported(&action, Some(&original)));
+    assert!(state.busy);
+    std::fs::rename(&path, dir.path().join("retired")).unwrap();
+    let current = Library::open(&path).unwrap();
+    assert_eq!(current.root(), original.root());
+    assert_eq!(current.identity(), None);
+    assert!(!state.imported(&action, Some(&current)));
+    let _ = state.update(action, Some(current.clone()), false);
+    assert!(!state.busy);
+    assert!(state.plan.is_none() && state.result.is_none() && state.error.is_none());
+    assert!(current.sessions(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replacing_the_inspected_home_discards_the_preview_and_stale_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("home");
+    let mut state = backup(dir.path());
+    let original = Library::open(&path).unwrap();
+    let old = finish(state.update(Action::Inspect, Some(original.clone()), false)).await;
+    std::fs::rename(&path, dir.path().join("old")).unwrap();
+    let current = Library::open(&path).unwrap();
+    let _ = state.update(old, Some(current.clone()), false);
+    assert!(!state.busy && state.plan.is_none() && state.error.is_none());
+    let fresh = finish(state.update(Action::Inspect, Some(current.clone()), false)).await;
+    let _ = state.update(fresh, Some(current.clone()), false);
+    assert!(state.plan.as_ref().unwrap().is_for(&current));
+    std::fs::rename(&path, dir.path().join("second")).unwrap();
+    let replacement = Library::open(&path).unwrap();
+    let invalid = state.update(Action::Import, Some(replacement.clone()), false);
+    assert!(iced_runtime::task::into_stream(invalid).is_none());
+    assert!(!state.busy && state.error.is_some() && state.plan.is_none());
+    assert!(replacement.sessions(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_missing_home_does_not_start_inspection_or_stay_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = backup(dir.path());
+    let original = Library::open(dir.path().join("home")).unwrap();
+    std::fs::rename(original.root(), dir.path().join("old")).unwrap();
+    let task = state.update(Action::Inspect, Some(original), false);
+    assert!(iced_runtime::task::into_stream(task).is_none());
+    assert!(!state.busy && state.request.is_none() && state.error.is_some());
 }

@@ -46,6 +46,8 @@ After an interrupted import, select the original destination profile and inspect
 
 Keep the recovery folder and original export. A failed preview leaves the earlier recovery files intact. Repeating the same import does not restore chats you deleted afterward. If you switched profiles, inspect the backup again in the intended profile before importing.
 
+If the destination folder moves or is replaced during an inspection or import, the desktop discards the delayed reply. Inspect again in the current profile to get a fresh preview. The profile name and folder path alone cannot identify a restore destination.
+
 ### Recover a whole-profile import
 
 Keep the original profile and its reviewed snapshot intact. Pause work on the

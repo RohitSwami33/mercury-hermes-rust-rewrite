@@ -4,7 +4,7 @@
 use crate::i18n::tr;
 use crate::{Mercury, Message, appearance::text, ui};
 use mercury_library::{
-    Library, NativeBackupSummary, NativeRestoreReport, NativeRestoreRequest,
+    Library, NativeBackupSummary, NativeRestoreReport, NativeRestoreRequest, NativeRestoreTarget,
 };
 use iced::{
     Alignment, Element, Fill, Font, Padding, Task,
@@ -29,9 +29,9 @@ pub(super) enum Action {
     Export,
     Exported(Result<NativeBackupSummary, String>),
     Inspect,
-    Inspected(Arc<Library>, Result<Arc<NativeRestoreRequest>, String>),
+    Inspected(Arc<NativeRestoreTarget>, Result<Arc<NativeRestoreRequest>, String>),
     Import,
-    Imported(Arc<Library>, Result<NativeRestoreReport, String>),
+    Imported(Arc<NativeRestoreTarget>, Result<NativeRestoreReport, String>),
 }
 impl fmt::Debug for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -61,7 +61,7 @@ pub(super) struct State {
     source_path: String,
     busy: bool,
     operation: &'static str,
-    request: Option<Arc<Library>>,
+    request: Option<Arc<NativeRestoreTarget>>,
     plan: Option<Arc<NativeRestoreRequest>>,
     error: Option<String>,
     result: Option<String>,
@@ -198,18 +198,22 @@ impl State {
         Task::none()
     }
 
-    fn start(&mut self, library: Library, operation: &'static str) -> Arc<Library> {
+    fn start(&mut self, library: &Library, operation: &'static str) -> Option<Arc<NativeRestoreTarget>> {
+        let Ok(target) = NativeRestoreTarget::capture(library) else {
+            self.plan = None;
+            self.result = None;
+            self.error = Some(tr("Native profile is unavailable").into());
+            return None;
+        };
         self.begin(operation);
-        let request = Arc::new(library);
+        let request = Arc::new(target);
         self.request = Some(request.clone());
-        request
+        Some(request)
     }
 
-    fn matches_request(&self, request: &Arc<Library>, library: Option<&Library>) -> bool {
+    fn matches_request(&self, request: &Arc<NativeRestoreTarget>, library: Option<&Library>) -> bool {
         self.request.as_ref().is_some_and(|active| Arc::ptr_eq(active, request))
-            && library.is_some_and(|current| {
-                current.root() == request.root() && current.identity() == request.identity()
-            })
+            && library.is_some_and(|current| request.matches(current))
     }
 
     pub(super) fn imported(&self, action: &Action, library: Option<&Library>) -> bool {
@@ -241,7 +245,7 @@ impl State {
             return Task::none();
         };
         let path = PathBuf::from(self.source_path.trim());
-        let request = self.start(library.clone(), "Inspecting backup…");
+        let Some(request) = self.start(&library, "Inspecting backup…") else { return Task::none() };
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
@@ -271,7 +275,7 @@ impl State {
             self.error = Some(tr("Inspect a native backup first").into());
             return Task::none();
         };
-        let request = self.start(library.clone(), "Importing backup…");
+        let Some(request) = self.start(&library, "Importing backup…") else { return Task::none() };
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {

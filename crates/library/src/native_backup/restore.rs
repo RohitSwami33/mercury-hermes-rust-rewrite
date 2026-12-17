@@ -39,35 +39,41 @@ impl NativeRestoreRequest {
     }
 }
 
-struct Destination {
+/// The exact home selected at the start of a restore or inspection. Named
+/// profiles have a durable identity. Keep a default home open as well, so
+/// removing and recreating its directory cannot recycle the observed ID.
+pub struct Destination {
     root: PathBuf,
     identity: Option<String>,
     stamp: String,
+    _default_home: Option<File>,
 }
 
 impl Destination {
-    fn capture(library: &Library) -> Result<Self> {
+    pub fn capture(library: &Library) -> Result<Self> {
+        let (directory, stamp) = profiles::open_backup_directory(library.root())?;
         let target = Self {
             root: library.root.clone(),
             identity: library.identity.clone(),
-            stamp: directory_stamp(library.root())?,
+            stamp,
+            _default_home: library.identity.is_none().then_some(directory),
         };
         target.verify(library)?;
         Ok(target)
     }
 
-    fn matches(&self, library: &Library) -> bool {
-        self.root == library.root && self.identity == library.identity
+    pub fn matches(&self, library: &Library) -> bool {
+        self.verify(library).is_ok()
     }
 
     fn verify(&self, library: &Library) -> Result<()> {
         ensure!(
-            self.matches(library),
+            self.root == library.root && self.identity == library.identity,
             "Inspect the backup again in the selected profile"
         );
         ensure!(
             fs::canonicalize(&self.root)? == self.root
-                && directory_stamp(&self.root)? == self.stamp,
+                && profiles::open_backup_directory(&self.root)?.1 == self.stamp,
             "Backup destination changed during import"
         );
         Library::refuse_incomplete_deletion(&self.root)?;
@@ -91,17 +97,6 @@ impl Destination {
     }
 }
 
-fn directory_stamp(root: &Path) -> Result<String> {
-    let metadata = fs::metadata(root)?;
-    #[cfg(unix)]
-    let stamp = {
-        use std::os::unix::fs::MetadataExt;
-        format!("{}-{}", metadata.dev(), metadata.ino())
-    };
-    #[cfg(not(unix))]
-    let stamp = format!("{:?}", metadata.created()?);
-    Ok(stamp)
-}
 
 fn check_directory(path: &Path) -> Result<()> {
     ensure!(

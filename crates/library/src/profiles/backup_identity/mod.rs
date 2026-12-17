@@ -5,6 +5,7 @@ mod platform;
 #[path = "native.windows.rs"]
 mod platform;
 
+pub(crate) use platform::open_backup_directory;
 pub(super) use platform::{Candidate, FileIdentity};
 use std::{
     io::{self, ErrorKind},
