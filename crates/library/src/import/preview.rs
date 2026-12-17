@@ -192,12 +192,12 @@ fn profile_stamps(root: &Path) -> Result<BTreeMap<PathBuf, Option<Stamp>>> {
 }
 
 fn conversation_items(history: &UpstreamHistory, projects: &[Project]) -> Result<Vec<PreviewItem>> {
-    let sessions = history.sessions()?;
+    let Lineage { sessions, origins, continues } = Lineage::read(history)?;
     let by_id: HashMap<&str, &UpstreamSession> = sessions
         .iter()
         .map(|session| (session.id.as_str(), session))
         .collect();
-    let continues = history.compression_continuations()?;
+    let skip_reason = |session: &UpstreamSession| skip_reason(session, origins[&session.id]);
     let mut items = vec![];
     for session in &sessions {
         let origin = format!("upstream:session:{}", session.id);
@@ -273,8 +273,8 @@ fn conversation_items(history: &UpstreamHistory, projects: &[Project]) -> Result
 }
 
 /// Why a session is not offered as a conversation, when it is not.
-fn skip_reason(session: &UpstreamSession) -> Option<&'static str> {
-    if session.source == "tool" {
+fn skip_reason(session: &UpstreamSession, origin: Origin) -> Option<&'static str> {
+    if origin.worker || session.source == "tool" {
         Some("A subagent run, not a conversation of its own")
     } else if session.hidden {
         Some("Hidden in the source profile, so it is not offered as a conversation")
@@ -310,56 +310,6 @@ fn conversation_root<'a>(
     bail!("Invalid or excessively deep upstream compression lineage")
 }
 
-impl UpstreamHistory {
-    /// Sessions that continue a compressed parent rather than start a
-    /// conversation: their parent ended with `compression` and they are not an
-    /// explicit branch, delegate or reset.
-    fn compression_continuations(&self) -> Result<HashSet<String>> {
-        if !self.session_columns.contains("parent_session_id")
-            || !self.session_columns.contains("end_reason")
-        {
-            return Ok(HashSet::new());
-        }
-        let config = if self.session_columns.contains("model_config") {
-            "child.model_config"
-        } else {
-            "NULL"
-        };
-        let mut statement = self.connection.prepare(&format!(
-            "SELECT child.id, child.source, {config} FROM sessions child \
-             JOIN sessions parent ON parent.id = child.parent_session_id \
-             WHERE parent.end_reason = 'compression'"
-        ))?;
-        let mut rows = statement.query([])?;
-        let mut continuations = HashSet::new();
-        while let Some(row) = rows.next()? {
-            ensure!(
-                continuations.len() < MAX_SESSIONS,
-                "This database has too many compression continuations to preview safely"
-            );
-            let raw = row_map(row, &["id".into(), "source".into(), "model_config".into()])?;
-            let session = UpstreamSession {
-                id: text(&raw, "id").unwrap_or_default(),
-                title: String::new(),
-                model: None,
-                source: text(&raw, "source").unwrap_or_default(),
-                cwd: None,
-                started_at: 0.0,
-                last_activity_at: 0.0,
-                message_count: 0,
-                archived: false,
-                hidden: false,
-                parent_session_id: None,
-                end_reason: None,
-                raw,
-            };
-            if !explicit_fork(&session) {
-                continuations.insert(session.id);
-            }
-        }
-        Ok(continuations)
-    }
-}
 
 struct Project {
     id: String,

@@ -146,17 +146,27 @@ impl View {
     }
 }
 
+/// Who sent a submission: it decides what acceptance is allowed to touch. A composer send
+/// consumes the draft, a Quick Entry capture stays retryable when refused, and a transcript
+/// resend owns neither the draft nor a capture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Origin {
+    Composer,
+    QuickEntry,
+    Transcript,
+}
+
 struct PendingSubmission {
     id: String,
     params: Value,
-    from_composer: bool,
+    origin: Origin,
 }
 
 impl Mercury {
     /// A Quick Entry retry sends its capture under the submission it was first sent with, even
     /// after opening the chat again cleared the pending one.
     pub(super) fn restore_capture_submission(&mut self, id: String, params: Value) {
-        self.chat.pending = Some(PendingSubmission { id, params, from_composer: false });
+        self.chat.pending = Some(PendingSubmission { id, params, origin: Origin::QuickEntry });
     }
 
     pub(super) fn disconnect_gateway(&mut self, route: &remote::Route) -> Result<(), String> {
@@ -812,6 +822,46 @@ impl Mercury {
     }
 
     pub(super) fn submit_gateway_prompt(&mut self, prompt: String, from_composer: bool) -> Task<Message> {
+        let origin = if from_composer { Origin::Composer } else { Origin::QuickEntry };
+        let files = if from_composer { self.draft_files.files.clone() } else { Vec::new() };
+        self.submit_gateway_message(prompt, files, origin)
+    }
+
+    /// Replay a turn from the transcript with its own prompt and attachments. It never reads the
+    /// composer's draft and never consumes it: a resend is a second copy of an old turn, not a
+    /// new one.
+    pub(super) fn resend_turn(&mut self, turn: usize) -> Task<Message> {
+        let Some(saved) = self.history.turns.get(turn) else { return Task::none(); };
+        let prompt = saved.prompt.clone();
+        let files = saved.attachments.clone();
+        if prompt.trim().is_empty() && files.is_empty() {
+            self.note(tr("This turn has nothing to resend."));
+            return Task::none();
+        }
+        if let Some(refusal) = self.unavailable_originals(&files) {
+            self.error(refusal);
+            return Task::none();
+        }
+        self.submit_gateway_message(prompt, files, Origin::Transcript)
+    }
+
+    /// The first attached original this profile can no longer read, named for the user. A resend
+    /// refuses instead of quietly becoming the text-only question.
+    fn unavailable_originals(&self, files: &[mercury_engine::Attachment]) -> Option<String> {
+        if files.is_empty() { return None; }
+        let Some(directory) = self.current.as_ref().map(|current| current.directory.as_path()) else {
+            return Some(tr("Open the chat before resending a turn with attachments").to_owned());
+        };
+        files.iter().find_map(|file| file.validate_snapshot(directory).err().map(|error| crate::tr_format!(
+            "Cannot resend {}: {error}. Attach it again from the composer.",
+            "无法重新发送 {}：{error}。请从输入框重新附加。",
+            "無法重新傳送 {}：{error}。請從輸入框重新附加。",
+            file.name)))
+    }
+
+    /// Submit `prompt` with exactly `files` on behalf of `origin`. A composer send reads the
+    /// draft; a transcript resend hands over the old turn's own references.
+    pub(super) fn submit_gateway_message(&mut self, prompt: String, files: Vec<mercury_engine::Attachment>, origin: Origin) -> Task<Message> {
         if self.chat.submitting {
             return Task::none();
         }
@@ -824,7 +874,6 @@ impl Mercury {
         else {
             return Task::none();
         };
-        let files = if from_composer { self.draft_files.files.clone() } else { Vec::new() };
         let mut params = json!({"session_id":sid,"text":prompt});
         if !files.is_empty() {
             params["attachments"] = json!(files);
@@ -858,10 +907,10 @@ impl Mercury {
             .chat
             .pending
             .as_ref()
-            .filter(|pending| pending.params == params && pending.from_composer == from_composer)
+            .filter(|pending| pending.params == params && pending.origin == origin)
             .map(|pending| pending.id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        self.chat.pending = Some(PendingSubmission { id: id.clone(), params: params.clone(), from_composer });
+        self.chat.pending = Some(PendingSubmission { id: id.clone(), params: params.clone(), origin });
         self.chat.submitting = true;
         let selection = conn.select_settings();
         let sid = sid.clone();
@@ -1449,7 +1498,7 @@ impl Mercury {
             }
             Update::Submitted(id, result) => {
                 self.chat.submitting = false;
-                let capture = self.chat.pending.as_ref().filter(|pending| pending.id == id && !pending.from_composer)
+                let capture = self.chat.pending.as_ref().filter(|pending| pending.id == id && pending.origin == Origin::QuickEntry)
                     .and_then(|pending| Some((pending.params["text"].as_str()?.to_owned(), pending.id.clone(), pending.params.clone())));
                 if let Err(e) = result {
                     // Quick Entry closed when it sent; offer the capture there again.
@@ -1473,7 +1522,7 @@ impl Mercury {
                         .cloned()
                         .unwrap_or_else(|| json!([]))
                         == json!(self.draft_files.files);
-                    if pending.from_composer
+                    if pending.origin == Origin::Composer
                         && pending.params["text"].as_str() == Some(self.composer.text().trim())
                         && same_files
                     {

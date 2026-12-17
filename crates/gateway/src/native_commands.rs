@@ -447,7 +447,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         Always,
         Allow,
         Optional,
-        "<objective> | -- <objective> | status | pause | resume | clear",
+        "<objective> | -- <objective> | status | pause | resume | continue [N] | clear",
         "Keep working on a standing goal until every criterion has evidence",
         "Background & Automation"
     ),
@@ -761,10 +761,45 @@ fn loop_tokens(input: &str) -> Vec<LoopToken<'_>> {
 
 const GOAL_MAX_OBJECTIVE_BYTES: usize = 16 * 1024;
 const GOAL_MAX_CRITERION_BYTES: usize = 2048;
+/// Most turns one `/goal continue <N>` round may grant.
+const GOAL_MAX_CONTINUE_TURNS: u64 = 1000;
+
+/// One parsed `/goal` line: the command plus the note a control verb owes the
+/// operator when it ignored trailing words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GoalInvocation {
+    pub command: super::session_loop::LoopCommand,
+    pub note: Option<String>,
+}
+
+impl GoalInvocation {
+    fn command(command: super::session_loop::LoopCommand) -> Self {
+        Self {
+            command,
+            note: None,
+        }
+    }
+}
+
+/// `[+-]?digits` is a turn count, signed or not: `continue -1` is refused,
+/// never read as a bare resume.
+fn turn_count(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn ignored_note(rest: &str) -> String {
+    format!(
+        "(ignored '{rest}': a control command never sets goal text - use /goal -- <text> when the goal really starts with a control word.)"
+    )
+}
 
 /// `/goal`. Control words run only when they are the whole argument; `--`
-/// sets an objective that starts with one.
-pub(super) fn parse_goal_command(args: &str) -> Result<super::session_loop::LoopCommand, String> {
+/// sets an objective that starts with one. A non-destructive control verb
+/// with trailing words still wins (so `status please` reports status), but
+/// `continue` and `resume` accept only an optional signed-integer turn count;
+/// any other trailing text is rejected. `continue 5` grants five more turns.
+pub(super) fn parse_goal_command(args: &str) -> Result<GoalInvocation, String> {
     use super::session_loop::{LoopCommand, LoopSpec};
 
     let args = args.trim();
@@ -773,16 +808,54 @@ pub(super) fn parse_goal_command(args: &str) -> Result<super::session_loop::Loop
         ("status", LoopCommand::Status),
         ("show", LoopCommand::Status),
         ("pause", LoopCommand::Pause),
-        ("resume", LoopCommand::Resume),
+        ("resume", LoopCommand::Continue(None)),
+        ("continue", LoopCommand::Continue(None)),
         ("clear", LoopCommand::Stop),
         ("stop", LoopCommand::Stop),
         ("done", LoopCommand::Stop),
     ];
     if let Some((_, command)) = control
-        .into_iter()
+        .iter()
         .find(|(word, _)| args.eq_ignore_ascii_case(word))
     {
-        return Ok(command);
+        return Ok(GoalInvocation::command(command.clone()));
+    }
+    let (verb, rest) = args
+        .split_once(char::is_whitespace)
+        .map_or((args, ""), |(verb, rest)| (verb, rest.trim()));
+    let resume = verb.eq_ignore_ascii_case("resume") || verb.eq_ignore_ascii_case("continue");
+    if resume {
+        if rest.is_empty() {
+            return Ok(GoalInvocation::command(LoopCommand::Continue(None)));
+        }
+        if turn_count(rest) {
+            let turns = rest.parse::<i64>().unwrap_or(i64::MAX);
+            let max = i64::try_from(GOAL_MAX_CONTINUE_TURNS).unwrap_or(i64::MAX);
+            if !(1..=max).contains(&turns) {
+                return Err(format!(
+                    "/goal continue: N must be 1-{GOAL_MAX_CONTINUE_TURNS} turns"
+                ));
+            }
+            return Ok(GoalInvocation::command(LoopCommand::Continue(Some(
+                turns as u64,
+            ))));
+        }
+        return Err(format!(
+            "/goal continue: '{rest}' is not a valid turn count - use a number 1-{GOAL_MAX_CONTINUE_TURNS}"
+        ));
+    }
+    // Exact control words already returned, so a verb reaching here has
+    // trailing words. Destructive verbs stay out: guessing wrong would end a
+    // goal the operator meant to keep, so `clear everything` sets an objective.
+    if let Some((_, command)) = control
+        .iter()
+        .find(|(word, _)| !word.is_empty() && verb.eq_ignore_ascii_case(word))
+        && !matches!(command, LoopCommand::Stop)
+    {
+        return Ok(GoalInvocation {
+            command: command.clone(),
+            note: Some(ignored_note(rest)),
+        });
     }
     let objective = args.strip_prefix("--").map_or(args, str::trim);
     if objective.is_empty() || objective.len() > GOAL_MAX_OBJECTIVE_BYTES {
@@ -790,7 +863,9 @@ pub(super) fn parse_goal_command(args: &str) -> Result<super::session_loop::Loop
             "/goal needs an objective of 1-{GOAL_MAX_OBJECTIVE_BYTES} bytes"
         ));
     }
-    Ok(LoopCommand::Start(LoopSpec::goal(objective.to_owned())))
+    Ok(GoalInvocation::command(LoopCommand::Start(LoopSpec::goal(
+        objective.to_owned(),
+    ))))
 }
 
 /// `/subgoal`.
@@ -1435,19 +1510,70 @@ mod tests {
     #[test]
     fn goal_commands_parse_controls_objectives_and_criteria() {
         use super::super::session_loop::{LoopCommand, LoopSpec};
-        assert_eq!(parse_goal_command("").unwrap(), LoopCommand::Status);
-        assert_eq!(parse_goal_command("Show").unwrap(), LoopCommand::Status);
-        assert_eq!(parse_goal_command("pause").unwrap(), LoopCommand::Pause);
-        assert_eq!(parse_goal_command("resume").unwrap(), LoopCommand::Resume);
-        assert_eq!(parse_goal_command("clear").unwrap(), LoopCommand::Stop);
-        assert_eq!(parse_goal_command("done").unwrap(), LoopCommand::Stop);
+        let goal = |command| GoalInvocation {
+            command,
+            note: None,
+        };
+        assert_eq!(parse_goal_command("").unwrap(), goal(LoopCommand::Status));
+        assert_eq!(parse_goal_command("Show").unwrap(), goal(LoopCommand::Status));
+        assert_eq!(parse_goal_command("pause").unwrap(), goal(LoopCommand::Pause));
         assert_eq!(
-            parse_goal_command("pause the nightly cron").unwrap(),
-            LoopCommand::Start(LoopSpec::goal("pause the nightly cron".into()))
+            parse_goal_command("resume").unwrap(),
+            goal(LoopCommand::Continue(None))
+        );
+        assert_eq!(
+            parse_goal_command("continue").unwrap(),
+            goal(LoopCommand::Continue(None))
+        );
+        assert_eq!(parse_goal_command("clear").unwrap(), goal(LoopCommand::Stop));
+        assert_eq!(parse_goal_command("done").unwrap(), goal(LoopCommand::Stop));
+        assert_eq!(
+            parse_goal_command("fix the parser").unwrap(),
+            goal(LoopCommand::Start(LoopSpec::goal("fix the parser".into())))
         );
         assert_eq!(
             parse_goal_command("-- pause").unwrap(),
-            LoopCommand::Start(LoopSpec::goal("pause".into()))
+            goal(LoopCommand::Start(LoopSpec::goal("pause".into())))
+        );
+        // A control verb with trailing words wins; only -- sets goal text.
+        let ignored = parse_goal_command("pause the nightly cron").unwrap();
+        assert_eq!(ignored.command, LoopCommand::Pause);
+        assert!(ignored.note.unwrap().contains("ignored 'the nightly cron'"));
+        assert_eq!(
+            parse_goal_command("-- pause the nightly cron").unwrap(),
+            goal(LoopCommand::Start(LoopSpec::goal(
+                "pause the nightly cron".into()
+            )))
+        );
+        assert_eq!(
+            parse_goal_command("clear everything").unwrap().command,
+            LoopCommand::Start(LoopSpec::goal("clear everything".into())),
+            "a destructive verb with words sets an objective"
+        );
+        // Continuation forms: continue|resume [N].
+        assert_eq!(
+            parse_goal_command("continue 5").unwrap(),
+            goal(LoopCommand::Continue(Some(5)))
+        );
+        assert_eq!(
+            parse_goal_command("resume 5").unwrap(),
+            goal(LoopCommand::Continue(Some(5)))
+        );
+        for invalid in [
+            "continue 0",
+            "continue -1",
+            "resume +5000",
+            "continue 1001",
+            "continue 1.5",
+            "resume 5x",
+            "resume 5 extra",
+            "continue the work",
+        ] {
+            assert!(parse_goal_command(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(
+            parse_goal_command("status please").unwrap().command,
+            LoopCommand::Status
         );
         assert!(parse_goal_command("--").is_err());
         assert!(parse_goal_command(&"x".repeat(GOAL_MAX_OBJECTIVE_BYTES + 1)).is_err());
@@ -1466,5 +1592,15 @@ mod tests {
         );
         assert!(parse_subgoal_command(&"x".repeat(GOAL_MAX_CRITERION_BYTES + 1)).is_err());
         assert!(parse_subgoal_command(&"x".repeat(GOAL_MAX_CRITERION_BYTES)).is_ok());
+    }
+
+    #[test]
+    fn a_signed_number_is_a_turn_count() {
+        for text in ["5", "+5", "-5", "0"] {
+            assert!(turn_count(text), "{text}");
+        }
+        for text in ["", "+", "-", "5x", "x5", "1 2"] {
+            assert!(!turn_count(text), "{text}");
+        }
     }
 }
