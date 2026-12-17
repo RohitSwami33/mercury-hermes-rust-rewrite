@@ -512,7 +512,7 @@ pub(super) async fn history(
     let limit = query.limit.unwrap_or(500).min(500);
     let offset = query.offset.unwrap_or(0);
     let scope = transcript_page::Scope {
-        profile: &shared.profile_name,
+        profile: &transcript_page::profile_key(&shared.library),
         session: &id,
         // Reads without a view flag have always included compacted rows.
         view: transcript_page::View::from_include_compacted(query.include_compacted.unwrap_or(true)),
@@ -714,6 +714,119 @@ mod listing_tests {
         let times: Vec<_> = rows["messages"].as_array().unwrap().iter().map(|row| row["timestamp"].as_f64().unwrap()).collect();
         assert_eq!(times, [1_600_000_000.0, 1_600_000_000.0, 1_700_000_000.0, 1_700_000_000.0], "{rows}");
         gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cursors_survive_restart_but_do_not_follow_a_copied_default_profile() {
+        fn copy_closed(source: &Path, copy: &Path) {
+            fs::create_dir(copy).unwrap();
+            for entry in fs::read_dir(source).unwrap() {
+                let entry = entry.unwrap();
+                let target = copy.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_closed(&entry.path(), &target);
+                } else {
+                    fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("first");
+        let copied = dir.path().join("second");
+        let library = Library::open(&original).unwrap();
+        let source = dir.path().join("upstream.db");
+        rusqlite::Connection::open(&source).unwrap().execute_batch(
+            "CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, started_at REAL);
+             INSERT INTO sessions VALUES ('long','cli',1600000000);
+             CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+             WITH RECURSIVE positions(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM positions WHERE n<600)
+             INSERT INTO messages SELECT n,'long',CASE n%2 WHEN 1 THEN 'user' ELSE 'assistant' END,
+                 'row '||n, 1600000000+n FROM positions;"
+        ).unwrap();
+        let upstream = mercury_library::UpstreamHistory::open(&source).unwrap();
+        let imported = library.import_upstream(&upstream, "long", None).unwrap();
+        assert_eq!(imported.imported_messages, 600);
+        let chat = imported.session;
+        drop(library);
+        copy_closed(&original, &copied);
+
+        let start = async |home: &Path| {
+            Gateway::start(GatewayConfig::new(
+                home,
+                Config {
+                    base_url: "http://127.0.0.1:1/v1".into(),
+                    model: "fixture".into(),
+                    api_key: String::new(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap()
+        };
+        let read = async |gateway: &RunningGateway, query: &str| {
+            let url = format!(
+                "{}/api/sessions/{}/messages?limit=127&order=latest{query}",
+                gateway.http_url(),
+                chat.id
+            );
+            let response = reqwest::Client::new()
+                .get(url)
+                .bearer_auth(gateway.token())
+                .send()
+                .await
+                .unwrap();
+            (response.status(), response.json::<Value>().await.unwrap())
+        };
+        let gateway = start(&original).await;
+        let (_, latest) = read(&gateway, "").await;
+        let cursor = latest["pagination"]["next_cursor"].as_str().unwrap();
+        let query = format!("&before_cursor={cursor}");
+        gateway.shutdown().await.unwrap();
+
+        let (mut history, _) = mercury_engine::read_conversation(&chat.directory).unwrap();
+        history.turns.push(turn("appended after the first page"));
+        mercury_engine::restore_conversation(
+            &chat.directory,
+            serde_json::to_value(&history).unwrap(),
+        )
+        .unwrap();
+        let owner = start(&original).await;
+        let (_, current) = read(&owner, "").await;
+        assert_eq!(
+            current["messages"][126]["content"],
+            "re: appended after the first page"
+        );
+        let (status, older) = read(&owner, &query).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut assembled = latest["messages"].as_array().unwrap().clone();
+        let mut page = older.clone();
+        loop {
+            let earlier = page["messages"].as_array().unwrap();
+            assert!(!earlier.is_empty() && earlier.len() <= 127);
+            assembled.splice(0..0, earlier.iter().cloned());
+            assert!(assembled.len() <= 600);
+            if page["pagination"]["has_more"] == false {
+                assert!(page["pagination"]["next_cursor"].is_null());
+                break;
+            }
+            let before = page["pagination"]["next_cursor"].as_str().unwrap();
+            page = read(&owner, &format!("&before_cursor={before}")).await.1;
+        }
+        assert_eq!(assembled.len(), 600);
+        for (index, message) in assembled.iter().enumerate() {
+            assert_eq!(message["content"], format!("row {}", index + 1));
+        }
+        owner.shutdown().await.unwrap();
+
+        let other = start(&copied).await;
+        let (status, local) = read(&other, "&offset=127").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(local["messages"], older["messages"]);
+        let (status, refused) = read(&other, &query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(refused.get("messages").is_none());
+        other.shutdown().await.unwrap();
     }
 
     #[tokio::test]
