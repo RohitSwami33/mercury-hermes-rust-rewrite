@@ -505,7 +505,8 @@ fn key_is_optional(config: &mercury_engine::Config) -> bool {
     }
     let Ok(address) = url::Url::parse(config.base_url.trim()) else { return false };
     match address.host() {
-        Some(Host::Domain(name)) => name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local") || !name.contains('.'),
+        // A name without a dot, `localhost` included, is a machine on this network.
+        Some(Host::Domain(name)) => name.ends_with(".localhost") || name.ends_with(".local") || !name.contains('.'),
         Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
         Some(Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
         None => false,
@@ -871,10 +872,10 @@ mod endpoint_text_tests {
     fn a_key_is_optional_only_for_a_plain_endpoint_on_this_computer_or_network() {
         use mercury_engine::{Config, ProviderKind};
         let at = |kind, base: &str| Config { kind, base_url: base.into(), ..Default::default() };
-        for local in ["http://localhost:11434/v1", "http://127.0.0.1:8317/", "http://[::1]:8080/v1", "http://192.168.1.20:8000/v1", "http://10.0.0.5/v1", "http://workstation:1234/v1", "http://nas.local/v1", " http://localhost:1234/v1 "] {
+        for local in ["http://localhost:11434/v1", "http://127.0.0.1:8317/", "http://[::1]:8080/v1", "http://192.168.1.20:8000/v1", "http://10.0.0.5/v1", "http://workstation:1234/v1", "http://nas.local/v1", " http://localhost:1234/v1 ", "http://app.localhost/v1", "http://169.254.10.2/v1", "http://[fd00::1]:8080/v1", "http://[fe80::1]:8080/v1"] {
             assert!(key_is_optional(&at(ProviderKind::Auto, local)), "{local}");
         }
-        for hosted in ["https://api.deepseek.com/v1", "https://llm.example.com/v1", "http://8.8.8.8/v1", "", "not a url", "localhost:11434"] {
+        for hosted in ["https://api.deepseek.com/v1", "https://llm.example.com/v1", "http://8.8.8.8/v1", "http://[2001:4860:4860::8888]/v1", "", "not a url", "localhost:11434"] {
             assert!(!key_is_optional(&at(ProviderKind::Auto, hosted)), "{hosted}");
         }
         // A vendor's route decides for itself, wherever it is served from.
