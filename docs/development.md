@@ -10,6 +10,18 @@ Run the smallest useful check for a local change and find the checks a pull requ
 
 The [contributor guide](../CONTRIBUTING.md) starts with a local library test. Use the [maintainer map](maintainer-map.md) to find other focused tests and [Build from source](../README.md#build-from-source) for the platform dependencies and the bundled Python runtime.
 
+## Publish a group of tested ports
+
+The [port publisher](../.github/workflows/mercury-port-publish.yml) runs on demand on protected `main`. It is disabled until a maintainer sets the repository variable `MERCURY_PORT_BROKER_ID` to the numeric **bot user ID** of the approved GitHub App. Removing that variable blocks new jobs. Keep the App restricted to this repository with Actions write access. Keep its key outside the porting and build environments.
+
+The broker dispatches one group per request. Use the reviewed parent commit for `base`, the tested index's `git write-tree` for `tree`, a short plain-text `subject`, comma-separated full commit IDs for `upstream` and optional comma-separated target issue numbers for `issues`. Send the full staged diff as single-line base64 in `patch`, with its original SHA-256 in `digest`. Only send public, secret-scanned material. Keep oversized changes private for review. Never truncate the patch.
+
+A group may contain up to 100 related upstream commits, 80 files and 40 KiB of patch data. Include new files in the index. The [Rust validator](../scripts/port-publisher.rs) accepts regular Rust source under crates, supporting Markdown under docs, desktop translations and complexity metadata. It rejects build scripts, removals, mode changes, binary patches and workflow edits. It never checks out or runs the proposed tree.
+
+The workflow has a five-minute timeout. Its own job token creates one immutable branch at `port/auto-<digest>` and one unmerged PR per group. The broker can exit after dispatch and proceed to the next group. Reconcile pending submissions against the PR author, branch and head before retrying. A closed PR stays closed. A dispatch receipt alone does not establish publication.
+
+Run the validator tests with `rustc --edition=2021 --test scripts/port-publisher.rs -o /tmp/port-tests && /tmp/port-tests`.
+
 ## What CI runs
 
 The [PR activity workflow](../.github/workflows/pr-activity.yml) signals PR opens, reopens, draft changes, pushes and CI requests. It has no token permissions and checks out no code. [PR triage](../.github/workflows/pr-triage.yml) runs on the default branch and verifies the source repository, branch and commit through the API before updating one comment with the change size and review prompts. Only the [trusted script](../scripts/pr_triage.py) can write the comment or clear the request label.
