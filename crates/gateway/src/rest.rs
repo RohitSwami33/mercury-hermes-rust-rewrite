@@ -522,6 +522,9 @@ pub(super) async fn history(
         message["session_id"] = json!(id);
         message["message_uid"] = message["message_id"].clone();
         message["active"] = json!(1);
+        // Stock clients require this nullable key. Mercury keeps replay-only
+        // context private and has no separate display-safe API sidecar.
+        message["api_content"] = Value::Null;
         if message.get("timestamp").is_none() {
             message["timestamp"] = json!(epoch_time(&summary.created_at));
         }
@@ -600,6 +603,11 @@ mod listing_tests {
         assert_eq!(profile["profiles"][0]["skill_count"],library.profiles().unwrap()[0].skill_count);
         let rows = get(&format!("/api/sessions/{}/messages",good.id)).await;
         assert_eq!(rows["messages"].as_array().unwrap().len(),4);
+        for row in rows["messages"].as_array().unwrap() {
+            assert_eq!(row.get("api_content"), Some(&Value::Null));
+        }
+        let single = get(&format!("/api/sessions/{}/messages/1",good.id)).await;
+        assert_eq!(single["message"].get("api_content"), Some(&Value::Null));
         assert_eq!(rows["messages"].as_array().unwrap().iter().filter(|row|row["compacted"]==1).count(),2);
         let active = format!("/api/sessions/{}/messages?limit=1&order=latest&include_compacted=false", good.id);
         let newest = get(&active).await;
@@ -1040,6 +1048,204 @@ mod listing_tests {
     }
 }
 
+pub(super) mod mobile {
+    //! Read-only stock client inventories. No management actions are forwarded.
+    use crate::*;
+    use auth::{Access, error, protected};
+
+    #[derive(Clone, Copy)]
+    enum Inventory {
+        Skills,
+        Jobs,
+        Servers,
+        Providers,
+        Plugins,
+    }
+
+    pub(crate) fn routes() -> Router<Arc<Shared>> {
+        [
+            ("/api/skills", Inventory::Skills),
+            ("/api/cron/jobs", Inventory::Jobs),
+            ("/api/mcp/servers", Inventory::Servers),
+            ("/api/providers", Inventory::Providers),
+            ("/api/plugins", Inventory::Plugins),
+        ]
+        .into_iter()
+        .fold(Router::new(), |router, (path, kind)| {
+            router.route(path, get(read).layer(axum::Extension(kind)))
+        })
+    }
+
+    #[derive(Deserialize)]
+    struct Scope {
+        profile: Option<String>,
+    }
+
+    async fn read(
+        access: Access,
+        State(shared): State<Arc<Shared>>,
+        Query(scope): Query<Scope>,
+        axum::Extension(kind): axum::Extension<Inventory>,
+    ) -> Response {
+        if !access.provider_admin()
+            || !rest::profile_matches(
+                &shared,
+                scope.profile.as_deref(),
+                matches!(kind, Inventory::Jobs),
+            )
+        {
+            return error(
+                StatusCode::FORBIDDEN,
+                "This inventory requires the current profile owner",
+            );
+        }
+        let unavailable = || {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Profile inventory unavailable",
+            )
+        };
+        if matches!(kind, Inventory::Plugins) {
+            return match shared.rpc_plugins_manage(&json!({"action":"list"})).await {
+                Ok(value) => protected(value),
+                Err(_) => unavailable(),
+            };
+        }
+        match tokio::task::spawn_blocking(move || inventory(&shared, kind)).await {
+            Ok(Ok(value)) => protected(value),
+            _ => unavailable(),
+        }
+    }
+
+    fn inventory(shared: &Shared, kind: Inventory) -> Result<Value> {
+        let root = shared.library.root();
+        match kind {
+            Inventory::Skills => {
+                let status = mercury_engine::skill_catalog::status(root)?;
+                let entries: HashMap<_, _> = mercury_engine::skill_catalog::entries()
+                    .iter()
+                    .map(|e| (e.id.as_str(), e))
+                    .collect();
+                Ok(Value::Array(
+                    status
+                        .installed
+                        .iter()
+                        .map(|id| {
+                            let entry = entries.get(id.as_str());
+                            let name = id.rsplit('/').next().unwrap_or(id);
+                            json!({"id":id,"name":name,"enabled":!status.disabled.contains(id),
+                        "description":entry.map_or("",|e|e.description.as_str()),
+                        "category":entry.map_or("general",|e|e.category.as_str())})
+                        })
+                        .collect(),
+                ))
+            }
+            Inventory::Jobs => Ok(Value::Array(
+                shared
+                    .scheduler
+                    .jobs()?
+                    .iter()
+                    .map(|job| {
+                        let mut row = methods::cron_job_row(job);
+                        row["id"] = json!(job.id);
+                        row["profile"] = json!(shared.profile_name);
+                        row
+                    })
+                    .collect(),
+            )),
+            Inventory::Servers => {
+                let summary = mercury_engine::connector::summary(root)?;
+                let servers: Vec<_> = (!summary.url.is_empty())
+                    .then(|| {
+                        json!({
+                            "name":"mcp","transport":"http","url":summary.url,"command":null,
+                            "args":[],"env":{},"auth":summary.has_token.then_some("bearer"),
+                            "enabled":true,"tools":null,"source":"config","plugin":null
+                        })
+                    })
+                    .into_iter()
+                    .collect();
+                Ok(json!({"servers":servers}))
+            }
+            Inventory::Providers => {
+                let config = shared.provider();
+                let mut providers = vec![json!({"id":"current","name":provider_label(&config),
+                    "model":config.model,"is_current":true})];
+                for entry in provider_catalog::entries(root)? {
+                    if !entry.config.contains_credential(&entry.name) {
+                        providers.push(json!({"id":entry.id,"name":entry.name,"model":entry.config.model,"is_current":false}));
+                    }
+                }
+                Ok(json!({"providers":providers}))
+            }
+            Inventory::Plugins => unreachable!("plugin listing uses the async gateway handler"),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn mobile_inventories_require_auth_and_stay_in_profile() {
+            let home = tempfile::tempdir().unwrap();
+            let gateway = Gateway::start(GatewayConfig::new(
+                home.path(),
+                Config {
+                    base_url: "http://127.0.0.1:1/v1".into(),
+                    model: "fixture".into(),
+                    api_key: "private-fixture-value".into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+            let client = reqwest::Client::new();
+            for (path, key) in [
+                ("skills", ""),
+                ("cron/jobs", ""),
+                ("mcp/servers", "servers"),
+                ("plugins", "plugins"),
+                ("providers", "providers"),
+            ] {
+                let url = format!("{}/api/{path}", gateway.http_url());
+                assert_eq!(
+                    client.get(&url).send().await.unwrap().status(),
+                    StatusCode::UNAUTHORIZED
+                );
+                assert_eq!(
+                    client
+                        .get(format!("{url}?profile=another"))
+                        .bearer_auth(gateway.token())
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::FORBIDDEN
+                );
+                let response = client
+                    .get(&url)
+                    .bearer_auth(gateway.token())
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                let data: Value = response.json().await.unwrap();
+                assert!(!data.to_string().contains("private-fixture-value"));
+                let rows = if key.is_empty() { &data } else { &data[key] };
+                assert!(rows.is_array(), "{path}");
+                if path == "skills" {
+                    assert!(rows[0]["enabled"].is_boolean());
+                }
+                if path == "providers" {
+                    assert_eq!(rows[0]["model"], "fixture");
+                }
+            }
+            gateway.shutdown().await.unwrap();
+        }
+    }
+}
+
 /// Profile-scoped service for optional inbound protocol adapters.
 /// The gateway owns credentials, resource limits, sessions and admission.
 pub mod inbound {
@@ -1456,11 +1662,9 @@ pub mod inbound {
         shared: &Arc<Shared>,
         id: &str,
     ) -> Result<Arc<LiveSession>, Failure> {
-        // Continuation is an adapter contract: only sessions this
-        // adapter created (settings source "api") may be continued,
-        // and never bot or archived ones. Without this gate, any
-        // credential holder could inject an unattended turn into a
-        // native, bot, or group conversation by guessing its ID.
+        // Source is a display label. Native callers can also choose "api".
+        // The owner binds the creation marker to this session's catalog ID.
+        // Native request keys carry a fingerprint and branches clear the marker.
         let summary = shared.library.session(id).map_err(|_| {
             Failure::server(
                 StatusCode::NOT_FOUND,
@@ -1471,7 +1675,8 @@ pub mod inbound {
         let own = summary.bot.is_none()
             && !summary.archived
             && Settings::read(&summary.directory)
-                .map(|settings| settings.source == "api")
+                .map(|settings| settings.creation_fingerprint.is_none()
+                    && settings.creation_key.as_deref().and_then(|key| key.strip_prefix("inbound-owner:")) == Some(id))
                 .unwrap_or(false);
         if !own {
             return Err(Failure::server(
@@ -1491,6 +1696,28 @@ pub mod inbound {
         pub fn model(&self) -> String {
             self.0.profile_model().config.model
         }
+
+        fn open_chat(&self, key: &str, requested: Option<&str>) -> Result<String, Failure> {
+            let mut rejected = None;
+            let summary = self.0.library.create_background_session_once("API chat", key, |summary| {
+                let route = self.0.profile_model();
+                if let Err(error) = check_model(&route.config.model, requested) {
+                    rejected = Some(error);
+                    anyhow::bail!("Requested model unavailable");
+                }
+                Settings {
+                    source: "api".into(),
+                    creation_key: Some(format!("inbound-owner:{}", summary.id)),
+                    model: Some(route.config.model),
+                    model_endpoint: route.endpoint,
+                    ..Default::default()
+                }.save(&summary.directory)
+            });
+            summary.map(|row| row.id).map_err(|_| rejected.unwrap_or_else(|| Failure::server(
+                StatusCode::INTERNAL_SERVER_ERROR, "Could not open a chat session", "internal_error",
+            )))
+        }
+
         pub async fn submit(&self, input: Submission) -> Result<Outcome, Failure> {
             let shared = self.0.clone();
             let Submission {
@@ -1522,37 +1749,12 @@ pub mod inbound {
                     (session, id.clone())
                 }
                 None => {
-                    let model = self.model();
-                    check_model(&model, requested_model.as_deref())?;
-                    let settings = Settings {
-                        source: "api".into(),
-                        model: Some(model.clone()),
-                        ..Default::default()
-                    };
                     let key = match &idempotency_key {
                         Some(key) => format!("inbound-chat:idem:{key}"),
                         None => format!("inbound-chat:{completion_id}"),
                     };
-                    let summary = shared
-                        .library
-                        .create_background_session("API chat", &key, |summary| {
-                            settings.save(&summary.directory)
-                        })
-                        .map_err(|error| {
-                            eprintln!(
-                                "inbound adapter: could not create a chat session: {error:#}"
-                            );
-                            Failure::server(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "Could not create a chat session",
-                                "internal_error",
-                            )
-                        })?;
-                    let session_id = summary.id;
-                    let session = shared
-                        .session(&session_id)
-                        .await
-                        .map_err(|error| rpc_error(&error))?;
+                    let session_id = self.open_chat(&key, requested_model.as_deref())?;
+                    let session = continued_session(&shared, &session_id).await?;
                     let model = lock(&session.config).model.clone();
                     check_model(&model, requested_model.as_deref())?;
                     // Stable publication identities under an idempotency key: a

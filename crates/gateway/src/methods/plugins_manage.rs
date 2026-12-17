@@ -263,7 +263,7 @@ fn plugins_manage_catalog_entry(
 }
 
 impl Shared {
-    pub(super) async fn rpc_plugins_manage(&self, params: &Value) -> RpcResult {
+    pub(crate) async fn rpc_plugins_manage(&self, params: &Value) -> RpcResult {
         let object = params
             .as_object()
             .ok_or_else(|| RpcError::invalid("params must be an object"))?;

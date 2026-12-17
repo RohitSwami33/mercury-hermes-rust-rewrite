@@ -16,3 +16,5 @@ mercury-library = { path = "../../library" }
 tempfile = "3"
 tokio.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+futures-util = "0.3"
+tokio-tungstenite = "0.30"

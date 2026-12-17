@@ -775,3 +775,132 @@ async fn continued_chat_uses_saved_model_after_profile_switch() {
     }
     gateway.shutdown().await.unwrap();
 }
+
+fn saved_chat(dir: &std::path::Path) -> (Vec<u8>, Option<Value>) {
+    (
+        std::fs::read(dir.join("gateway.json")).unwrap(),
+        mercury_engine::conversation_json(dir).unwrap(),
+    )
+}
+
+fn keyed_request(
+    gateway: &RunningGateway,
+    key: &str,
+    model: Option<&str>,
+    prompt: &str,
+) -> reqwest::RequestBuilder {
+    let mut body = json!({"messages":[{"role":"user","content":prompt}]});
+    if let Some(name) = model {
+        body["model"] = json!(name);
+    }
+    http()
+        .post(format!("{}/v1/chat/completions", gateway.http_url()))
+        .bearer_auth(gateway.token())
+        .header("Idempotency-Key", key)
+        .json(&body)
+}
+
+#[tokio::test]
+async fn keyed_retries_restore_saved_model_before_validation() {
+    let home = TempDir::new().unwrap();
+    let provider = Provider::start().await;
+    let gateway = launch(home.path(), &provider).await;
+    let mut saved = Vec::new();
+    for (key, model) in [("implicit", None), ("explicit", Some(MODEL))] {
+        let first = keyed_request(&gateway, key, model, "original")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let sid = first.headers()["x-hermes-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        saved.push((key, model, sid));
+    }
+    gateway.shutdown().await.unwrap();
+    let before = provider.requests.load(Ordering::Relaxed);
+    let mut config = GatewayConfig::new(home.path(), provider.config());
+    config.provider.model = "profile-b".into();
+    config.inbound_adapter = Some(mercury_openai_plugin::adapter());
+    let gateway = Gateway::start(config).await.unwrap();
+    for (key, model, sid) in saved {
+        let dir = home.path().join("sessions").join(&sid);
+        let original = saved_chat(&dir);
+        let retry = keyed_request(&gateway, key, model, "original")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(retry.headers()["x-hermes-session-id"], sid);
+        let result: Value = retry.json().await.unwrap();
+        assert_eq!(result["model"], MODEL);
+        assert_eq!(saved_chat(&dir), original);
+        let conflict = keyed_request(&gateway, key, model, "changed")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(saved_chat(&dir), original);
+        assert_eq!(provider.requests.load(Ordering::Relaxed), before);
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_api_label_cannot_establish_inbound_ownership() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    let home = TempDir::new().unwrap();
+    let provider = Provider::start().await;
+    let gateway = launch(home.path(), &provider).await;
+    let (mut socket, _) = connect_async(format!(
+        "{}?token={}",
+        gateway.websocket_url(),
+        gateway.token()
+    ))
+    .await
+    .unwrap();
+    let frame = json!({"jsonrpc":"2.0","id":1,"method":"session.create","params":{
+        "title":"Native","source":"api","request_id":"inbound-chat:idem:native"
+    }});
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+    let sid = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let event = socket.next().await.unwrap().unwrap();
+            let reply: Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+            if reply["id"] == 1 {
+                assert!(reply.get("error").is_none(), "{reply}");
+                break reply["result"]["session_id"].as_str().unwrap().to_owned();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let dir = home.path().join("sessions").join(&sid);
+    let original = saved_chat(&dir);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&original.0).unwrap()["source"],
+        "api"
+    );
+    let header = http()
+        .post(format!("{}/v1/chat/completions", gateway.http_url()))
+        .bearer_auth(gateway.token())
+        .header("x-hermes-session-id", &sid)
+        .json(&json!({"messages":[{"role":"user","content":"example"}]}));
+    for request in [header, keyed_request(&gateway, "native", None, "example")] {
+        assert_eq!(
+            request.send().await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(saved_chat(&dir), original);
+    }
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 0);
+    socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}

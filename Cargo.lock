@@ -5819,6 +5819,7 @@ version = "0.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "futures-util",
  "mercury-engine",
  "mercury-gateway-core",
  "mercury-library",
@@ -5826,6 +5827,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]

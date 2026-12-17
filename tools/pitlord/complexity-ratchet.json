@@ -135,7 +135,7 @@
     "crates/gateway/src/methods/connectors.rs#connectors_list": 32,
     "crates/gateway/src/methods/connectors.rs#connectors_tools": 29,
     "crates/gateway/src/methods/dispatch.rs#model_catalog_options": 41,
-    "crates/gateway/src/methods/dispatch.rs#profile_method": 369,
+    "crates/gateway/src/methods/dispatch.rs#profile_method": 359,
     "crates/gateway/src/methods/mcp.rs#add": 30,
     "crates/gateway/src/methods/plugins_manage.rs#rpc_plugins_manage": 53,
     "crates/gateway/src/native_command_runner.rs#run_native_command": 71,
