@@ -53,3 +53,41 @@ fn streamed_output_after_a_hidden_prompt_lands_on_the_heartbeat_turn_not_the_ans
         assert!(!app.history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::User { .. })), "no phantom user message");
     });
 }
+
+#[test]
+fn a_live_hidden_heartbeat_streams_and_settles_on_its_own_turn() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let heartbeat = "[Heartbeat] Check the queue.";
+        let history = remote::history(&json!({"running": true, "messages": [
+            {"role": "user", "text": "compare the two options"},
+            {"role": "assistant", "text": "ORIGINAL ANSWER"},
+            {"role": "user", "text": heartbeat, "display_kind": "hidden"}
+        ], "inflight": {"user": heartbeat, "display_kind": "hidden", "assistant": "Che"}})).unwrap();
+        app.accept_snapshot(history);
+        let _ = app.gateway_update(remote::Update::Deltas(vec![json!({"payload": {"offset": 3, "text": "cking the queue."}})]));
+        let _ = app.gateway_update(remote::Update::Event(json!({"type": "message.complete", "payload": {"status": "complete"}})));
+        assert_eq!(app.history.turns[0].status, mercury_engine::Status::Complete, "the answer stays complete");
+        assert!(app.history.turns[1].entries.iter().any(|entry| matches!(entry, mercury_engine::Entry::Assistant { text, .. } if text == "Checking the queue.")), "the prefix and the delta joined on the heartbeat turn");
+        assert_eq!(app.history.turns[1].status, mercury_engine::Status::Complete, "the terminal frame settles the heartbeat turn");
+    });
+}
+
+#[test]
+fn a_promptless_live_heartbeat_target_keeps_the_answer_complete_through_delta_and_terminal() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let heartbeat = "[Heartbeat] Check the queue.";
+        let history = remote::history(&json!({"running": true, "messages": [
+            {"role": "user", "text": "compare the two options"},
+            {"role": "assistant", "text": "ORIGINAL ANSWER"}
+        ], "inflight": {"user": heartbeat, "display_kind": "hidden", "assistant": "Che"}})).unwrap();
+        app.accept_snapshot(history);
+        let _ = app.gateway_update(remote::Update::Deltas(vec![json!({"payload": {"offset": 3, "text": "cking the queue."}})]));
+        let _ = app.gateway_update(remote::Update::Event(json!({"type": "message.complete", "payload": {"status": "complete"}})));
+        assert_eq!(app.history.turns[0].status, mercury_engine::Status::Complete, "the answer was never marked Running");
+        assert_eq!(app.history.turns[1].prompt, "", "the live target is promptless");
+        assert!(app.history.turns[1].entries.iter().any(|entry| matches!(entry, mercury_engine::Entry::Assistant { text, .. } if text == "Checking the queue.")));
+        assert_eq!(app.history.turns[1].status, mercury_engine::Status::Complete);
+    });
+}

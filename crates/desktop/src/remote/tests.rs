@@ -190,6 +190,38 @@ fn a_completed_heartbeat_keeps_the_older_reply_complete_and_rebuilds_once() {
 }
 
 #[test]
+fn a_refresh_keeps_the_streamed_prefix_of_a_live_hidden_heartbeat() {
+    let heartbeat = "[Heartbeat] Check the queue.";
+    let snap = json!({"running": true, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER"},
+        {"role": "user", "text": heartbeat, "display_kind": "hidden", "display_metadata": {"submission_id": "h1"}}
+    ], "inflight": {"user": heartbeat, "display_kind": "hidden", "assistant": "Che", "display_metadata": {"submission_id": "h1"}}});
+    let history = history(&snap).unwrap();
+    assert_eq!(history.turns.len(), 2, "the heartbeat keeps its own turn");
+    assert_eq!(history.turns[0].status, Status::Complete, "the answer keeps its status");
+    assert!(history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "Che")), "the already-streamed prefix is reconciled into the heartbeat turn");
+    assert_eq!(history.turns[1].prompt, "", "the hidden prompt stays private");
+    assert_eq!(history.turns[1].status, Status::Running, "the running flag lands on the heartbeat");
+}
+
+#[test]
+fn a_live_hidden_heartbeat_without_its_saved_row_gets_a_promptless_target() {
+    let heartbeat = "[Heartbeat] Check the queue.";
+    let snap = json!({"running": true, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER"}
+    ], "inflight": {"user": heartbeat, "display_kind": "hidden", "assistant": "Che", "display_metadata": {"submission_id": "h1"}}});
+    let history = history(&snap).unwrap();
+    assert_eq!(history.turns.len(), 2, "the live heartbeat gets its own target");
+    assert_eq!(history.turns[0].status, Status::Complete, "the prior answer is not marked Running");
+    assert_eq!(history.turns[1].prompt, "", "the live target is promptless");
+    assert!(!history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::User { .. })), "no phantom user message");
+    assert!(history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "Che")), "the partial text is reconciled");
+    assert_eq!(history.turns[1].status, Status::Running);
+}
+
+#[test]
 fn a_stored_session_without_a_title_reads_as_the_composer_placeholder() {
     let root = tempfile::tempdir().unwrap();
     let title = |row: Value| remote_summary(root.path(), "view", &row).unwrap().title;
