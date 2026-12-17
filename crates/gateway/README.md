@@ -22,6 +22,8 @@ For a standalone gateway, a preferred saved profile endpoint takes precedence ov
 
 Use the JSON-RPC methods `provider.get` and `provider.set` to read or replace the active provider. The API key is write-only. The provider store uses private file permissions. On a host without a usable OS credential store, treat the profile directory as a secret.
 
+On a shared gateway, each mount reads provider modules from its own profile directory. A saved active endpoint takes precedence, including a saved disconnect. The reported source is `profile` for a saved endpoint or a profile-selected module and `environment` for the process fallback. A pending key change fails with `provider_changed` if the source changes while it waits, even when the provider values match. Read the current provider again before retrying.
+
 The CLI creates a random, private `gateway.token` in the selected data directory. On Unix it requires mode `0600` for an existing token file. `--token-file PATH` selects another file; `MERCURY_GATEWAY_SERVER_TOKEN` supplies a token without writing it. An explicit token file takes precedence over the server environment setting. Tokens must contain 32–512 printable ASCII characters without spaces. The secret is never printed by the server.
 
 ### Docker deployment
@@ -341,7 +343,7 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 | `command.dispatch` | Execute a native slash command by name and optional argument. Queue commands return after admission while the gateway continues running the turn. |
 | `prompt.background` | Admit a prompt on an attached session like `prompt.submit`, returning its receipt plus `task_id`. Takes `text` (required, within the prompt size limit) and an optional `submission_id` or `input_id` (1 to 256 bytes; one is generated when omitted). Unsupported submit options are refused. |
 | `prompt.steer_queued` | Fold a still-queued admission into the running turn. Takes `session_id` (attached) and `admission_id`. Only a single, plain queued admission can be steered: group, loop, member, channel, or attachment-carrying admissions are refused, as are admissions that already started (`admission_started`). Repeating a completed steer returns its terminal receipt. |
-| `session.control`, `session.control.read` | Read or drive the attached session's loop and standing-goal state. `session.control.read` returns `{control:{goal, loop, heartbeat:null, revision, updated_at}}`; absent state reads as `null` fields. `session.control` takes an `action`: `loop.pause`, `loop.resume`, `loop.stop`, `goal.pause`, `goal.resume`, `goal.clear`, `goal.unwait`, `subgoal.add` (with `args.text`), `subgoal.remove`, or `subgoal.clear`. Heartbeat actions, `goal.gate` actions, and unknown actions are refused. Both require an attached native session. |
+| `session.control`, `session.control.read` | Read or drive the attached session's loop and standing-goal state. `session.control.read` returns `{control:{goal, loop, heartbeat:null, revision, updated_at}}`; absent state reads as `null` fields. `session.control` takes an `action`: `loop.pause`, `loop.resume`, `loop.stop`, `goal.pause`, `goal.resume`, `goal.clear`, `goal.unwait`, `subgoal.add` (with `args.text`), `subgoal.remove`, or `subgoal.clear`. `goal.clear` accepts the `revision` from a read as `args.revision` and refuses with `stale_goal` when the goal changed since, so a delayed client never clears a replacement goal. Heartbeat actions, `goal.gate` actions, and unknown actions are refused. Both require an attached native session. |
 | `machine.facts` | Measured host facts, cached for up to a minute. Missing measurements stay absent. |
 | `project.facts` | Read workspace markers, package managers, and verification commands for `cwd` or the selected project. No commands are executed. |
 | `groups.capabilities` | List supported local group methods and report whether hosted room links are available. |
@@ -419,6 +421,10 @@ An attached private client can explicitly request `session.compress` with `actio
 
 The owner keeps at most one 1 MiB replay in memory for a priced, opted-in direct key. It discards the replay on a new turn, context change, restart or refresh attempt. No background timer sends provider requests. A refresh never executes returned tool calls or creates a chat message.
 
+### When a conversation summary fails
+
+If an ordinary summary times out or returns no usable answer, Mercury keeps the last usable summary and finishes the remaining turns locally. It stops requesting more pieces for that compression. The local summary records declined tools as **not run** and points to the original result by turn and entry, both counted from one. Tool output and arguments stay in the stored transcript. The fallback keeps up to 16 KiB, including up to 4 KiB for recent refusals. It works with the optimization plugin disabled.
+
 ### Preparing a summary before a long chat fills up
 
 On a direct Chat Completions route with an explicit API key, set `prepare_summary_budget_micros` on the matching `prompt_cache_prices` entry. The amount is in millionths of a US dollar per attempt. For example, `50000` allows an estimated five cents. The default is zero, and the largest accepted value is 10000000. This choice is independent of `allow_keep_alive`.
@@ -486,6 +492,8 @@ After each wakeup a judge reads the reply against the goal's criteria and record
 The judge can park a goal for one minute to one hour while it waits on a background operation. A blocked judgment, an interrupted wakeup or an unknown outcome pauses the goal. Settle any unknown receipt before resuming. The goal pauses after 20 wakeups and the status line shows the remaining allowance, after a reconnect or restart too. At that limit, `/goal continue [N]` grants another round of N turns (default 20), and `/goal resume` is the same command. Each continuation advances the goal's round, so a judgment made in the previous round records nothing.
 
 If the only missing input is an attachment named in the objective and the latest reply, the judge can return `needs_user` with `missing_attachment` set to that exact filename. The private owner checks after 2 minutes, then 5 minutes, then 10 minutes. Each check costs one remaining wakeup. The gateway looks only for a new completed operator turn with that file in this conversation and verifies the stored snapshot. It makes no model or tool call during the check. A successful check lets the next normal wakeup continue with the remaining budget. The file grants no permission and supplies no approval.
+
+The desktop shows the selected chat's goal above the composer, with a one-click dismiss while a current snapshot says it is done or idle for six hours with no turn running, no awaited reply and no parked barrier. The dismiss is the same `goal.clear` and sends the snapshot's revision; a failed or aged read offers nothing.
 
 `/goal status` shows the blocker, count and time to the next check. The session control goal includes `blocker`, `blocker_checks` and `next_blocker_check_at` in Unix seconds. A restart keeps the count and next deadline. Pausing explicitly, clearing or editing the goal retires outstanding checks. If all three checks miss, or the budget runs out, use `/goal resume` when ready.
 

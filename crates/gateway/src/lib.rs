@@ -268,6 +268,12 @@ pub struct GatewayConfig {
 }
 
 impl GatewayConfig {
+    /// Resolve provider modules for this mount, even when another profile
+    /// happens to be the process default.
+    pub fn for_profile(home: &Path) -> Self {
+        Self::new(home, Config::from_profile_env(Some(home)))
+    }
+
     pub fn new(library_root: impl Into<PathBuf>, provider: Config) -> Self {
         Self {
             bind: ([127, 0, 0, 1], 0).into(),
