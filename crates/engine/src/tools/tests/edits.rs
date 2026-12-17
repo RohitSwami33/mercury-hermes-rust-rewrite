@@ -248,6 +248,20 @@ fn a_patch_cannot_escape_the_workspace_or_use_a_second_alias() -> Result<()> {
 }
 
 #[test]
+fn redaction_allows_an_approved_patch_to_ordinary_files() -> Result<()> {
+    let (root, mut context) = workspace();
+    context.redact_secrets = true;
+    let path = root.path().join("first");
+    fs::write(&path, "one\nkeep this line\n")?;
+    read(&context, "first");
+    let args = json!({"files":[edit("first", "one", "replacement")]});
+    let result = invoke("patch", &args, &context.with_write_approval(true))?;
+    assert_eq!(result["verified"], true);
+    assert_eq!(fs::read(path)?, b"replacement\nkeep this line\n");
+    Ok(())
+}
+
+#[test]
 fn unread_partial_and_masked_inputs_are_not_overwritten() -> Result<()> {
     let (root, context) = workspace();
     let file = root.path().join("first");
