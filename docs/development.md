@@ -20,6 +20,8 @@ After reviewing the current diff, apply the **run-ci** label in GitHub or run `g
 
 Only the label added in that event starts the checks. GitHub may show skipped jobs for other labels. They cannot replace required checks or cancel a reviewed run. Verify the checks for the latest commit before merging. The Actions tab's **Run workflow** runs an individual workflow against a branch or tag and omits PR-only checks. Use the label for PR verification.
 
+Each push to `main` cancels older queued or running Build workflows for that branch. Tagged releases and manual runs keep separate groups. A new `run-ci` request supersedes only the previous Build for the same PR.
+
 - [Build](../.github/workflows/build.yml) runs locked workspace tests on Linux, Windows and macOS, with a Linux Clippy job. Clippy runs first and the slower jobs wait for it, so a change that does not compile fails in minutes. It builds packages and runs install or startup smoke checks: on Linux for a pull request, on every platform for main and tags. A pull request's Linux package is a dev-profile build that reuses the crates its tests just compiled; main and tags package release builds. The Windows job records the resolved default desktop dependency footprint.
 
   The [Rust size check](../scripts/check-rust-size.sh) compares the pull request's merge commit with its first parent. It rejects a new Rust file over 2,000 lines or a change that crosses the limit after merging with `main`. Main push checks use the previous branch tip.
