@@ -1501,7 +1501,7 @@ fn cron_admission(store: &cron::Store, admission_id: &str) -> anyhow::Result<Opt
 /// `ProfileSettings::tool_enabled` gates it with.
 fn tool_setting_key(name: &str) -> Option<&'static str> {
     Some(match name {
-        "file" | "list_directory" | "read_file" | "write_file" | "search_files"
+        "file" | "list_directory" | "read_file" | "write_file" | "patch" | "search_files"
         | "read_channel_attachment" => "file_tools",
         "terminal" | "process_manage" => "terminal_tools",
         "skills" | "skills_list" | "skill_view" | "skill_manage" => "skill_tools",
@@ -1516,7 +1516,7 @@ fn tool_setting_key(name: &str) -> Option<&'static str> {
 
 fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
     let groups: [(&str, &str, &[&str]); 4] = [
-        ("file", "Read and change files in the project folder", &["list_directory", "read_file", "write_file", "search_files"]),
+        ("file", "Read and change files in the project folder", &["list_directory", "read_file", "write_file", "patch", "search_files"]),
         ("terminal", "Run commands", &["terminal", "process_manage"]),
         ("skills", "Read skills and propose managed changes", &["skills_list", "skill_view", "skill_manage"]),
         ("memory", "Remember across conversations", &["memory"]),
