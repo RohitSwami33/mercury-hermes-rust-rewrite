@@ -665,21 +665,8 @@ impl Shared {
             }
             Target::ProjectPath => {
                 let cwd = normalize_cwd(required_string(params, "cwd")?).map_err(|_| denied())?;
-                self.library
-                    .projects()
+                policy::project_path_scope(&self.library, profile, &cwd)
                     .map_err(RpcError::internal)?
-                    .into_iter()
-                    .filter(|project| project.folder_list().iter().any(|folder| cwd.starts_with(&folder.path)))
-                    .max_by_key(|project| {
-                        project
-                            .folder_list()
-                            .iter()
-                            .filter(|folder| cwd.starts_with(&folder.path))
-                            .map(|folder| folder.path.as_os_str().len())
-                            .max()
-                            .unwrap_or(0)
-                    })
-                    .map(|project| resource_scope(profile, ScopeKind::Project, &project.id))
                     .ok_or_else(denied)?
             }
             Target::Project if method == "projects.get" => {
@@ -1213,7 +1200,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 245);
+        assert_eq!(methods.len(), 247);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("subagent.roster"));
         for method in ["subagent.list", "subagent.tail", "subagent.steer", "subagent.interrupt"] {
@@ -1495,6 +1482,7 @@ mod tests {
                                     Permission::Access,
                                     Permission::Host(HostAction::new("mercury.rename_session").unwrap()),
                                     Permission::Host(HostAction::new("mercury.archive_session").unwrap()),
+                                    Permission::Host(HostAction::new("mercury.view_project").unwrap()),
                                 ].into(),
                                 scopes: [site_scope, docs_scope].into(),
                             },
@@ -1518,6 +1506,13 @@ mod tests {
             principal: None,
             allow_unattached: false,
         };
+        let lookup = shared.dispatch("projects.for_cwd", &json!({"cwd":site}), &peer).await.unwrap();
+        assert_eq!(lookup["project"]["id"], site_project.id);
+        let other = json!({"cwd":docs});
+        assert_eq!(shared.dispatch("projects.for_cwd", &other, &peer).await.unwrap_err().code, 4403);
+        // Repeat at the result boundary, as if the folder changed owners after authorization.
+        assert_eq!(shared.profile_method("projects.for_cwd", &other, &peer).await.unwrap_err().code, 4403);
+
         let created = shared.dispatch("session.create", &json!({"title":"Site chat","project_id":site_project.id}), &peer).await.unwrap();
         let id = created["session_id"].as_str().unwrap().to_owned();
         shared.dispatch("session.close", &json!({"session_id":id}), &peer).await.unwrap();

@@ -11,6 +11,8 @@ pub(super) struct NativeSlot {
     bots: StdMutex<HashMap<String, Arc<NativeSlot>>>,
     enroll: bool,
     active: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(super) test_plugin: std::sync::OnceLock<Arc<dyn mercury_library::memory_plugin::MemoryPlugin>>,
     pub(super) wake: tokio::sync::Notify,
 }
 
@@ -42,6 +44,8 @@ impl NativeSlot {
             bots: StdMutex::new(HashMap::new()),
             enroll,
             active: false.into(),
+            #[cfg(test)]
+            test_plugin: Default::default(),
             wake: tokio::sync::Notify::new(),
         })
     }
@@ -65,7 +69,7 @@ impl NativeSlot {
             return Ok(None);
         }
         let Some(home) = self.library.canonical_bot_profile(profile)? else { return Ok(None) };
-        let Some(plugin) = stock_plugins::memory_plugin() else { return Ok(None) };
+        let Some(plugin) = self.plugin() else { return Ok(None) };
         if plugin.registered_capture_owner(&home, None)?.is_none() {
             return Ok(None);
         }
@@ -100,6 +104,14 @@ impl NativeSlot {
 
     fn provider(&self) -> Config {
         lock(&self.provider).config.clone()
+    }
+
+    fn plugin(&self) -> Option<&dyn mercury_library::memory_plugin::MemoryPlugin> {
+        #[cfg(test)]
+        if let Some(plugin) = self.test_plugin.get() {
+            return Some(plugin.as_ref());
+        }
+        stock_plugins::memory_plugin()
     }
 
     fn open_selected(
@@ -299,7 +311,8 @@ impl Shared {
         if self.requires_governed_memory().map_err(RpcError::internal)? {
             return Err(RpcError::unsupported("Use the governed memory manager for this profile"));
         }
-        let native = self.selected_memory().await.native();
+        // Reviewing Markdown must never open or enroll a provider.
+        let native = self.memory.active();
         let request = params.clone();
         let library = self.library.clone();
         tokio::task::spawn_blocking(move || library.manage_notes(native, &request))
@@ -309,7 +322,7 @@ impl Shared {
     }
 
     pub(super) async fn selected_memory(&self) -> Selected {
-        if !stock_plugins::has_memory_plugin() || self.requires_governed_memory().unwrap_or(true) {
+        if self.memory.plugin().is_none() || self.requires_governed_memory().unwrap_or(true) {
             return Selected::default();
         }
         let slot = self.memory.clone();

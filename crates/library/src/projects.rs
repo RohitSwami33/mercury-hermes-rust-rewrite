@@ -13,6 +13,8 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use std::path::{Path, PathBuf};
 
+mod worktrees;
+
 /// Collapse `.` and `..` components lexically: a `..` pops the previous
 /// component (and is dropped at the root), so `/a/x/../b` normalizes to
 /// `/a/b` and can never alias a different stored folder.

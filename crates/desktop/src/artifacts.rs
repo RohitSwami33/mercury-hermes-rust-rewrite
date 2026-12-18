@@ -3,6 +3,7 @@
 //! the immutable public-release Git tree. artifact-utils blob: 50b26eee.
 //! Indexing reads conversation records only. Local file reads and browser
 //! navigation happen exclusively in response to the corresponding user action.
+//! A local file is read or opened only once `model::readable_path` allows its path.
 use crate::i18n::tr;
 mod model;
 mod portal;
@@ -981,7 +982,7 @@ fn preview(artifact: &Artifact) -> Result<Preview, String> {
             .map_err(|_| tr("Invalid image data"))?;
         size = bytes.len() as u64;
     } else {
-        let path = model::local_path(artifact)?;
+        let path = model::readable_path(artifact)?;
         let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
         if !metadata.is_file() {
             return Err(tr("Only regular files can be previewed").into());

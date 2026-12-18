@@ -64,6 +64,8 @@ pub(super) const METHODS: &[&str] = &[
     "mcp.servers.set_api_key",
     "mcp.servers.status",
     "mcp.servers.test",
+    "media.attach",
+    "media.attach_bytes",
     "memory.notes",
     "model.options",
     "onboarding.state",
@@ -154,6 +156,8 @@ pub(super) const METHODS: &[&str] = &[
 
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
+    // Reads a file on this host.
+    "media.attach",
     "mcp.servers.add",
     "mcp.servers.oauth.callback",
     "mcp.servers.oauth.cancel",
@@ -1406,7 +1410,7 @@ use small_verbs::{
 };
 
 /// One `cron.manage` list row, shared with the native cron methods.
-fn cron_job_row(job: &cron::Job) -> Value {
+pub(super) fn cron_job_row(job: &cron::Job) -> Value {
     json!({"job_id":job.id,"name":job.name,"prompt_preview":job.prompt.chars().take(120).collect::<String>(),"model":job.model,"provider":job.provider,
         "schedule":job.draft().schedule,"repeat":job.repeat.times,"deliver":job.deliver,"next_run_at":job.next_run_at,"last_run_at":job.last_run_at,
         "last_status":job.last_status,"last_error":job.last_error,"enabled":job.enabled,"state":job.state,"paused_at":job.paused_at,"workdir":job.workdir,
@@ -1503,7 +1507,7 @@ fn cron_admission(store: &cron::Store, admission_id: &str) -> anyhow::Result<Opt
 /// `ProfileSettings::tool_enabled` gates it with.
 fn tool_setting_key(name: &str) -> Option<&'static str> {
     Some(match name {
-        "file" | "list_directory" | "read_file" | "write_file" | "search_files"
+        "file" | "list_directory" | "read_file" | "write_file" | "patch" | "search_files"
         | "read_channel_attachment" => "file_tools",
         "terminal" | "process_manage" => "terminal_tools",
         "skills" | "skills_list" | "skill_view" | "skill_manage" => "skill_tools",
@@ -1518,7 +1522,7 @@ fn tool_setting_key(name: &str) -> Option<&'static str> {
 
 fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
     let groups: [(&str, &str, &[&str]); 4] = [
-        ("file", "Read and change files in the project folder", &["list_directory", "read_file", "write_file", "search_files"]),
+        ("file", "Read and change files in the project folder", &["list_directory", "read_file", "write_file", "patch", "search_files"]),
         ("terminal", "Run commands", &["terminal", "process_manage"]),
         ("skills", "Read skills and propose managed changes", &["skills_list", "skill_view", "skill_manage"]),
         ("memory", "Remember across conversations", &["memory"]),

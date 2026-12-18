@@ -118,5 +118,62 @@ async fn private_notes_check_profile_revision_and_provider_without_a_timeline() 
             .await
             .is_err()
     );
+    // Explicit selection permits enrollment during an agent turn, never during review.
+    let plugin = std::sync::Arc::new(RecordingPlugin::default());
+    assert!(
+        restarted
+            .shared
+            .memory
+            .test_plugin
+            .set(plugin.clone())
+            .is_ok()
+    );
+    let config = json!({"memory_provider":"reliquary"});
+    ProfileSettings::update(&root, config.as_object().unwrap()).unwrap();
+    assert!(!restarted.shared.memory.active());
+    let passive = restarted
+        .shared
+        .dispatch(method, &list, &local)
+        .await
+        .unwrap();
+    assert_eq!(passive["active"], false);
+    assert!(plugin.0.lock().unwrap().is_empty());
+    assert!(!restarted.shared.memory.active());
+    // A positive control ensures this slot would actually record an enrollment attempt.
+    let _ = restarted.shared.selected_memory().await;
+    assert_eq!(*plugin.0.lock().unwrap(), vec![true]);
     restarted.shutdown().await.unwrap();
+}
+
+#[derive(Default)]
+struct RecordingPlugin(std::sync::Mutex<Vec<bool>>);
+
+impl mercury_library::memory_plugin::MemoryPlugin for RecordingPlugin {
+    fn open(
+        &self,
+        _: &mercury_library::Library,
+        _: &str,
+        enroll: bool,
+    ) -> anyhow::Result<Option<std::sync::Arc<dyn mercury_library::memory_plugin::MemoryStore>>>
+    {
+        self.0.lock().unwrap().push(enroll);
+        Ok(None)
+    }
+
+    fn sync_inactive_projects(&self, _: &mercury_library::Library, _: &str) -> anyhow::Result<()> {
+        panic!("unexpected project sync")
+    }
+
+    fn rename_profile(
+        &self,
+        _: &mercury_library::Library,
+        _: &str,
+        _: &str,
+    ) -> anyhow::Result<Option<String>> {
+        panic!("unexpected profile rename")
+    }
+
+    fn purge_profile_data(&self, _: &std::path::Path, _: &str) -> anyhow::Result<()> {
+        panic!("unexpected purge")
+    }
 }

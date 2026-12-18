@@ -82,7 +82,7 @@ impl Library {
                 continue;
             }
             let change = serde_json::Map::from_iter([(key.to_owned(), value.clone())]);
-            match ProfileSettings::update(self.root(), &change) {
+            match ProfileSettings::update(self, &change) {
                 Ok(_) => applied.push(key.to_owned()),
                 Err(_) => refused.push(format!("{key} (invalid or unavailable setting)")),
             }

@@ -54,6 +54,28 @@ fn exact_entries_change_without_an_optional_view_or_an_agent_turn() -> Result<()
 }
 
 #[test]
+fn ambiguous_rows_cannot_change_the_first_matching_note() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let home = profile.path();
+    let dir = home.join("memories");
+    assert!(Page::read(&dir, Target::Memory, "", 0)?.entries.is_empty());
+    fs::create_dir(&dir)?;
+    assert!(Page::read(&dir, Target::Memory, "", 0)?.entries.is_empty());
+    let file = dir.join("MEMORY.md");
+    let contents = ["alpha", "keep between", "alpha"].join(ENTRY_DELIMITER);
+    fs::write(&file, &contents)?;
+    let page = list(home, "memory")?;
+    assert_eq!(page["entries"][2]["text"], "alpha");
+    for replacement in [Some("replaced"), None] {
+        let result = manage(home, false, &change(&page, 2, replacement));
+        assert!(result.unwrap_err().to_string().contains("Duplicate note"));
+        assert_eq!(fs::read_to_string(&file)?, contents);
+    }
+    assert!(Page::read(&file, Target::Memory, "", 0).is_err());
+    Ok(())
+}
+
+#[test]
 fn replays_cross_target_forgeries_and_competing_edits_fail_closed() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let other = tempfile::tempdir()?;

@@ -23,6 +23,7 @@ pub(super) enum Action {
     Downloaded(Update, Result<PathBuf, String>),
     /// Open what was downloaded and close Mercury so it can be replaced.
     Install,
+    Verified(Update, PathBuf, Option<std::sync::Arc<VerifiedInstaller>>),
     AtStartup(bool),
     /// The periodic look while the app runs (only when checking automatically is on).
     Recheck,
@@ -89,7 +90,12 @@ pub(super) fn current() -> String {
 /// `(1, 2, 3, 0)` from `v1.2.3`, `(1, 2, 3, 57)` from `v1.2.3-main.57`: a build of main orders by
 /// its run number after the release of the same version. Any other suffix (an rc) is not offered.
 fn version(text: &str) -> Option<(u64, u64, u64, u64)> {
-    let text = text.trim().trim_start_matches('v').split('+').next()?;
+    // The selected tag is also part of a local filename. Check the full
+    // tag before dropping build metadata for version comparisons.
+    if !text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+')) {
+        return None;
+    }
+    let text = text.trim_start_matches('v').split('+').next()?;
     let (core, suffix) = text.split_once('-').map_or((text, None), |(core, suffix)| (core, Some(suffix)));
     let build = match suffix { None => 0, Some(suffix) => suffix.strip_prefix("main.")?.parse().ok()? };
     let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
@@ -128,15 +134,22 @@ struct Asset {
     digest: Option<String>,
 }
 
-/// `https://github.com/itsflownium/<repository>/releases/download/…`
-fn is_download(url: &str) -> bool {
-    url.strip_prefix(OWNER).and_then(|rest| rest.split_once('/')).is_some_and(|(repository, rest)| {
-        !repository.is_empty() && repository.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            && rest.starts_with("releases/download/") && !rest.contains("..")
-    })
+/// The release list is fetched by repository ID. Take the current name from
+/// its GitHub page so repository renames continue to work.
+fn release_root(page: &str, tag: &str) -> Option<String> {
+    let path = page.strip_prefix(OWNER)?;
+    let (repo, rest) = path.split_once('/')?;
+    if matches!(repo, "" | "." | "..")
+        || !repo.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || rest != format!("releases/tag/{tag}")
+    {
+        return None;
+    }
+    Some(format!("{OWNER}{repo}/releases"))
 }
 
 fn newer(release: Release, current: &str, wanted: &str) -> Option<Update> {
+    let root = release_root(&release.html_url, &release.tag_name)?;
     if version(&release.tag_name)? <= version(current)? {
         return None;
     }
@@ -144,7 +157,8 @@ fn newer(release: Release, current: &str, wanted: &str) -> Option<Update> {
     let (name, url, sha256) = [Some(wanted), legacy.as_deref()].into_iter().flatten().find_map(|name| {
         let asset = release.assets.iter().find(|asset| asset.name == name)?;
         let sha256 = asset.digest.as_deref()?.strip_prefix("sha256:")?.to_ascii_lowercase();
-        let valid = sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()) && is_download(&asset.browser_download_url);
+        let valid = sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            && asset.browser_download_url == format!("{root}/download/{}/{name}", release.tag_name);
         valid.then(|| (asset.name.clone(), asset.browser_download_url.clone(), sha256))
     }).unwrap_or_default();
     Some(Update { version: release.tag_name.trim_start_matches('v').to_owned(), page: release.html_url, name, url, sha256 })
@@ -199,6 +213,121 @@ async fn download(update: Update, folder: PathBuf) -> Result<PathBuf, String> {
     let target = folder.join(format!("{}-{}", update.version, update.name));
     file.persist(&target).map_err(|e| e.error.to_string())?;
     Ok(target)
+}
+
+/// Keep the checked file open until the platform receives the request.
+#[derive(Debug)]
+pub(super) struct VerifiedInstaller {
+    file: std::fs::File,
+    initial: std::fs::Metadata,
+}
+
+impl VerifiedInstaller {
+    fn read(path: &std::path::Path, update: &Update, limit: u64) -> Option<Self> {
+        use std::io::Read;
+
+        let expected = format!("{}-{}", update.version, update.name);
+        if path.file_name()? != std::ffi::OsStr::new(&expected) {
+            return None;
+        }
+        let initial = std::fs::symlink_metadata(path).ok()?;
+        if !initial.is_file() || initial.len() > limit {
+            return None;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ excludes writers and replacement until launch.
+            options.share_mode(1);
+        }
+        let mut file = options.open(path).ok()?;
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buffer = [0; 65_536];
+        let mut reader = (&mut file).take(initial.len());
+        loop {
+            let bytes = reader.read(&mut buffer).ok()?;
+            if bytes == 0 { break; }
+            hash.update(&buffer[..bytes]);
+        }
+        let found: String = hash.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+        if found != update.sha256 { return None; }
+        Some(Self { file, initial })
+    }
+
+    fn still_selected(&self, path: &std::path::Path) -> bool {
+        let Ok(current) = std::fs::symlink_metadata(path) else { return false };
+        let Ok(handle) = self.file.metadata() else { return false };
+        [handle, current].iter().all(|entry| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if entry.dev() != self.initial.dev() || entry.ino() != self.initial.ino() {
+                    return false;
+                }
+            }
+            entry.is_file() && entry.len() == self.initial.len()
+                && entry.modified().ok() == self.initial.modified().ok()
+        })
+    }
+}
+
+fn install(app: &mut Mercury) -> Task<Message> {
+    let state = &mut app.updates;
+    let (Some(selected), Some(path)) = (state.update.clone(), state.saved.clone()) else {
+        return Task::none();
+    };
+    if app.running || !app.approvals.is_empty() {
+        state.note = Some(tr("Wait for the current response, or stop it, before installing.").into());
+        return Task::none();
+    }
+    state.busy = true;
+    Task::perform(async move {
+        let candidate = selected.clone();
+        let input = path.clone();
+        let verified = tokio::task::spawn_blocking(move || VerifiedInstaller::read(&input, &candidate, MAX_DOWNLOAD))
+            .await.ok().flatten().map(std::sync::Arc::new);
+        Action::Verified(selected, path, verified)
+    }, Message::Updates)
+}
+
+fn finish_install(
+    app: &mut Mercury,
+    selected: Update,
+    path: PathBuf,
+    verified: Option<std::sync::Arc<VerifiedInstaller>>,
+    open: impl FnOnce(&std::path::Path) -> std::io::Result<bool>,
+) -> Task<Message> {
+    let state = &mut app.updates;
+    if state.saved.as_ref() != Some(&path)
+        || !state.update.as_ref().is_some_and(|known| known.same_download(&selected))
+    {
+        return Task::none();
+    }
+    state.busy = false;
+    let Some(_checked) = verified.filter(|checked| checked.still_selected(&path)) else {
+        state.saved = None;
+        state.note = Some(crate::tr_format!(
+            "The saved update could not be verified. Download it again.",
+            "无法验证已保存的更新。请重新下载。",
+            "無法驗證已儲存的更新。請重新下載。"
+        ));
+        return Task::none();
+    };
+    // A response or approval may have started while hashing a large file.
+    if app.running || !app.approvals.is_empty() {
+        state.note = Some(tr("Wait for the current response, or stop it, before installing.").into());
+        return Task::none();
+    }
+    match open(&path) {
+        Ok(true) => { app.finish_recovery(); iced::exit() }
+        Ok(false) => Task::none(),
+        Err(error) => {
+            state.note = Some(crate::tr_format!("Could not open {}: {error}", "无法打开 {}：{error}", "無法開啟 {}：{error}", path.display()));
+            Task::none()
+        }
+    }
 }
 
 /// Start the downloaded installer. Returns whether Mercury must close for it.
@@ -287,18 +416,8 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 Err(error) => state.note = Some(error),
             }
         }
-        Action::Install if !state.busy => {
-            let Some(path) = state.saved.clone() else { return Task::none() };
-            if app.running || !app.approvals.is_empty() {
-                state.note = Some(tr("Wait for the current response, or stop it, before installing.").into());
-                return Task::none();
-            }
-            return match open_installer(&path) {
-                Ok(true) => iced::exit(),
-                Ok(false) => Task::none(),
-                Err(error) => { state.note = Some(crate::tr_format!("Could not open {}: {error}", "无法打开 {}：{error}", "無法開啟 {}：{error}", path.display())); Task::none() }
-            };
-        }
+        Action::Install if !state.busy => return install(app),
+        Action::Verified(selected, path, verified) => return finish_install(app, selected, path, verified, open_installer),
         Action::AtStartup(on) => {
             state.at_startup = on;
             let saved = path().ok_or(tr("No data folder").to_owned()).and_then(|path| {
@@ -339,6 +458,181 @@ mod tests {
             url: format!("{RELEASES}/download/v0.2.0-main.58/installer.bin"),
             sha256: "a".repeat(64),
         }
+    }
+
+    fn downloaded(folder: &std::path::Path, bytes: &[u8]) -> (Update, PathBuf) {
+        let mut selected = offered_update();
+        selected.sha256 = ring::digest::digest(&ring::digest::SHA256, bytes)
+            .as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let path = folder.join(format!("{}-{}", selected.version, selected.name));
+        std::fs::write(&path, bytes).unwrap();
+        (selected, path)
+    }
+
+    #[test]
+    fn opening_rechecks_the_saved_filename_type_size_and_digest() {
+        let folder = tempfile::tempdir().unwrap();
+        let bytes = vec![17; 128 * 1024 + 1];
+        let (selected, path) = downloaded(folder.path(), &bytes);
+        let limit = bytes.len() as u64;
+        assert!(VerifiedInstaller::read(&path, &selected, limit - 1).is_none());
+        let checked = VerifiedInstaller::read(&path, &selected, limit).unwrap();
+        assert!(checked.still_selected(&path));
+        assert!(!checked.still_selected(&folder.path().join("missing")));
+        drop(checked);
+
+        let other = folder.path().join("old-installer");
+        std::fs::rename(&path, &other).unwrap();
+        assert!(VerifiedInstaller::read(&path, &selected, limit).is_none());
+        assert!(VerifiedInstaller::read(&other, &selected, limit).is_none());
+        #[cfg(unix)]
+        {
+            let (tiny, link) = downloaded(folder.path(), b"x");
+            std::fs::rename(&link, folder.path().join("target")).unwrap();
+            std::os::unix::fs::symlink("target", &link).unwrap();
+            assert!(VerifiedInstaller::read(&link, &tiny, limit).is_none());
+            std::fs::remove_file(&link).unwrap();
+        }
+        let mut changed = bytes;
+        *changed.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, changed).unwrap();
+        assert!(VerifiedInstaller::read(&path, &selected, limit).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editing_the_verified_file_invalidates_the_handoff() {
+        let folder = tempfile::tempdir().unwrap();
+        let (selected, path) = downloaded(folder.path(), b"original");
+        let first = VerifiedInstaller::read(&path, &selected, MAX_DOWNLOAD).unwrap();
+        let original_time = first.initial.modified().unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(7).unwrap();
+        file.set_modified(original_time).unwrap();
+        assert!(!first.still_selected(&path));
+        std::fs::write(&path, b"replaced").unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(100)).unwrap();
+        assert!(!first.still_selected(&path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_an_unchanged_installer_on_the_same_device_invalidates_the_handoff() {
+        use std::os::unix::fs::MetadataExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let (selected, path) = downloaded(folder.path(), b"original");
+        // Set whole seconds on both files even on filesystems with coarse timestamps.
+        let stamp = std::time::UNIX_EPOCH + Duration::from_secs(946_684_800);
+        let set_time = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+        };
+        set_time();
+        let checked = VerifiedInstaller::read(&path, &selected, MAX_DOWNLOAD).unwrap();
+        assert!(checked.still_selected(&path));
+
+        let old = folder.path().join("old");
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::write(&path, b"replaced").unwrap();
+        set_time();
+        let handle = checked.file.metadata().unwrap();
+        let replacement = std::fs::symlink_metadata(&path).unwrap();
+        for entry in [&handle, &replacement] {
+            assert!(entry.is_file());
+            assert_eq!(entry.len(), checked.initial.len());
+            assert_eq!(entry.modified().unwrap(), checked.initial.modified().unwrap());
+            assert_eq!(entry.dev(), checked.initial.dev());
+        }
+        assert_eq!(handle.ino(), checked.initial.ino());
+        assert_ne!(replacement.ino(), checked.initial.ino());
+        assert!(checked.still_selected(&old));
+        assert!(!checked.still_selected(&path));
+    }
+
+    #[test]
+    fn an_installer_handoff_is_a_deliberate_exit() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let folder = tempfile::tempdir().unwrap();
+            let (selected, path) = downloaded(folder.path(), b"candidate");
+            let verified = std::sync::Arc::new(VerifiedInstaller::read(&path, &selected, MAX_DOWNLOAD).unwrap());
+            app.updates.update = Some(selected.clone());
+            app.updates.saved = Some(path.clone());
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            crate::HANDOFF_PRIMARY.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::recovery::begin(&root);
+            let _ = finish_install(&mut app, selected, path, Some(verified), |_| Ok(true));
+            assert_eq!(crate::recovery::begin(&root), None, "the installer handoff clears the running record");
+            crate::recovery::noticed(&root);
+            crate::recovery::finished(&root);
+            crate::HANDOFF_PRIMARY.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn installation_checks_pending_work_again_before_handoff() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let folder = tempfile::tempdir().unwrap();
+            let (selected, path) = downloaded(folder.path(), b"candidate");
+            let verify = || std::sync::Arc::new(VerifiedInstaller::read(&path, &selected, MAX_DOWNLOAD).unwrap());
+            let refuse = |_: &std::path::Path| panic!("an unapproved installer was opened");
+            app.updates.update = Some(selected.clone());
+            app.updates.saved = Some(path.clone());
+            app.approvals.push(crate::Approval {
+                call: mercury_engine::ToolCall { id: "one".into(), name: "read_file".into(), arguments: "{}".into() },
+                generation: 1,
+            });
+            assert!(iced_runtime::task::into_stream(install(&mut app)).is_none());
+            assert!(!app.updates.busy);
+            let pending = std::mem::take(&mut app.approvals);
+            let started = update(&mut app, Action::Install);
+            let mut stream = iced_runtime::task::into_stream(started).unwrap();
+            assert!(app.updates.busy);
+            assert!(iced_runtime::task::into_stream(update(&mut app, Action::Install)).is_none());
+
+            // Exercise the blocking checksum task without launching an installer.
+            use iced::futures::StreamExt;
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let Some(iced_runtime::Action::Output(Message::Updates(Action::Verified(
+                offered, saved, Some(file)
+            )))) = runtime.block_on(stream.next()) else { panic!("missing verification result") };
+            assert_eq!(offered, selected);
+            assert_eq!(saved, path);
+
+            let mut old = selected.clone();
+            old.sha256 = "b".repeat(64);
+            let _ = finish_install(&mut app, old, path.clone(), None, refuse);
+            assert!(app.updates.busy);
+            let _ = finish_install(&mut app, selected.clone(), folder.path().join("different"), None, refuse);
+            assert!(app.updates.busy);
+            app.approvals = pending;
+            let _ = finish_install(&mut app, offered, saved, Some(file), refuse);
+            assert!(!app.updates.busy && app.updates.saved.is_some());
+            assert!(app.updates.note.as_deref().unwrap().contains("Wait for the current response"));
+            app.approvals.clear();
+            app.running = true;
+            let _ = finish_install(&mut app, selected.clone(), path.clone(), Some(verify()), refuse);
+            assert!(!app.updates.busy && app.updates.saved.is_some());
+            app.running = false;
+
+            let mut opened = false;
+            let _ = finish_install(&mut app, selected.clone(), path.clone(), Some(verify()), |chosen| {
+                assert_eq!(chosen, path);
+                opened = true;
+                Ok(false)
+            });
+            assert!(opened);
+            let _ = update(&mut app, Action::Verified(selected, path.clone(), None));
+            assert!(app.updates.saved.is_none() && !app.updates.busy);
+            assert!(app.updates.note.as_deref().unwrap().contains("Download it again"));
+            assert!(path.is_file());
+        });
     }
 
     #[test]
@@ -452,7 +746,7 @@ mod tests {
     }
 
     fn release(tag: &str, digest: &str, url: &str) -> Release {
-        serde_json::from_value(serde_json::json!({"tag_name":tag,"html_url":"https://github.com/x","assets":[
+        serde_json::from_value(serde_json::json!({"tag_name":tag,"html_url":format!("{RELEASES}/tag/{tag}"),"assets":[
             {"name":"Mercury-macOS.dmg","browser_download_url":url,"digest":digest}]})).unwrap()
     }
 
@@ -502,14 +796,38 @@ mod tests {
         for (digest, url) in [("", url.as_str()), ("sha256:zz", &url), (&digest, "https://example.com/Mercury-macOS.dmg")] {
             assert!(newer(release("v0.2.0", digest, url), "0.1.0", "Mercury-macOS.dmg").unwrap().url.is_empty());
         }
-        // A renamed repository keeps working; another owner or path does not.
-        assert!(is_download("https://github.com/itsflownium/renamed-again/releases/download/v1.0.0/Mercury-macOS.dmg"));
-        for url in ["https://github.com/someone/mercury/releases/download/v1.0.0/x", "https://github.com/itsflownium/x/raw/main/x",
-            "https://github.com/itsflownium/../other/x/releases/download/x", "https://github.com/itsflownium/x/releases/download/../../x"] {
-            assert!(!is_download(url), "{url}");
+        for invalid in ["sha256:ab".to_owned(), format!("sha256:{}", "z".repeat(64))] {
+            assert!(newer(release("v0.2.0", &invalid, &url), "0.1.0", "Mercury-macOS.dmg").unwrap().url.is_empty());
+        }
+        let renamed = "https://github.com/itsflownium/renamed-again/releases";
+        let mut moved = release("v0.2.0", &digest, &format!("{renamed}/download/v0.2.0/Mercury-macOS.dmg"));
+        moved.html_url = format!("{renamed}/tag/v0.2.0");
+        assert_eq!(newer(moved, "0.1.0", "Mercury-macOS.dmg").unwrap().name, "Mercury-macOS.dmg");
+        for url in [
+            format!("{renamed}/download/v0.2.0/Mercury-macOS.dmg"),
+            format!("{RELEASES}/download/v0.1.0/Mercury-macOS.dmg"),
+            format!("{RELEASES}/download/v0.2.0/Mercury-linux-x86_64.tar.gz"),
+            format!("{RELEASES}/download/v0.2.0/Mercury-macOS.dmg?other"),
+        ] {
+            assert!(newer(release("v0.2.0", &digest, &url), "0.1.0", "Mercury-macOS.dmg").unwrap().url.is_empty());
+        }
+        for page in [
+            "https://github.com/someone/mercury/releases/tag/v1.0.0",
+            "https://github.com/itsflownium/x/raw/main/x",
+            "https://github.com/itsflownium/../releases/tag/v1.0.0",
+            "https://github.com/itsflownium/./releases/tag/v1.0.0",
+            "https://github.com/itsflownium//releases/tag/v1.0.0",
+            "https://github.com/itsflownium/other%2Fpath/releases/tag/v1.0.0",
+            "https://github.com/itsflownium/other/releases/tag/v1.0.1",
+        ] {
+            assert!(release_root(page, "v1.0.0").is_none(), "{page}");
         }
         assert!(version("0.10.0") > version("0.9.9"));
         assert_eq!(version("1.2"), None);
+        assert_eq!(version("v1.2.3+build.5"), Some((1, 2, 3, 0)));
+        for bad in ["v1.2.3+../other", "v1.2.3+..\\other", "v1.2.3+file:stream", "v1.2.3+file%2fother"] {
+            assert!(version(bad).is_none());
+        }
     }
 
     #[test]

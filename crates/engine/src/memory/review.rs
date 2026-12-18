@@ -47,13 +47,17 @@ impl Request {
 
 /// Keep the selected provider and the note switches stable while the file
 /// lock is held. Reusing the settings transaction writes no settings.
-pub fn manage(home: &Path, native_active: bool, params: &Value) -> Result<Value> {
+pub fn manage(
+    profile: &(impl crate::profile_home::ProfileTarget + ?Sized),
+    native_active: bool,
+    params: &Value,
+) -> Result<Value> {
     let request: Request = serde_json::from_value(params.clone()).map_err(|_| {
         anyhow::anyhow!("Use list, add, edit or delete with the required note fields")
     })?;
     let target = request.target()?;
     let mut response = None;
-    ProfileSettings::transact(home, |settings| {
+    ProfileSettings::transact_at(profile, |home, settings| {
         let config = settings.memory_config(false, native_active);
         let enabled = match target {
             Target::Memory => config.memory_enabled,
@@ -95,6 +99,13 @@ struct Page {
 
 impl Page {
     fn read(dir: &Path, target: Target, raw: &str, provider_revision: u64) -> Result<Self> {
+        // Windows can report NotFound for file/child. Only a missing
+        // directory or note is empty. An existing file is never a directory.
+        match fs::metadata(dir) {
+            Ok(meta) => ensure!(meta.is_dir(), "The note storage path is not a directory"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         let name = target.filename();
         let home = dir.parent().context("The note directory has no profile")?;
         let identity = crate::profile_home::identity(home)?;
@@ -168,10 +179,15 @@ impl Page {
             id == self.id(index),
             "Unknown note ID. List the current notes again"
         );
-        self.entries
+        let entry = self
+            .entries
             .get(index)
-            .map(String::as_str)
-            .context("The note no longer exists")
+            .context("The note no longer exists")?;
+        ensure!(
+            self.entries.iter().filter(|other| *other == entry).count() == 1,
+            "Duplicate note. Resolve identical rows in the file before editing or deleting"
+        );
+        Ok(entry)
     }
 
     fn operation(&self, request: Request, target: Target) -> Result<Vec<Operation>> {

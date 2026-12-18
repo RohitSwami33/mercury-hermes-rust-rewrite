@@ -54,6 +54,8 @@ The existing Mercury installation stores Telegram setup in `messaging/telegram/s
 
 ## Implementation and acceptance
 
+Successful polling, including an empty batch, records the bot's last verified poll separately from its update offset. The adapter saves this evidence at most once a minute during normal polling. If the last saved poll is at least [Telegram's 24-hour retention window](https://core.telegram.org/bots/api#getting-updates) old, the gateway marks an interval it cannot verify. The connection can be ready with a gap. Continue from the saved offset and check incoming identities against prior receipts. A confirmed switch to webhook intake ends the polling interval.
+
 The stock crate can be enrolled through the native owner for a bot without predecessor data. Setup pins the numeric bot ID. A bot with saved predecessor state requires migration before the stock adapter starts its transport. Both runtimes use the predecessor's per-bot lease while the cutover is pending.
 
 Local fixtures exercise the polling checkpoint, authenticated webhook intake and mode changes, duplicate and conflicting updates, uncertain sends across restart, exact DM and topic replies, clarification controls, album recovery, voice notes in both directions, and an owner notification to a verified destination. The remaining acceptance work includes the saved-profile cutover, topic provisioning and session restoration, guest and observed group context, the command pickers, and live bot workflows.

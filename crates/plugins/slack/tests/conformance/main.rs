@@ -1,3 +1,4 @@
+mod agent_sessions;
 mod fixtures;
 mod thread_history;
 

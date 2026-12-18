@@ -87,10 +87,37 @@ impl Shared {
             monitor: optional_string(params, "monitor")?.unwrap_or_default().to_owned(),
             required_skills: Vec::new(),
         };
-        let store = self.scheduler.clone();
-        let job = blocking(move || store.create(draft, chrono::Utc::now())).await?;
+        let draft_id = optional_string(params, "draft_id")?.map(str::to_owned);
+        let job = self.create_cron_job(draft, draft_id).await?;
         self.scheduler_notify.notify_one();
         Ok(json!({"job_id":job.id,"id":job.id,"job":cron_job_row(&job)}))
+    }
+
+    /// Create a job from a draft. `draft_id` names one paused draft: a repeat of the save answers
+    /// with the job the first attempt created, a changed, resumed or deleted one is a conflict, and
+    /// a key more than a day old with no job is expired.
+    async fn create_cron_job(&self, draft: cron::Draft, draft_id: Option<String>) -> std::result::Result<cron::Job, RpcError> {
+        if let Some(key) = &draft_id
+            && !(cron::is_draft_key(key) && draft.paused)
+        {
+            return Err(RpcError::invalid("draft_id must be a lowercase UUIDv7 sent with paused: true"));
+        }
+        let store = self.scheduler.clone();
+        tokio::task::spawn_blocking(move || match draft_id {
+            Some(key) => store.create_paused_draft(&key, draft, chrono::Utc::now()),
+            None => store.create(draft, chrono::Utc::now()),
+        })
+        .await
+        .map_err(RpcError::internal)?
+        .map_err(|error| {
+            if error.is::<cron::DraftConflict>() {
+                RpcError::new(4090, "draft_conflict", error.to_string())
+            } else if error.is::<cron::DraftExpired>() {
+                RpcError::new(4100, "draft_expired", error.to_string())
+            } else {
+                RpcError::internal(error)
+            }
+        })
     }
 
     /// Upstream `cron.status` observes one admission (`session_id` + `admission_id`,
