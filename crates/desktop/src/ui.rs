@@ -1132,7 +1132,7 @@ impl Mercury {
             controls = controls.push(icon_button(
                 "layers",
                 crate::tr_format!("Queue message · {}", "消息加入队列 · {}", "將訊息加入佇列 · {}", shortcuts::format_combo("mod+enter")),
-                Message::QueueCurrent,
+                Message::Submit(chat_view::Delivery::Queue),
                 p,
             ));
         }
@@ -1602,11 +1602,11 @@ fn composer_enter(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option
         return None;
     }
     if modifiers.alt() {
-        Some(Message::InterruptSend)
+        Some(Message::Submit(chat_view::Delivery::Interrupt))
     } else if modifiers.command() && modifiers.shift() {
         Some(Message::QueueResume)
     } else if modifiers.command() {
-        Some(Message::QueueCurrent)
+        Some(Message::Submit(chat_view::Delivery::Queue))
     } else if modifiers.shift() {
         None
     } else {
@@ -1620,8 +1620,8 @@ fn the_composers_enter_bindings_stay_apart() {
     use keyboard::{Key, Modifiers, key::Named};
     let enter = Key::Named(Named::Enter);
     let debug = |key: &Key, modifiers: Modifiers| format!("{:?}", composer_enter(key, modifiers));
-    assert_eq!(debug(&enter, Modifiers::ALT), "Some(InterruptSend)", "alt+enter replaces the reply");
-    assert_eq!(debug(&enter, Modifiers::CTRL), "Some(QueueCurrent)");
+    assert_eq!(debug(&enter, Modifiers::ALT), "Some(Submit(Interrupt))", "alt+enter replaces the reply");
+    assert_eq!(debug(&enter, Modifiers::CTRL), "Some(Submit(Queue))");
     assert_eq!(debug(&enter, Modifiers::CTRL | Modifiers::SHIFT), "Some(QueueResume)");
     assert_eq!(debug(&enter, Modifiers::SHIFT), "None", "shift+enter is a newline");
     assert_eq!(debug(&enter, Modifiers::empty()), "Some(Send)");

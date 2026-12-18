@@ -1887,13 +1887,13 @@ fn a_prompt_is_not_queued_without_its_loading_attachment() {
         app.running = true;
         app.draft_files.pending = 1;
         app.composer = text_editor::Content::with_text("What is in this file?");
-        let _task = app.update(Message::QueueCurrent);
+        let _task = app.update(Message::Submit(chat_view::Delivery::Queue));
         assert_eq!(app.composer.text().trim(), "What is in this file?");
         assert!(app.chat.pending_queue.is_empty() && !app.chat.submitting);
         assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("attachment")));
         app.banner = None;
         app.draft_files.pending = 0;
-        let _task = app.update(Message::QueueCurrent);
+        let _task = app.update(Message::Submit(chat_view::Delivery::Queue));
         assert!(!app.banner.as_ref().is_some_and(|banner| banner.text.contains("Wait for the attachment")));
     });
 }

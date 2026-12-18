@@ -42,7 +42,7 @@ fn an_interrupting_send_names_the_running_turn_and_never_queues() {
             app.running = true;
             app.chat.active_admission = Some("turn-one".into());
 
-            let _task = app.update(Message::InterruptSend);
+            let _task = app.update(Message::Submit(Delivery::Interrupt));
             let pending = app.chat.pending.as_ref().expect("the interrupt is journaled like any send");
             assert_eq!(pending.params["interrupt_admission_id"], json!("turn-one"));
             assert_eq!(pending.params["text"], json!("replace this"));
@@ -68,26 +68,30 @@ fn an_interrupting_send_reuses_its_submission_identity_after_a_lost_acknowledgem
             let (conn, host) = attach(&mut app, "replace this", Some("layout.txt")).await;
             app.running = true;
             app.chat.active_admission = Some("turn-one".into());
-            let _first = app.update(Message::InterruptSend);
+            let _first = app.update(Message::Submit(Delivery::Interrupt));
             let first = app.chat.pending.as_ref().unwrap().id.clone();
 
-            // The acknowledgement never arrived and the turn it named has ended, so the retry
-            // names no admission at all: it is still the same submission.
+            // The acknowledgement never arrived and the replacement turn streams now. The retry
+            // keeps the turn the lost submission interrupted, so replaying its receipt cannot
+            // stop the replacement.
             app.chat.submitting = false;
-            app.chat.active_admission = None;
-            let _retry = app.update(Message::InterruptSend);
-            assert_eq!(app.chat.pending.as_ref().unwrap().id, first);
+            app.chat.active_admission = Some("turn-two".into());
+            let _retry = app.update(Message::Submit(Delivery::Interrupt));
+            let retried = app.chat.pending.as_ref().unwrap();
+            assert_eq!(retried.id, first, "the retry is the same submission");
+            assert_eq!(retried.params["interrupt_admission_id"], json!("turn-one"),
+                "the retry names the original turn, never its replacement");
 
             // Another origin replays an old turn, so it never inherits this send's identity.
             app.chat.submitting = false;
             app.chat.pending.as_mut().unwrap().origin = Origin::Transcript;
-            let _resend = app.update(Message::InterruptSend);
+            let _resend = app.update(Message::Submit(Delivery::Interrupt));
             assert_ne!(app.chat.pending.as_ref().unwrap().id, first);
 
             // Other words are another submission, not a retry of this one.
             app.composer = text_editor::Content::with_text("something else");
             app.chat.submitting = false;
-            let _other = app.update(Message::InterruptSend);
+            let _other = app.update(Message::Submit(Delivery::Interrupt));
             assert_ne!(app.chat.pending.as_ref().unwrap().id, first);
             conn.close();
             host.shutdown().await.unwrap();
@@ -124,10 +128,10 @@ fn an_interrupting_send_waits_for_a_loading_attachment() {
             app.chat.active_admission = Some("turn-one".into());
             // The admission carries finished files only, so a loading one would be left behind.
             app.draft_files.pending = 1;
-            let _task = app.update(Message::InterruptSend);
+            let _task = app.update(Message::Submit(Delivery::Interrupt));
             assert!(app.chat.pending.is_none(), "the interrupt waits for its attachment");
             assert!(app.running, "and the reply keeps running");
-            assert_eq!(format!("{:?}", Message::InterruptSend), "InterruptSend");
+            assert_eq!(format!("{:?}", Message::Submit(Delivery::Interrupt)), "Submit(Interrupt)");
             conn.close();
             host.shutdown().await.unwrap();
         });
@@ -214,7 +218,7 @@ fn a_refused_interrupt_keeps_the_reply_draft_and_files() {
             app.running = true;
             app.chat.active_admission = Some("turn-one".into());
 
-            let task = app.update(Message::InterruptSend);
+            let task = app.update(Message::Submit(Delivery::Interrupt));
             let mut stream = iced_runtime::task::into_stream(task).unwrap();
             let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while let Some(action) = stream.next().await {

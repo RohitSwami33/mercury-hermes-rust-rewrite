@@ -1123,12 +1123,12 @@ impl Mercury {
         let send_label = if show_stop { tr("Stop") } else if self.running { tr("Queue") } else { tr("Send") };
         let send = button(row![text(send_label).size(13).color(send_ink), icon(if show_stop { "primitive-square" } else { "newline" }, 13, send_ink)].spacing(6).align_y(Alignment::Center))
             .padding([3, 6]).style(quiet_button)
-            .on_press_maybe(if show_stop { Some(Message::Stop) } else if has_payload { Some(if self.running { Message::QueueCurrent } else { Message::Send }) } else { None });
+            .on_press_maybe(if show_stop { Some(Message::Stop) } else if has_payload { Some(if self.running { Message::Submit(chat_view::Delivery::Queue) } else { Message::Send }) } else { None });
         // An explicit interrupt: this message and its files run ahead of the waiting queue,
         // and the reply above keeps streaming until the gateway has stored it.
         let send_now = tooltip(
             button(row![text(crate::tr_format!("Send now", "立即发送", "立即傳送")).size(13).color(p.foreground), icon("newline", 13, muted)].spacing(6).align_y(Alignment::Center))
-                .padding([3, 6]).style(quiet_button).on_press(Message::InterruptSend),
+                .padding([3, 6]).style(quiet_button).on_press(Message::Submit(chat_view::Delivery::Interrupt)),
             text(crate::tr_format!("Send now · {}: the reply stops once this send is stored",
                 "立即发送 · {}：发送保存后结束当前回复", "立即傳送 · {}：傳送儲存後結束目前回覆",
                 shortcuts::format_combo("alt+enter"))).size(11),

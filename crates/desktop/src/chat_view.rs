@@ -151,6 +151,13 @@ impl View {
 /// Who sent a submission: it decides what acceptance is allowed to touch. A composer send
 /// consumes the draft, a Quick Entry capture stays retryable when refused, and a transcript
 /// resend owns neither the draft nor a capture.
+/// What a composer send does with a running reply: wait behind it, or replace the one it names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Delivery {
+    Queue,
+    Interrupt,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Origin {
     Composer,
@@ -176,6 +183,15 @@ impl PendingSubmission {
     fn interrupts(&self) -> bool {
         self.params.get("interrupt_admission_id").is_some()
     }
+}
+
+/// The turn an interrupting retry names: the pending submission's own target when the words and
+/// files are the same, because the turn that replaced it must never be stopped by a replay.
+fn kept_target(pending: Option<&PendingSubmission>, params: &Value, origin: Origin, target: &str) -> String {
+    pending
+        .filter(|pending| pending.same_submission(params, origin))
+        .and_then(|pending| pending.params["interrupt_admission_id"].as_str())
+        .map_or_else(|| target.to_owned(), str::to_owned)
 }
 
 /// The payload a retry names, without the interrupt target it happened to carry.
@@ -862,6 +878,11 @@ impl Mercury {
     /// The composer's explicit interrupt: the reply keeps streaming until the gateway has
     /// stored this send, which then runs ahead of the waiting queue as a turn of its own.
     pub(super) fn submit_gateway_interrupt(&mut self, prompt: String) -> Task<Message> {
+        // The admission carries only finished files, so a loading one would be left behind.
+        if self.draft_files.pending > 0 {
+            self.note(tr("Wait for the attachment to finish before queueing."));
+            return Task::none();
+        }
         let target = self.chat.active_admission.clone().filter(|_| self.running);
         let files = self.draft_files.files.clone();
         self.submit_gateway_message(prompt, files, Origin::Composer, target)
@@ -920,9 +941,6 @@ impl Mercury {
         if !files.is_empty() {
             params["attachments"] = json!(files);
         }
-        if let Some(target) = &interrupt {
-            params["interrupt_admission_id"] = json!(target);
-        }
         let local = conn.route == remote::Route::Local;
         if self.chat.held.applying {
             self.note(tr("Wait for your new chat settings to apply before sending."));
@@ -947,6 +965,12 @@ impl Mercury {
             params["client_model"] = json!(provider.model);
             params["client_options"] = json!(options);
             params["client_provider"] = json!(provider.base_url);
+        }
+        // A retry keeps the turn its interrupted submission named: replaying that receipt must
+        // never stop the turn which replaced it.
+        let interrupt = interrupt.map(|target| kept_target(self.chat.pending.as_ref(), &params, origin, &target));
+        if let Some(target) = &interrupt {
+            params["interrupt_admission_id"] = json!(target);
         }
         let id = self
             .chat

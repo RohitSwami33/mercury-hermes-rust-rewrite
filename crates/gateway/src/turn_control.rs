@@ -840,3 +840,46 @@ fn refusal_error(refusal: Refusal, view: &View) -> RpcError {
         _ => RpcError::new(4403, refusal.reason(), refusal.message()),
     }
 }
+
+/// An interrupting send's own admission: the running turn it names, and the one-time effect of
+/// replacing it. Only a newly committed receipt reaches `committed`, so replaying a receipt
+/// under the same submission identity stops neither the replacement nor any later turn.
+#[derive(Default)]
+pub(super) struct Interrupting {
+    target: Option<String>,
+}
+
+impl Interrupting {
+    /// `interrupt_admission_id` as the contract reads it: one named turn, never beside `queued`.
+    pub(super) fn parse(params: &Value, queued: bool) -> Result<Self, RpcError> {
+        let target = optional_string(params, "interrupt_admission_id")?.map(str::to_owned);
+        let refused = target.as_deref().is_some_and(|named| {
+            queued || named.is_empty() || named.len() > 256 || named.chars().any(char::is_control)
+        });
+        if refused {
+            return Err(RpcError::invalid(
+                "An interrupting send cannot also be queued, and must name one admission",
+            ));
+        }
+        Ok(Self { target })
+    }
+
+    /// An interrupting admission takes the next slot ahead of older queued work and runs alone.
+    pub(super) fn priority(&self) -> bool {
+        self.target.is_some()
+    }
+
+    /// Whether this admission has to wait for the session: a replacement is admitted beside the
+    /// work it stops, and everything that is not a deliberate queue entry waits.
+    pub(super) fn waits_behind_pending(&self, pending: usize, queue: bool) -> bool {
+        pending > 0 && !queue && !self.priority()
+    }
+
+    /// The effect of a newly committed replacement: stop the turn it names. The replay path in
+    /// `admit` returns before this, which is what keeps a retry from stopping the replacement.
+    pub(super) fn committed(&self, session: &LiveSession) {
+        if let Some(target) = &self.target {
+            Shared::stop_replaced_turn(session, target);
+        }
+    }
+}

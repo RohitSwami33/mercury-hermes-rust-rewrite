@@ -3341,6 +3341,74 @@ async fn an_interrupting_send_waits_behind_prompts_the_user_parked() {
 }
 
 #[tokio::test]
+async fn a_replayed_interruption_never_stops_the_replacement_it_named() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Replayed interrupt"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = json!({"session_id":sid});
+
+    let first = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"replay-first","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    let replacement = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"replay-second","text":"slow",
+                "interrupt_admission_id":first["admission_id"]}),
+        )
+        .await;
+    assert_eq!(replacement["status"], "queued");
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+
+    // The replacement owns the session now.
+    client.event("message.delta").await;
+    let running = client
+        .ok("prompt.receipt", json!({"session_id":sid,"admission_id":replacement["admission_id"]}))
+        .await;
+    assert_eq!(running["status"], "started");
+
+    // A lost acknowledgement retried with the now-current admission as the target: the replay
+    // answers with the receipt it already knew and stops nothing.
+    let replay = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"replay-second","text":"slow",
+                "interrupt_admission_id":replacement["admission_id"]}),
+        )
+        .await;
+    assert_eq!(replay["admission_id"], replacement["admission_id"]);
+    assert_eq!(replay["status"], "started");
+    let still = client
+        .ok("prompt.receipt", json!({"session_id":sid,"admission_id":replacement["admission_id"]}))
+        .await;
+    assert_eq!(still["status"], "started", "the replay interrupted its own replacement");
+    assert_eq!(still["execution_generation"], running["execution_generation"]);
+    let pending = client.ok("session.resume", session).await;
+    assert_eq!(pending["pending"].as_array().unwrap().len(), 1, "no second replacement was admitted");
+
+    client
+        .ok("prompt.cancel", json!({"session_id":sid,"admission_id":replacement["admission_id"]}))
+        .await;
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_attachment_only_interrupt_still_replaces_the_running_turn() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
