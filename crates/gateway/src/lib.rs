@@ -27,6 +27,7 @@ pub use peer_routes::{HostedRoomLease, PeerIdentity, SessionRoute};
 use permissions::{EffectActor, EffectIdentity, Principal, Refusal};
 mod provider;
 mod provider_catalog;
+mod creation;
 mod skill_commands;
 mod skill_consolidation;
 mod skill_curator;
@@ -894,7 +895,7 @@ struct Shared {
     terminal: terminal::Host,
     telegram: Arc<telegram_host::Host>,
     messaging: messaging::Host,
-    creates: Mutex<HashMap<String, (String, String)>>,
+    creates: Mutex<HashMap<String, catalog::CreationReceipt>>,
     catalog_edits: Mutex<()>,
     dotenv_fingerprints: Mutex<HashMap<String, ring::digest::Digest>>,
     // Serialize admission with drain, provider restart, and idle-only profile operations.
@@ -1053,6 +1054,11 @@ struct Settings {
     creation_key: Option<String>,
     #[serde(default)]
     creation_fingerprint: Option<String>,
+    /// The model the creation request resolved to. Separate from `model`,
+    /// which `session.mutate` may change, so a retry is still judged against
+    /// the committed creation. Absent on receipts written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation_model: Option<String>,
     #[serde(default)]
     metadata_revision: u64,
     #[serde(default)]
@@ -1339,6 +1345,19 @@ impl RpcError {
     }
     fn internal(error: impl std::fmt::Display) -> Self {
         Self::new(-32603, "internal_error", error.to_string())
+    }
+    /// A reused request identity whose request changed. The fields are names
+    /// only: a value may be a credential or a private path, and this text is
+    /// both logged and framed to the client.
+    fn conflict(fields: &[String]) -> Self {
+        Self {
+            code: 4001,
+            message: format!(
+                "Creation request identity was reused with different options; changed: {}",
+                fields.join(", ")
+            ),
+            data: json!({"reason":"request_conflict","fields":fields}),
+        }
     }
     fn fenced(reason: &str, message: &str, view: &View) -> Self {
         Self {
@@ -2843,40 +2862,13 @@ impl Shared {
         let fingerprint = creation.to_string();
         // One admission lock covers durable lookup and creation, including reconnect retries.
         let mut creates = self.creates.lock().await;
-        let mut existing = None;
-        if let Some(key) = &key {
-            if let Some((old_fingerprint, id)) = creates.get(key) {
-                if old_fingerprint != &fingerprint {
-                    return Err(RpcError::new(
-                        4001,
-                        "request_conflict",
-                        "Creation request identity was reused with different options",
-                    ));
-                }
-                existing = Some(id.clone());
-            } else {
-                for summary in self.library.sessions(None).map_err(RpcError::internal)? {
-                    // An unreadable file cannot prove a match; the catalog's key still
-                    // fences a duplicate, and the create below then reports the damage.
-                    let Ok(settings) = Settings::read(&summary.directory) else {
-                        continue;
-                    };
-                    if settings.creation_key.as_ref() == Some(key) {
-                        if settings.creation_fingerprint.as_ref() != Some(&fingerprint) {
-                            return Err(RpcError::new(
-                                4001,
-                                "request_conflict",
-                                "Creation request identity was reused with different options",
-                            ));
-                        }
-                        existing = Some(summary.id);
-                        break;
-                    }
-                }
-            }
-        }
-        let id = if let Some(id) = existing {
-            id
+        let replay = match &key {
+            Some(key) => catalog::existing_creation(&creates, &self.library, key, &fingerprint)?,
+            None => None,
+        };
+        let mut resolved_model = None;
+        let id = if let Some(receipt) = &replay {
+            receipt.session.clone()
         } else {
             if !Self::has_session_capacity(&mut *self.sessions.lock().await) {
                 return Err(RpcError::new(
@@ -2886,9 +2878,12 @@ impl Shared {
                 ));
             }
             let model = model.or_else(|| provider.endpoint.as_ref().map(|_| provider.config.model));
+            resolved_model = model.clone();
             let mut prepared = Settings {
                 source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, cols: None, creation_key: key.clone(),
-                creation_fingerprint: Some(fingerprint.clone()), metadata_revision: 0,
+                creation_fingerprint: Some(fingerprint.clone()),
+                creation_model: key.as_ref().and(resolved_model.clone()),
+                metadata_revision: 0,
                 execution_generation: 0, generation_options: options, memory_binding: None, governed_memory: None, shell_policy: None,
             };
             let default_project = if project.is_none() && peer.member.is_none() {
@@ -2909,8 +2904,9 @@ impl Shared {
                 self.library.create_initialized_session_with_workspace(project, Some(title), key.as_deref(), |summary, project_workspace| {
                 if summary.directory.join("gateway.json").exists() {
                     let existing = Settings::read(&summary.directory)?;
-                    ensure!(existing.creation_key == prepared.creation_key && existing.creation_fingerprint == prepared.creation_fingerprint,
-                        "Creation identity was previously used with different options");
+                    if let Some(conflict) = catalog::commit_conflict(&existing, &prepared) {
+                        return Err(anyhow::Error::new(conflict));
+                    }
                 } else {
                     if prepared.accepts_profile_memory() && let Some(memory) = &selected_memory {
                         prepared.memory_binding = memory.binding(summary)?;
@@ -2926,14 +2922,21 @@ impl Shared {
                     prepared.save(&summary.directory)?;
                 }
                 Ok(())
-            }).map_err(RpcError::internal) })?;
+            }).map_err(catalog::creation_error) })?;
             summary.id
         };
         if let Some(key) = key {
+            let receipt = replay.unwrap_or(catalog::CreationReceipt {
+                fingerprint,
+                model: resolved_model,
+                session: id.clone(),
+            });
             if creates.len() >= 1024 {
                 creates.clear();
             }
-            creates.insert(key, (fingerprint, id.clone()));
+            // A replay keeps the evidence it was judged on; only a new creation
+            // records the request that made it.
+            creates.entry(key).or_insert(receipt);
         }
         let session = self.session(&id).await?;
         // Keep registry membership through the first subscription. A concurrent
@@ -3031,6 +3034,7 @@ impl Shared {
             let mut settings = lock(&source.settings).clone();
             settings.creation_key = None;
             settings.creation_fingerprint = None;
+            settings.creation_model = None;
             settings.memory_binding = None;
             settings.governed_memory = None;
             settings.metadata_revision = 0;

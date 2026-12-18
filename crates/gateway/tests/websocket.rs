@@ -2185,6 +2185,92 @@ async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history()
 }
 
 #[tokio::test]
+async fn a_create_retry_names_changed_fields_and_keeps_equivalent_retries_idempotent() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut first = Client::native(&gateway).await;
+    let mut second = Client::native(&gateway).await;
+    let create = json!({
+        "request_id":"create-named-fields","source":"gui","title":"Named fields",
+        "cwd":workspace.path(),"model":"fixture-model"
+    });
+
+    // Two concurrent retries of one request return the same session.
+    let (a, b) = tokio::join!(
+        first.ok("session.create", create.clone()),
+        second.ok("session.create", create.clone())
+    );
+    let sid = a["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(b["session_id"], sid);
+
+    // An equivalent retry (a provider alias, explicit generation defaults) is the same request.
+    assert_eq!(
+        first
+            .ok(
+                "session.create",
+                json!({
+                    "request_id":"create-named-fields","source":"gui","title":"Named fields",
+                    "cwd":workspace.path(),"model":"fixture-model",
+                    "provider":"current","generation_options":{}
+                })
+            )
+            .await["session_id"],
+        sid
+    );
+
+    // A changed request keeps request_conflict and names the changed fields, sorted, without values.
+    let refused = first
+        .call(
+            "session.create",
+            json!({
+                "request_id":"create-named-fields","source":"gui","title":"Other title",
+                "cwd":workspace.path(),"model":"other-model"
+            }),
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], 4001);
+    assert_eq!(refused["error"]["data"]["reason"], "request_conflict");
+    assert_eq!(refused["error"]["data"]["fields"], json!(["model", "title"]));
+    let reported = refused.to_string();
+    assert!(
+        reported.contains("changed: model, title"),
+        "the detail lists names in order: {reported}"
+    );
+    assert!(!reported.contains("other-model") && !reported.contains("Other title"));
+
+    first.socket.close(None).await.unwrap();
+    second.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+
+    // The restored fingerprint refuses the same way after an owner restart.
+    let gateway = provider.gateway(&root).await;
+    let mut restored = Client::native(&gateway).await;
+    assert_eq!(
+        restored.ok("session.create", create).await["session_id"],
+        sid
+    );
+    let refused = restored
+        .call(
+            "session.create",
+            json!({
+                "request_id":"create-named-fields","source":"gui","title":"Named fields",
+                "cwd":workspace.path(),"model":"other-model",
+                "generation_options":{"reasoning_effort":"high"}
+            }),
+        )
+        .await;
+    assert_eq!(refused["error"]["data"]["reason"], "request_conflict");
+    assert_eq!(
+        refused["error"]["data"]["fields"],
+        json!(["generation_options", "model"])
+    );
+    restored.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn legacy_stream_offsets_busy_and_native_interrupt_are_real_transport_operations() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
