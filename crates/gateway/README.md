@@ -145,6 +145,18 @@ To remove the saved credential, run `mercury-gateway admin --data-dir "$home" --
 
 Saving and disconnecting require a local owner. Use `--data-dir` or `--profile` to select it when `MERCURY_GATEWAY_URL` is set. Remote connections can check status.
 
+### Install and update a profile distribution
+
+`profile install` and `profile update` work on the profile store before any gateway starts, so they need no running owner. `profile show` prints the distribution a profile came from.
+
+```sh
+mercury-gateway profile install github.com/acme/research-bot --name research
+mercury-gateway profile update research --json
+mercury-gateway profile show research
+```
+
+Install accepts a git URL (`github.com/owner/repo`, `https://`, `git@`, `ssh://`, `file://`) or a directory whose root holds `distribution.yaml`, and `--name` installs the same distribution under a second profile. Update re-stages the source the profile recorded and refreshes only the distribution-owned paths: the profile keeps its settings, skills, sessions, memories and credential stores, and `config.yaml` is kept unless `--force-config` is given. `--data-dir PATH` selects a store other than the current profile, and `--json` prints the report or the manifest. The ownership table is in the [library reference](../library/README.md#install-a-profile-distribution).
+
 ## Connect
 
 Native clients first send authenticated `POST /api/auth/ws-ticket`, using either `Authorization: Bearer <gateway token>` or `X-Hermes-Session-Token: <gateway token>`. The reply is `{"ticket":"…","ttl_seconds":30}` with `Cache-Control: no-store`.

@@ -3,6 +3,7 @@ mod chat;
 mod client;
 mod operator;
 mod skills;
+mod profile;
 mod telegram;
 mod password;
 
@@ -78,6 +79,10 @@ fn help(language: Language) -> String {
         "mercury-gateway gateway skills --help",
         language.select(" for managed skill reviews.", "", ""),
         "\n",
+        language.select("Use ", "配置发行版：", "設定發行版："),
+        "mercury-gateway profile --help",
+        language.select(" for profile distributions.", "", ""),
+        "\n",
         language.select("Use ", "无界面 Telegram：", "無介面 Telegram："),
         "mercury-gateway gateway telegram --help",
         language.select(" for headless Telegram.", "", ""),
@@ -132,6 +137,10 @@ pub async fn serve(
     if args.peek().is_some_and(|argument| argument == "skills") {
         args.next();
         return skills::run(args).await;
+    }
+    if args.peek().is_some_and(|argument| argument == "profile") {
+        args.next();
+        return profile::run(args).await;
     }
     if args.peek().is_some_and(|argument| argument == "telegram") {
         args.next();
