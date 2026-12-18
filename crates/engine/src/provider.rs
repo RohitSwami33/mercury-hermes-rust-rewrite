@@ -34,6 +34,7 @@ const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
 mod audio;
 mod checkpoints;
 pub(crate) use checkpoints::RefitRequired;
+mod missing_model;
 mod inference;
 mod dialing;
 pub(crate) use responses_reasoning::clear_replay;
@@ -1137,6 +1138,7 @@ enum FailureKind {
     Quota,
     Transient,
     Rejection,
+    ModelNotFound,
     Overflow,
     Permanent,
 }
@@ -1182,7 +1184,7 @@ pub(crate) fn can_fallback(error: &anyhow::Error) -> bool {
     // a provider failure for display, but switching inference models cannot fix discovery.
     error.downcast_ref::<crate::models::CatalogFailure>().is_none()
         && error.downcast_ref::<ProviderFailure>().is_some_and(|failure| !failure.committed &&
-            matches!(failure.kind, FailureKind::Authentication | FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient))
+            matches!(failure.kind, FailureKind::Authentication | FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient | FailureKind::ModelNotFound))
 }
 
 pub(crate) fn retry_until(error: &anyhow::Error) -> Option<Instant> {
@@ -1243,6 +1245,11 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
         return RateLimit;
     }
     let normalized = message.to_ascii_lowercase();
+    // A missing model is actionable: the turn belongs on another route, not a retry. Only the
+    // statuses whose tail carries model-not-found wording reach this rule.
+    if matches!(status, None | Some(400 | 404)) && missing_model::names_missing_model(&normalized) {
+        return ModelNotFound;
+    }
     if authenticated && matches!(status, None | Some(400 | 403))
         && (has_code(&["authentication_error", "invalid_token", "invalid_api_key", "expired_token", "token_expired",
             "invalid_access_token", "expired_access_token", "token_revoked"])
@@ -2120,7 +2127,7 @@ impl Provider {
             return false;
         };
         failure.status == Some(reqwest::StatusCode::BAD_REQUEST)
-            && failure.kind == FailureKind::Rejection
+            && matches!(failure.kind, FailureKind::Rejection | FailureKind::ModelNotFound)
     }
 
     /// Re-read the public catalog for the selected model and derive its native protocol. A `400
