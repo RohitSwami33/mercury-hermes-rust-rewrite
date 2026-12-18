@@ -534,6 +534,15 @@ fn remote_confirm_delete(app:&mut Mercury)->Task<Message> {
     if !key.owns(active_profile(app).as_deref()) {app.bots.error=Some(crate::tr_format!("That group belongs to another profile. Switch to it before deleting.", "该群聊属于其他配置文件。删除前请切换到该配置文件。", "該群組屬於其他設定檔。刪除前請切換到該設定檔。"));return Task::none();}
     remote_write(app,"groups.delete",json!({"group_id":key.id}),true,key.id)
 }
+/// Apply a landed roster write: close the form, announce a scope the Teams administrator must
+/// register when the write created the group, close a roster the delete removed, and refresh.
+fn remote_saved(app:&mut Mercury,deleted:bool,id:String,value:&Value)->Task<Message> {
+    let created=!deleted && app.bots.remote_editing.is_none();
+    app.bots.group_form=None;app.bots.remote_editing=None;app.bots.remote_deleting=None;app.bots.error=None;app.screen=Screen::Chat;
+    if created && value["group"]["scope_id"].is_string() {app.note(tr("Group created. An administrator must register its scope and grant access in Teams."));}
+    if deleted && matches!(&app.chat.roster_audience,Some(mercury_library::RosterAudience::Group{group_id}) if *group_id==id) {app.close_deleted_roster();}
+    remote_refresh(app)
+}
 pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
     match action {
         Action::Roster(on)=>{
@@ -578,13 +587,7 @@ pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
         Action::RemoteSaved(key,epoch,serial,deleted,id,result) if remote_current(app,&key,epoch) && app.bots.remote_write==serial=>{
             app.bots.remote_busy=false;
             match result {
-                Ok(value)=>{
-                    let created=!deleted && app.bots.remote_editing.is_none();
-                    app.bots.group_form=None;app.bots.remote_editing=None;app.bots.remote_deleting=None;app.bots.error=None;app.screen=Screen::Chat;
-                    if created && value["group"]["scope_id"].is_string() {app.note(tr("Group created. An administrator must register its scope and grant access in Teams."));}
-                    if deleted && matches!(&app.chat.roster_audience,Some(mercury_library::RosterAudience::Group{group_id}) if *group_id==id) {app.close_deleted_roster();}
-                    return remote_refresh(app);
-                }
+                Ok(value)=>return remote_saved(app,deleted,id,&value),
                 Err(error)=>app.bots.error=Some(error),
             }
         }
@@ -744,6 +747,7 @@ pub(super) fn sidebar(app: &Mercury) -> Element<'_, Message> {
         }
     }
     if !state.groups.is_empty() {
+        let dark = app.dark;
         list = list.push(container(text(tr("GROUP CHATS")).size(11).font(ui::medium()).color(p.ink(0.55))).padding(iced::Padding { top: 12.0, right: 4.0, bottom: 4.0, left: 8.0 }));
         let open = app.current.as_ref().and_then(|c| c.bot.clone());
         for group in &state.groups {
@@ -751,11 +755,18 @@ pub(super) fn sidebar(app: &Mercury) -> Element<'_, Message> {
             let names: Vec<String> = group.members.iter().map(|m| state.bots.iter().find(|b| &b.name == m).map_or(m.clone(), |b| b.display_name.clone())).collect();
             let row_content = row![ui::icon("organization", 14, p.muted), column![text(group.name.clone()).size(13), text(clip(&names.join(", "), 30)).size(11).color(p.muted)].spacing(1)].spacing(9).align_y(Alignment::Center);
             let button = button(row_content).padding([5, 8]).width(Fill).on_press(Message::Bot(Action::OpenGroup(group.id.clone(), None)))
-                .style(move |t, s| { let mut style = ui::quiet_button(t, s); if selected { style.background = Some(Color { a: 0.08, ..p.accent }.into()); } style });
+                .style(move |t, s| group_row_style(dark, selected, t, s));
             list = list.push(iced::widget::mouse_area(button).on_right_press(Message::Bot(Action::DeleteGroup(group.id.clone(), None))));
         }
     }
     col.push(scrollable(container(list).padding([0, 6])).height(Fill)).into()
+}
+
+/// A local group row: the selected row carries the accent at 8% alpha over the quiet button.
+fn group_row_style(dark: bool, selected: bool, theme: &iced::Theme, status: button::Status) -> button::Style {
+    let mut style = ui::quiet_button(theme, status);
+    if selected { style.background = Some(Color { a: 0.08, ..ui::palette(dark).accent }.into()); }
+    style
 }
 
 fn clip(value: &str, max: usize) -> String {
@@ -1279,5 +1290,170 @@ mod host_tests {
             assert!(app.bots.error.is_some(), "the open names no owner to address");
             assert_eq!(app.bots.remote_open, serial, "a refused open does not move the serial");
         });
+    }
+
+    /// The refusal names the profile the window serves and the row it cannot reach, for a row with
+    /// an owner and for a row listed without one.
+    #[test]
+    fn an_open_refusal_names_the_served_profile_and_the_row() {
+        assert_eq!(open_refusal(Some("studio"), Some("worker")), "This window serves worker. Open studio's window to reach its group.");
+        assert_eq!(open_refusal(Some("studio"), None), "This window serves default. Open studio's window to reach its group.");
+        assert_eq!(open_refusal(None, Some("worker")), "This window serves worker. That group is listed without a profile, so it opens only from its own profile's window.");
+        assert_eq!(open_refusal(None, None), "This window serves default. That group is listed without a profile, so it opens only from its own profile's window.");
+    }
+
+    /// The remote group form takes a member on check and drops it on uncheck, one press at a time.
+    #[test]
+    fn the_remote_group_form_adds_and_removes_members() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let _ = update_remote(&mut app, Action::GroupMember("b1".into(), true));
+            assert!(app.bots.group_form.is_none(), "a press with no form open is ignored");
+            let _ = update_remote(&mut app, Action::NewGroup);
+            for id in ["b1", "b2"] {
+                let _ = update_remote(&mut app, Action::GroupMember(id.into(), true));
+            }
+            assert_eq!(app.bots.group_form.as_ref().unwrap().1.len(), 2, "both checked members are added");
+            let _ = update_remote(&mut app, Action::GroupMember("b1".into(), false));
+            let members = app.bots.group_form.as_ref().unwrap().1.clone();
+            assert!(!members.contains("b1") && members.contains("b2"), "only the unchecked member is dropped: {members:?}");
+        });
+    }
+
+    /// Leaving the roster closes the form, clears the busy flag and moves the write serial, so the
+    /// write it left in flight can no longer land.
+    #[test]
+    fn leaving_the_remote_roster_closes_the_form_and_invalidates_the_pending_write() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let key = remote_app(&mut app);
+            app.bots.roster = true; app.bots.menu = true;
+            app.bots.group_form = Some(("Team".into(), Default::default()));
+            app.bots.remote_editing = Some(GroupKey { id: "g1".into(), profile: None });
+            app.bots.remote_deleting = Some(GroupKey { id: "g1".into(), profile: None });
+            app.bots.remote_busy = true; app.bots.remote_write = 5; app.bots.remote_open = 3;
+            app.screen = Screen::Bots;
+            let _ = update_remote(&mut app, Action::Roster(false));
+            assert!(!app.bots.roster && !app.bots.menu, "the roster is left");
+            assert!(app.bots.group_form.is_none() && app.bots.remote_editing.is_none() && app.bots.remote_deleting.is_none(), "the form is closed");
+            assert!(!app.bots.remote_busy, "the busy flag is cleared");
+            assert_eq!(app.screen, Screen::Chat, "the panel closes");
+            assert_eq!(app.bots.remote_write, 6, "the pending write serial moves");
+            assert_eq!(app.bots.remote_open, 4, "the pending open serial moves");
+            assert_eq!(app.bots.remote_revision, 3, "leaving does not re-list");
+            let _ = update_remote(&mut app, Action::RemoteSaved(key, 7, 5, false, "g1".into(), Ok(json!({"group":{"scope_id":"s1"}}))));
+            assert_eq!(app.bots.remote_revision, 3, "the write left in flight no longer lands");
+            assert!(app.banner.is_none(), "and it announces nothing");
+        });
+    }
+
+    /// Leaving the roster during a turn that is scoped to it is refused, so the form stays open.
+    #[test]
+    fn leaving_the_roster_during_a_turn_keeps_the_remote_form() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let _ = remote_app(&mut app);
+            app.running = true; app.bots.roster = true;
+            app.bots.group_form = Some(("Team".into(), Default::default()));
+            app.chat.roster_audience = Some(mercury_library::RosterAudience::Group { group_id: "g1".into() });
+            let _ = update_remote(&mut app, Action::Roster(false));
+            assert!(app.bots.roster && app.bots.group_form.is_some(), "the roster and its form stay open");
+            assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()), Some("Wait for the current turn before changing scope."), "the refusal explains itself");
+            app.banner = None;
+            app.bots.roster = false;
+            let _ = update_remote(&mut app, Action::Roster(true));
+            assert!(app.bots.roster, "entering the roster is not the change the turn forbids");
+            assert!(app.banner.is_none(), "and it says nothing");
+        });
+    }
+
+    /// Cancelling closes the form, clears the busy flag and moves the write serial, so the write it
+    /// abandoned can no longer land.
+    #[test]
+    fn cancelling_the_remote_form_invalidates_the_pending_write() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let key = remote_app(&mut app);
+            app.bots.group_form = Some(("Team".into(), Default::default()));
+            app.bots.remote_editing = Some(GroupKey { id: "g1".into(), profile: None });
+            app.bots.remote_deleting = Some(GroupKey { id: "g1".into(), profile: None });
+            app.bots.remote_busy = true; app.bots.remote_write = 5; app.bots.error = Some("kept".into());
+            app.screen = Screen::Bots;
+            let _ = update_remote(&mut app, Action::Cancel);
+            assert!(app.bots.group_form.is_none() && app.bots.remote_editing.is_none() && app.bots.remote_deleting.is_none(), "the form is closed");
+            assert!(!app.bots.remote_busy && app.bots.error.is_none(), "the busy flag and the error clear");
+            assert_eq!(app.screen, Screen::Chat, "the panel closes");
+            assert_eq!(app.bots.remote_write, 6, "the pending write serial moves");
+            let _ = update_remote(&mut app, Action::RemoteSaved(key, 7, 5, false, "g1".into(), Ok(json!({"group":{"scope_id":"s1"}}))));
+            assert_eq!(app.bots.remote_revision, 3, "the abandoned write no longer lands");
+            assert!(app.banner.is_none(), "and it announces nothing");
+        });
+    }
+
+    /// A landed write announces the Teams setup only for a create the gateway scoped, and closes a
+    /// roster only when the delete removed that roster.
+    #[test]
+    fn a_landed_roster_write_announces_only_a_created_scope() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let _ = remote_app(&mut app);
+            let notice = "Group created. An administrator must register its scope and grant access in Teams.";
+            let scoped = json!({"group":{"scope_id":"scope-1"}});
+            let unscoped = json!({"group":{"name":"Team"}});
+            let announced = |app: &Mercury| app.banner.as_ref().map(|banner| banner.text.clone());
+            let _ = remote_saved(&mut app, false, "g1".into(), &scoped);
+            assert_eq!(announced(&app), Some(notice.to_owned()), "a create with a scope announces the Teams step");
+            assert_eq!(app.bots.remote_revision, 4, "a landed write re-lists the roster");
+            for (label, deleted, editing, value) in [
+                ("a create without a scope", false, false, &unscoped),
+                ("an edit", false, true, &scoped),
+                ("a delete", true, false, &scoped),
+            ] {
+                app.banner = None;
+                app.bots.remote_editing = editing.then(|| GroupKey { id: "g1".into(), profile: None });
+                let _ = remote_saved(&mut app, deleted, "g1".into(), value);
+                assert_eq!(announced(&app), None, "{label} announces nothing");
+                assert!(app.bots.remote_editing.is_none(), "{label} closes the form");
+            }
+            app.chat.roster_audience = Some(mercury_library::RosterAudience::Group { group_id: "g1".into() });
+            let _ = remote_saved(&mut app, false, "g1".into(), &unscoped);
+            assert!(app.chat.roster_audience.is_some(), "a create keeps the open roster");
+            let _ = remote_saved(&mut app, true, "g2".into(), &unscoped);
+            assert!(app.chat.roster_audience.is_some(), "deleting another group keeps it");
+            let _ = remote_saved(&mut app, true, "g1".into(), &unscoped);
+            assert!(app.chat.roster_audience.is_none(), "deleting the open roster closes it");
+        });
+    }
+
+    /// A roster write reply refreshes only when it names this route and the write in flight; an
+    /// older generation, another route or an older serial changes nothing.
+    #[test]
+    fn a_stale_roster_write_reply_refreshes_only_for_this_route_and_serial() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let key = remote_app(&mut app);
+            app.bots.remote_write = 5; app.bots.remote_busy = true;
+            let _ = update_remote(&mut app, Action::RemoteSaved(key.clone(), 8, 5, false, "g1".into(), Ok(json!({}))));
+            assert!(!app.bots.remote_busy, "the reply to the write in flight clears the busy flag");
+            assert_eq!(app.bots.remote_revision, 4, "and re-lists the roster");
+            for (label, reply, serial) in [("another route", "other".to_owned(), 5), ("an older serial", key.clone(), 4)] {
+                app.bots.remote_busy = true; app.bots.remote_revision = 3; app.bots.remote_write = 5;
+                let _ = update_remote(&mut app, Action::RemoteSaved(reply, 7, serial, false, "g1".into(), Ok(json!({}))));
+                assert!(app.bots.remote_busy, "{label} leaves the pending write alone");
+                assert_eq!(app.bots.remote_revision, 3, "{label} does not re-list");
+                assert_eq!(app.bots.remote_write, 5, "{label} keeps the write serial");
+            }
+        });
+    }
+
+    /// The selected local group row carries the accent at 8% alpha over the quiet button.
+    #[test]
+    fn the_selected_local_group_row_is_tinted_at_eight_percent() {
+        let theme = iced::Theme::Dark;
+        let selected = group_row_style(false, true, &theme, button::Status::Active);
+        let Some(iced::Background::Color(tint)) = selected.background else { panic!("a selected row is tinted") };
+        assert_eq!(tint.a, 0.08, "the tint is the accent at 8% alpha");
+        assert_eq!(tint.r, ui::palette(false).accent.r, "the tint is the theme's accent");
+        assert!(group_row_style(false, false, &theme, button::Status::Active).background.is_none(), "an unselected row keeps the quiet button");
     }
 }
