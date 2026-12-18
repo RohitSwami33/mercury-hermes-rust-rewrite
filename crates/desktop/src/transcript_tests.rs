@@ -191,3 +191,130 @@ fn oversized_turns_remain_whole_and_each_page_makes_progress() {
     }
     assert!(chat_scroll::adjacent(&history.turns, page, Direction::Earlier).is_none());
 }
+
+#[test]
+fn page_budgets_include_the_exact_byte_and_entry_limits() {
+    let mut history = conversation(2);
+    let turns = &mut history.turns;
+    for turn in turns.iter_mut() {
+        turn.prompt.clear();
+        turn.entries.clear();
+    }
+    turns[0].prompt = "界".repeat(8192);
+    assert_eq!(chat_scroll::latest(turns), 0..2);
+    turns[1].prompt.push('x');
+    assert_eq!(chat_scroll::latest(turns), 1..2);
+    turns[0].prompt.clear();
+    let entry = Entry::User { text: "x".into() };
+    turns[0].entries = vec![entry.clone(); 63];
+    turns[1].entries.push(entry.clone());
+    assert_eq!(chat_scroll::latest(turns), 0..2);
+    turns[1].entries.push(entry);
+    assert_eq!(chat_scroll::latest(turns), 1..2);
+}
+
+#[test]
+fn page_controls_reflect_both_ends_and_render_the_correct_reply() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let mut history = conversation(25);
+        history.turns[18].entries = vec![Entry::Assistant {
+            text: String::new(),
+            calls: vec![],
+            continuation: None,
+        }];
+        app.accept_snapshot(history);
+        let latest = element_texts(app.transcript(false));
+        assert!(latest.iter().any(|s| s == "Show earlier messages"));
+        assert!(
+            !latest
+                .iter()
+                .any(|s| s == "Show newer messages" || s == "Jump to latest")
+        );
+        assert_eq!(
+            latest.iter().filter(|s| *s == "No text response.").count(),
+            1
+        );
+
+        // The same prompt should occupy more height when its reply includes
+        // several Markdown paragraphs. A page-relative lookup must render it.
+        let gap = |app: &Mercury| {
+            let rows = crate::interaction_tests::element_text_layout(app.transcript(false));
+            let y = |name: &str| rows.iter().find(|(s, _)| s == name).unwrap().1.y;
+            y("Question 18") - y("Question 17")
+        };
+        let with_reply = gap(&app);
+        let mut shorter = app.history.clone();
+        shorter.turns[18].status = Status::Running;
+        app.accept_snapshot(shorter.clone());
+        let live = element_texts(app.transcript(false));
+        assert!(live.iter().any(|s| s == "Thinking…"));
+        assert!(!live.iter().any(|s| s == "No text response."));
+        shorter.turns[17].entries = shorter.turns[18].entries.clone();
+        app.accept_snapshot(shorter);
+        assert!(gap(&app) < with_reply);
+
+        for _ in 0..2 {
+            let _ = app.show_page(app.run_id, Direction::Earlier);
+        }
+        let middle = element_texts(app.transcript(false));
+        for label in [
+            "Show earlier messages",
+            "Show newer messages",
+            "Jump to latest",
+        ] {
+            assert!(middle.iter().any(|s| s == label), "{label}");
+        }
+        let _ = app.show_page(app.run_id, Direction::Earlier);
+        let first = element_texts(app.transcript(true));
+        assert!(!first.iter().any(|s| s == "Show earlier messages"));
+        assert!(first.iter().any(|s| s == "Show newer messages"));
+        assert!(first.iter().any(|s| s == "Jump to latest"));
+    });
+}
+
+#[test]
+fn reading_at_the_tail_survives_refresh_and_ignores_inactive_scroll_events() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.accept_snapshot(conversation(17));
+        let _ = app.show_page(app.run_id, Direction::Earlier);
+        assert_eq!(app.visible_turns(), 1..17);
+        let anchor = app.chat_anchor.unwrap().turn;
+        app.accept_snapshot(app.history.clone());
+        assert_eq!(app.visible_turns(), 1..17);
+        assert_eq!(app.chat_anchor.unwrap().turn, anchor);
+        assert!(!app.follow_stream);
+        let hud = app.hud_transcript_active();
+        app.chat_scroll = Some(widget::scrollable::AbsoluteOffset { x: 0.0, y: 32.0 });
+        app.pending_scroll_restore = true;
+        let _ = app.scrolled(hud, true, Default::default());
+        assert!(!app.follow_stream);
+        assert_eq!(app.chat_scroll.unwrap().y, 32.0);
+        app.pending_scroll_restore = false;
+        let _ = app.scrolled(!hud, true, Default::default());
+        assert!(!app.follow_stream);
+        assert_eq!(app.chat_scroll.unwrap().y, 32.0);
+        let _ = app.scrolled(hud, true, Default::default());
+        assert!(app.follow_stream && app.chat_anchor.is_none());
+    });
+}
+
+#[test]
+fn live_jump_arrow_is_only_shown_while_reading_away_from_a_running_reply() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.accept_snapshot(conversation(2));
+        for (running, following, expected) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+            (false, true, false),
+        ] {
+            app.running = running;
+            app.follow_stream = following;
+            let labels = element_texts(app.chat());
+            assert_eq!(labels.iter().any(|s| s == "\u{ea9a}"), expected);
+        }
+    });
+}
