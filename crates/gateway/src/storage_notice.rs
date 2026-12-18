@@ -67,7 +67,12 @@ pub(super) fn cause(error: &anyhow::Error) -> Cause {
     if text.contains("is locked") {
         return Cause::Locked;
     }
-    if text.contains("no space") || (text.contains("disk") && text.contains("full")) {
+    if text.contains("no space")
+        || (text.contains("disk") && text.contains("full"))
+        || text.contains("sqlite_full")
+        || text.contains("disk quota exceeded")
+        || text.contains("edquot")
+    {
         return Cause::DiskFull;
     }
     if text.contains("readonly") || text.contains("read-only") || text.contains("permission denied") {
@@ -168,6 +173,9 @@ mod tests {
         assert_eq!(text("database or disk is full"), Cause::DiskFull);
         assert_eq!(text("no space left on device"), Cause::DiskFull);
         assert_eq!(text("disk full"), Cause::DiskFull);
+        assert_eq!(text("SQLITE_FULL: database or disk is full"), Cause::DiskFull);
+        assert_eq!(text("Disk quota exceeded"), Cause::DiskFull);
+        assert_eq!(text("edquot: write failed"), Cause::DiskFull);
         assert_eq!(text("a buffer is full"), Cause::Unavailable);
         assert_eq!(text("attempt to write a readonly database"), Cause::ReadOnly);
         assert_eq!(text("read-only file system"), Cause::ReadOnly);
