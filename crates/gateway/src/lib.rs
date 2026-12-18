@@ -4072,13 +4072,8 @@ impl Shared {
                 self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
             }
         }
-        // Publish the held answer once, unless the turn was an intentional silence.
-        let visible = history.turns.get(initial_count)
-            .map(mercury_engine::cron::assistant_output).unwrap_or_default();
-        if let Some(held) = stream.hold.finish(&visible) {
-            self.emit(&session, "message.delta", json!({"text":held,"turn_id":stream.id,
-                "segment":stream.segment,"offset":stream.offset,"unstreamed":true}));
-        }
+        // Publish the held answer once, unless it was an intentional silence.
+        self.settle_finish(&session, &mut stream);
         if restricted {
             let turn = history.turns.get(initial_count).cloned();
             history = prior.clone();
@@ -4106,23 +4101,7 @@ impl Shared {
         };
         // A routine's intentional silence stays in the transcript and the receipt, but it is
         // not a reply a viewer or a replay may receive.
-        let quiet = status == "complete"
-            && stream.silence_eligible
-            && history.turns.get(initial_count).is_some_and(mercury_engine::cron::quiet_turn);
-        let text = if quiet {
-            String::new()
-        } else {
-            history
-                .turns
-                .get(initial_count)
-                .and_then(|turn| {
-                    turn.entries.iter().rev().find_map(|entry| match entry {
-                        Entry::Assistant { text, .. } => Some(text.clone()),
-                        _ => None,
-                    })
-                })
-                .unwrap_or_default()
-        };
+        let (text, quiet) = settled_reply(&stream, history.turns.get(initial_count), status);
         let verdict = if status == "complete" && let Some(config) = &judge_config {
             tokio::select! {
                 biased;
@@ -4139,9 +4118,7 @@ impl Shared {
         };
         let mut payload =
             json!({"text":text,"status":status,"error":error,"partial":status!="complete"});
-        if quiet {
-            payload["silenced"] = json!(true);
-        }
+        mark_silenced(&mut payload, quiet);
         if !restricted && let Some(route) = effective_route {
             payload["route"] = json!(route);
         }
@@ -4339,6 +4316,54 @@ impl Shared {
         true
     }
 
+    /// One streamed chunk: the durable transcript takes it at once, the viewer only
+    /// after the silence hold releases it.
+    fn stream_text(&self, session: &LiveSession, stream: &mut TurnStream, text: String) {
+        let id = lock(&session.summary).id.clone();
+        let mut view = lock(&session.view);
+        // A resume at this sequence must include the text that the peer will skip on replay.
+        if let Some(Entry::Assistant { text: partial, .. }) = view.history.turns.last_mut().and_then(|turn| turn.entries.last_mut()) {
+            partial.push_str(&text);
+        }
+        if let Some(text) = stream.hold.chunk(&text) {
+            self.emit_locked(session, &id, &mut view, "message.delta", json!({"text":text,"turn_id":stream.id,"segment":stream.segment,"offset":stream.offset}));
+            stream.offset += text.encode_utf16().count();
+        }
+    }
+
+    /// Publish held text as one unstreamed delta, keeping the segment offset consistent.
+    fn publish_held(&self, session: &LiveSession, stream: &mut TurnStream, text: String) {
+        self.emit(session, "message.delta", json!({"text":text,"turn_id":stream.id,
+            "segment":stream.segment,"offset":stream.offset,"unstreamed":true}));
+        stream.offset += text.encode_utf16().count();
+    }
+
+    /// The turn ended: publish what the hold still owns unless it was silence.
+    fn settle_finish(&self, session: &LiveSession, stream: &mut TurnStream) {
+        if let Some(held) = stream.hold.finish() {
+            self.publish_held(session, stream, held);
+        }
+    }
+
+    /// A snapshot is the authoritative text of the turn, including replies a non-streaming
+    /// provider never sent as chunks. A tool call ends the reply: publish its narration now
+    /// and keep holding the next one.
+    fn settle_snapshot(&self, session: &LiveSession, stream: &mut TurnStream, turn: Option<&mercury_engine::Turn>) {
+        if !stream.hold.holding() {
+            return;
+        }
+        let Some(last) = turn.and_then(|turn| turn.entries.last()) else { return };
+        match last {
+            Entry::Tool { .. } => {
+                if let Some(held) = stream.hold.before_tool() {
+                    self.publish_held(session, stream, held);
+                }
+            }
+            Entry::Assistant { text, .. } => stream.hold.reconcile(text),
+            Entry::User { .. } => {}
+        }
+    }
+
     fn handle_worker_event(
         self: &Arc<Self>,
         session: &Arc<LiveSession>,
@@ -4392,29 +4417,15 @@ impl Shared {
                 self.emit_locked(session, &id, &mut view, "clarify.request", payload);
             }
             Event::Correction { text } => {
-                // A steer closes a held reply. Publish a real answer once - it never streamed -
-                // and keep an intentional marker quiet. The rest of the turn is interactive.
+                // A steer closes a held reply: publish a real answer once, keep a marker quiet.
                 if let Some(held) = stream.hold.boundary() {
-                    self.emit(session, "message.delta", json!({"text":held,"turn_id":stream.id,
-                        "segment":stream.segment,"offset":stream.offset,"unstreamed":true}));
-                    stream.offset += held.encode_utf16().count();
+                    self.publish_held(session, stream, held);
                 }
                 self.emit(session,"message.correction",json!({"text":text,"turn_id":stream.id,"segment":stream.segment}));
                 stream.segment += 1;
                 stream.offset = 0;
             }
-            Event::Text(text) => {
-                let id = lock(&session.summary).id.clone();
-                let mut view = lock(&session.view);
-                // A resume at this sequence must include the text that the peer will skip on replay.
-                if let Some(Entry::Assistant { text: partial, .. }) = view.history.turns.last_mut().and_then(|turn| turn.entries.last_mut()) {
-                    partial.push_str(&text);
-                }
-                if let Some(text) = stream.hold.chunk(&text) {
-                    self.emit_locked(session, &id, &mut view, "message.delta", json!({"text":text,"turn_id":stream.id,"segment":stream.segment,"offset":stream.offset}));
-                    stream.offset += text.encode_utf16().count();
-                }
-            }
+            Event::Text(text) => self.stream_text(session, stream, text),
             Event::Snapshot(history) => {
                 if let Some(turn) = history.turns.last() {
                     for (index, entry) in turn.entries.iter().enumerate() {
@@ -4451,13 +4462,7 @@ impl Shared {
                         }
                     }
                 }
-                // A snapshot carries the authoritative text of this turn, including
-                // replies a non-streaming provider never sent as chunks.
-                if stream.hold.holding()
-                    && let Some(turn) = history.turns.last()
-                {
-                    stream.hold.reconcile(mercury_engine::cron::replies(turn));
-                }
+                self.settle_snapshot(session, stream, history.turns.last());
                 lock(&session.view).history = history;
             }
             Event::Approval { call, answer } => {
@@ -4669,6 +4674,33 @@ fn read_history(dir: &Path) -> Result<History> {
 }
 fn transcript_turn_id(sid: &str, turn_index: usize, receipt: Option<&Receipt>) -> String {
     receipt.map(|receipt| receipt.id.clone()).unwrap_or_else(|| format!("{sid}-turn-{turn_index}"))
+}
+
+/// The reply text a viewer may receive and whether the turn was an intentional silence.
+/// Silence is a turn-level verdict: only the final non-empty reply decides it.
+fn settled_reply(stream: &TurnStream, turn: Option<&mercury_engine::Turn>, status: &str) -> (String, bool) {
+    let quiet = status == "complete"
+        && stream.silence_eligible
+        && turn.is_some_and(mercury_engine::cron::quiet_turn);
+    let text = if quiet {
+        String::new()
+    } else {
+        turn.and_then(|turn| {
+            turn.entries.iter().rev().find_map(|entry| match entry {
+                Entry::Assistant { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default()
+    };
+    (text, quiet)
+}
+
+/// A silenced completion is not a reply to announce or replay.
+fn mark_silenced(payload: &mut Value, quiet: bool) {
+    if quiet {
+        payload["silenced"] = json!(true);
+    }
 }
 
 // The transcript emits one prompt row per turn and one row per entry.

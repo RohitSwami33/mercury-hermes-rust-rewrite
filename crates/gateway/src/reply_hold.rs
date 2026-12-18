@@ -41,12 +41,22 @@ impl ReplyHold {
         None
     }
 
-    /// The stored turn supersedes the chunks seen so far (a snapshot carries the
+    /// The stored reply supersedes the chunks seen so far (a snapshot carries the
     /// authoritative text, including replies a non-streaming provider never chunked).
-    pub(super) fn reconcile(&mut self, replies: String) {
+    pub(super) fn reconcile(&mut self, reply: &str) {
         if self.holding() {
-            self.text = replies;
+            self.text = reply.to_owned();
         }
+    }
+
+    /// A tool call ended the reply before the turn did: publish real narration now and
+    /// keep holding the next reply. A marker before a tool call is not a final answer.
+    pub(super) fn before_tool(&mut self) -> Option<String> {
+        if !self.holding() {
+            return None;
+        }
+        let text = std::mem::take(&mut self.text);
+        (!text.trim().is_empty() && !is_quiet_reply(&text)).then_some(text)
     }
 
     /// A steer closes the reply. Publish it unless it was an intentional silence, and
@@ -60,14 +70,14 @@ impl ReplyHold {
         (!text.trim().is_empty() && !is_quiet_reply(&text)).then_some(text)
     }
 
-    /// The turn ended: publish the final visible answer once, unless it was silence.
-    pub(super) fn finish(&mut self, visible: &str) -> Option<String> {
+    /// The turn ended: publish the final reply once, unless it was silence.
+    pub(super) fn finish(&mut self) -> Option<String> {
         if !self.holding() {
             return None;
         }
         self.released = true;
-        self.text.clear();
-        (!visible.is_empty()).then(|| visible.to_owned())
+        let text = std::mem::take(&mut self.text);
+        (!text.trim().is_empty() && !is_quiet_reply(&text)).then_some(text)
     }
 }
 
@@ -101,7 +111,7 @@ mod tests {
             &["[S", "LENT", "]"][..],
         ] {
             let mut hold = held(chunks);
-            assert_eq!(hold.finish(""), None, "{chunks:?}");
+            assert_eq!(hold.finish(), None, "{chunks:?}");
         }
     }
 
@@ -109,21 +119,21 @@ mod tests {
     fn a_real_answer_is_published_once_at_the_end() {
         let chunks = ["A streamed ", "reply."];
         let mut hold = held(&chunks);
-        assert_eq!(hold.finish(&chunks.concat()).as_deref(), Some("A streamed reply."));
+        assert_eq!(hold.finish().as_deref(), Some("A streamed reply."));
     }
 
     #[test]
     fn prose_that_mentions_the_marker_is_not_silence() {
         let text = "Example [SILENT] is how a routine stays quiet.";
         let mut hold = held(&[text]);
-        assert_eq!(hold.finish(text).as_deref(), Some(text));
+        assert_eq!(hold.finish().as_deref(), Some(text));
     }
 
     #[test]
     fn a_multiline_code_example_is_not_silence() {
         let text = "```text\n[SILENT]\nReport content\n```";
         let mut hold = held(&[text]);
-        assert_eq!(hold.finish(text).as_deref(), Some(text));
+        assert_eq!(hold.finish().as_deref(), Some(text));
     }
 
     #[test]
@@ -131,7 +141,7 @@ mod tests {
         let mut hold = held(&["A streamed ", "reply."]);
         assert_eq!(hold.boundary().as_deref(), Some("A streamed reply."));
         assert_eq!(hold.chunk("Next human reply.").as_deref(), Some("Next human reply."));
-        assert_eq!(hold.finish("Next human reply."), None, "the released text is not sent twice");
+        assert_eq!(hold.finish(), None, "the released text is not sent twice");
     }
 
     #[test]
@@ -145,8 +155,8 @@ mod tests {
     fn a_settled_hold_ignores_later_chunks_and_reconciliation() {
         let mut hold = held(&["[SILENT]"]);
         assert_eq!(hold.boundary(), None);
-        hold.reconcile("late text".into());
-        assert_eq!(hold.finish("late text"), None, "the hold is settled");
+        hold.reconcile("late text");
+        assert_eq!(hold.finish(), None, "the hold is settled");
     }
 
     #[test]
@@ -159,7 +169,19 @@ mod tests {
     #[test]
     fn a_snapshot_reconciles_text_the_stream_missed() {
         let mut hold = held(&["First fragment."]);
-        hold.reconcile("First fragment. Second fragment.".into());
-        assert_eq!(hold.finish("First fragment. Second fragment.").as_deref(), Some("First fragment. Second fragment."));
+        hold.reconcile("First fragment. Second fragment.");
+        assert_eq!(hold.finish().as_deref(), Some("First fragment. Second fragment."));
+    }
+
+    #[test]
+    fn a_tool_call_publishes_narration_and_keeps_holding_the_next_reply() {
+        let mut hold = held(&["Checking the fixture."]);
+        assert_eq!(hold.before_tool().as_deref(), Some("Checking the fixture."));
+        assert!(hold.holding(), "the next reply is still held");
+        assert_eq!(hold.chunk("[SILENT]"), None);
+        assert_eq!(hold.finish(), None);
+
+        let mut marker = held(&["[SILENT]"]);
+        assert_eq!(marker.before_tool(), None, "a marker before a tool call is not narration");
     }
 }
