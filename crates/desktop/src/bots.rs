@@ -463,13 +463,22 @@ fn remote_refresh(app:&mut Mercury)->Task<Message> {
         Task::perform(async move {list_groups(groups).await},move |result|Message::Bot(Action::RemoteGroupsLoaded(group_key.clone(),epoch,revision,result))),
     ])
 }
+/// Why a group row was not opened: this window addresses one profile, and a row opens only on the
+/// profile it names. A row listed without an owner is not `default`'s on a named route, so it is
+/// refused rather than sent to a profile the row does not carry.
+fn open_refusal(profile:Option<&str>,active:Option<&str>)->String {
+    let served=active.unwrap_or("default");
+    match profile {
+        Some(profile)=>crate::tr_format!("This window serves {}. Open {}'s window to reach its group.", "此窗口服务{}。请打开{}的窗口以访问其群聊。", "此視窗服務{}。請開啟{}的視窗以存取其群組。", served, profile),
+        None=>crate::tr_format!("This window serves {}. That group is listed without a profile, so it opens only from its own profile's window.", "此窗口服务{}。该群聊未标明配置文件，只能从其配置文件的窗口打开。", "此視窗服務{}。該群組未標明設定檔，只能從其設定檔的視窗開啟。", served),
+    }
+}
 fn remote_open(app:&mut Mercury,id:String,bot:bool,profile:Option<String>)->Task<Message> {
     if app.running || app.bots.remote_busy { app.bots.error=Some(tr("Wait for the current work before switching chats.").into()); return Task::none(); }
     let (Some(key),Some(conn))=(app.chat.route_key(),app.chat.connection()) else { return Task::none() };
     if app.bots.remote_key!=key { return Task::none(); }
-    if let Some(profile)=profile.as_deref().filter(|profile| !owns_profile(Some(profile),conn.route.profile())) {
-        let active=conn.route.profile().unwrap_or("default").to_owned();
-        app.bots.error=Some(crate::tr_format!("This window serves {}. Open {}'s window to reach its group.", "此窗口服务{}。请打开{}的窗口以访问其群聊。", "此視窗服務{}。請開啟{}的視窗以存取其群組。", active, profile));
+    if !bot && !owns_profile(profile.as_deref(),conn.route.profile()) {
+        app.bots.error=Some(open_refusal(profile.as_deref(),conn.route.profile()));
         return Task::none();
     }
     let key=conn.route.view_key().unwrap_or_default();
@@ -485,6 +494,45 @@ fn remote_write(app:&mut Mercury,method:&'static str,params:Value,deleted:bool,i
     app.bots.remote_busy=true; app.bots.remote_write=app.bots.remote_write.wrapping_add(1);
     let serial=app.bots.remote_write; let epoch=app.run_id;
     Task::perform(async move {conn.request(method,params).await},move |result|Message::Bot(Action::RemoteSaved(key.clone(),epoch,serial,deleted,id.clone(),result)))
+}
+/// Open the edit form for the row this window owns. A row from another profile, or one whose
+/// owner is not established on this route, is refused by name instead of being written on `default`.
+fn remote_edit(app:&mut Mercury,id:String,profile:Option<String>) {
+    let active=active_profile(app);
+    if !owns_profile(profile.as_deref(),active.as_deref()) {
+        app.bots.error=Some(crate::tr_format!("That group belongs to {}. Open that profile's window to edit it.", "该群聊属于{}。请打开该配置文件的窗口进行编辑。", "該群組屬於{}。請開啟該設定檔的視窗進行編輯。", profile.as_deref().unwrap_or("default")));
+    } else if let Some(group)=app.bots.remote_groups.iter().find(|group|group.id==id && group.profile==profile) {
+        app.bots.remote_open=app.bots.remote_open.wrapping_add(1);
+        app.bots.group_form=Some((group.name.clone(),group.members.iter().map(|member|member.id.clone()).collect())); app.bots.remote_editing=Some(GroupKey{id,profile}); app.bots.error=None; app.screen=Screen::Bots;
+    }
+}
+
+/// Write the group form on the profile the edit came from, and refuse a form whose target is no
+/// longer a row this window owns.
+fn remote_save(app:&mut Mercury)->Task<Message> {
+    let Some((name,members))=&app.bots.group_form else { return Task::none() };
+    let editing=app.bots.remote_editing.clone();
+    if let Some(key)=&editing && !key.owns(active_profile(app).as_deref()) {
+        app.bots.error=Some(crate::tr_format!("That group belongs to another profile. Switch to it before saving.", "该群聊属于其他配置文件。保存前请切换到该配置文件。", "該群組屬於其他設定檔。儲存前請切換到該設定檔。"));
+        return Task::none();
+    }
+    let params=if let Some(key)=&editing {json!({"group_id":key.id,"name":name,"members":members})} else {json!({"name":name,"members":members})};
+    remote_write(app,if editing.is_some(){"groups.update"}else{"groups.create"},params,false,String::new())
+}
+
+/// Open the delete confirmation for a row this window owns, and name another profile's row instead.
+fn remote_delete(app:&mut Mercury,id:String,profile:Option<String>) {
+    let active=active_profile(app);
+    if !owns_profile(profile.as_deref(),active.as_deref()) {
+        app.bots.error=Some(crate::tr_format!("That group belongs to {}. Open that profile's window to delete it.", "该群聊属于{}。请打开该配置文件的窗口进行删除。", "該群組屬於{}。請開啟該設定檔的視窗進行刪除。", profile.as_deref().unwrap_or("default")));
+    } else {app.bots.remote_open=app.bots.remote_open.wrapping_add(1);app.bots.remote_deleting=Some(GroupKey{id,profile});app.bots.error=None;app.screen=Screen::Bots;}
+}
+
+/// Delete the row its confirmation names, after checking it still belongs to this window's profile.
+fn remote_confirm_delete(app:&mut Mercury)->Task<Message> {
+    let Some(key)=app.bots.remote_deleting.clone() else { return Task::none() };
+    if !key.owns(active_profile(app).as_deref()) {app.bots.error=Some(crate::tr_format!("That group belongs to another profile. Switch to it before deleting.", "该群聊属于其他配置文件。删除前请切换到该配置文件。", "該群組屬於其他設定檔。刪除前請切換到該設定檔。"));return Task::none();}
+    remote_write(app,"groups.delete",json!({"group_id":key.id}),true,key.id)
 }
 pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
     match action {
@@ -521,36 +569,12 @@ pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
             Err(error)=>app.bots.error=Some(error),
         },
         Action::NewGroup=>{app.bots.remote_open=app.bots.remote_open.wrapping_add(1);app.bots.group_form=Some((String::new(),Default::default())); app.bots.remote_editing=None; app.bots.remote_deleting=None; app.bots.error=None; app.screen=Screen::Bots;}
-        Action::EditGroup(id,profile)=>{
-            let active=active_profile(app);
-            if !owns_profile(profile.as_deref(),active.as_deref()) {
-                app.bots.error=Some(crate::tr_format!("That group belongs to {}. Open that profile's window to edit it.", "该群聊属于{}。请打开该配置文件的窗口进行编辑。", "該群組屬於{}。請開啟該設定檔的視窗進行編輯。", profile.as_deref().unwrap_or("default")));
-            } else if let Some(group)=app.bots.remote_groups.iter().find(|group|group.id==id && group.profile==profile) {
-                app.bots.remote_open=app.bots.remote_open.wrapping_add(1);
-                app.bots.group_form=Some((group.name.clone(),group.members.iter().map(|member|member.id.clone()).collect())); app.bots.remote_editing=Some(GroupKey{id,profile}); app.bots.error=None; app.screen=Screen::Bots;
-            }
-        },
+        Action::EditGroup(id,profile)=>remote_edit(app,id,profile),
         Action::GroupName(value)=>if let Some(form)=&mut app.bots.group_form {form.0=value.chars().take(120).collect()},
         Action::GroupMember(id,on)=>if let Some(form)=&mut app.bots.group_form {if on {form.1.insert(id);} else {form.1.remove(&id);}},
-        Action::SaveGroup=>if let Some((name,members))=&app.bots.group_form {
-            let editing=app.bots.remote_editing.clone();
-            if let Some(key)=&editing && !key.owns(active_profile(app).as_deref()) {
-                app.bots.error=Some(crate::tr_format!("That group belongs to another profile. Switch to it before saving.", "该群聊属于其他配置文件。保存前请切换到该配置文件。", "該群組屬於其他設定檔。儲存前請切換到該設定檔。"));
-                return Task::none();
-            }
-            let params=if let Some(key)=&editing {json!({"group_id":key.id,"name":name,"members":members})} else {json!({"name":name,"members":members})};
-            return remote_write(app,if editing.is_some(){"groups.update"}else{"groups.create"},params,false,String::new());
-        },
-        Action::DeleteGroup(id,profile)=>{
-            let active=active_profile(app);
-            if !owns_profile(profile.as_deref(),active.as_deref()) {
-                app.bots.error=Some(crate::tr_format!("That group belongs to {}. Open that profile's window to delete it.", "该群聊属于{}。请打开该配置文件的窗口进行删除。", "該群組屬於{}。請開啟該設定檔的視窗進行刪除。", profile.as_deref().unwrap_or("default")));
-            } else {app.bots.remote_open=app.bots.remote_open.wrapping_add(1);app.bots.remote_deleting=Some(GroupKey{id,profile});app.bots.error=None;app.screen=Screen::Bots;}
-        },
-        Action::ConfirmDelete=>if let Some(key)=app.bots.remote_deleting.clone() {
-            if !key.owns(active_profile(app).as_deref()) {app.bots.error=Some(crate::tr_format!("That group belongs to another profile. Switch to it before deleting.", "该群聊属于其他配置文件。删除前请切换到该配置文件。", "該群組屬於其他設定檔。刪除前請切換到該設定檔。"));return Task::none();}
-            return remote_write(app,"groups.delete",json!({"group_id":key.id}),true,key.id);
-        },
+        Action::SaveGroup=>return remote_save(app),
+        Action::DeleteGroup(id,profile)=>remote_delete(app,id,profile),
+        Action::ConfirmDelete=>return remote_confirm_delete(app),
         Action::RemoteSaved(key,epoch,serial,deleted,id,result) if remote_current(app,&key,epoch) && app.bots.remote_write==serial=>{
             app.bots.remote_busy=false;
             match result {
@@ -1198,6 +1222,41 @@ mod host_tests {
         });
     }
 
+    /// A row the panel listed under the previous profile keeps its own action; after the window
+    /// moves, that action names no profile this route serves and is refused before any request.
+    #[test]
+    fn a_retained_row_from_the_previous_profile_is_not_opened() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let key = remote_app_on(&mut app, None, true);
+            let _ = update_remote(&mut app, Action::RemoteGroupsLoaded(key, 7, 3, scoped_listing("g1", "Team")));
+            let retained = app.bots.remote_groups.first().expect("the default row is listed").profile.clone();
+            assert!(retained.is_none(), "the default route stamps no profile on its own row");
+            let key = remote_app_on(&mut app, Some("worker"), true);
+            let _ = update_remote(&mut app, Action::RemoteGroupsLoaded(key, 7, 3, scoped_listing("g1", "Local")));
+            assert_eq!(app.bots.remote_groups.first().and_then(|row| row.profile.as_deref()), Some("worker"), "worker lists its own g1");
+            let before = app.chat.connection.clone().unwrap();
+            let serial = app.bots.remote_open;
+            let _ = remote_open(&mut app, "g1".into(), false, retained);
+            assert!(app.bots.error.is_some(), "the row the previous profile listed is not opened");
+            assert_eq!(app.bots.remote_open, serial, "a refused open does not move the serial");
+            assert!(std::sync::Arc::ptr_eq(app.chat.connection.as_ref().unwrap(), &before), "the chat the window serves stays usable");
+        });
+    }
+
+    /// A bot row is listed by this connection, so its open carries no profile and still proceeds.
+    #[test]
+    fn a_bot_row_opens_without_a_profile_on_a_named_route() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            remote_app_on(&mut app, Some("worker"), true);
+            let serial = app.bots.remote_open;
+            let _ = update_remote(&mut app, Action::Open("b1".into()));
+            assert!(app.bots.error.is_none(), "{:?}", app.bots.error);
+            assert_eq!(app.bots.remote_open, serial.wrapping_add(1), "a bot opens on the connection that listed it");
+        });
+    }
+
     /// A row whose owner cannot be established is withheld, never sent to `default` for it.
     #[test]
     fn an_unowned_row_on_a_named_route_withholds_its_actions() {
@@ -1214,6 +1273,11 @@ mod host_tests {
             app.bots.error = None;
             let _ = update_remote(&mut app, Action::DeleteGroup("g1".into(), None));
             assert!(app.bots.error.is_some() && app.bots.remote_deleting.is_none(), "the delete names no owner to write on");
+            app.bots.error = None;
+            let serial = app.bots.remote_open;
+            let _ = update_remote(&mut app, Action::OpenGroup("g1".into(), None));
+            assert!(app.bots.error.is_some(), "the open names no owner to address");
+            assert_eq!(app.bots.remote_open, serial, "a refused open does not move the serial");
         });
     }
 }
