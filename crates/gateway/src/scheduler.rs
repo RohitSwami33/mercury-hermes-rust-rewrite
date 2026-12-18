@@ -1014,6 +1014,21 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn a_completion_records_silence_and_a_human_steer() {
+        let mut payload = json!({"text":"","status":"complete"});
+        mark_delivery(&mut payload, true, false);
+        assert_eq!(payload["silenced"], true);
+        assert_eq!(payload["interactive"], Value::Null);
+        let mut payload = json!({"text":"[SILENT]","status":"complete"});
+        mark_delivery(&mut payload, false, true);
+        assert_eq!(payload["interactive"], true, "a replay quotes the steered reply");
+        assert_eq!(payload["silenced"], Value::Null);
+        let mut payload = json!({"text":"done","status":"complete"});
+        mark_delivery(&mut payload, false, false);
+        assert_eq!(payload, json!({"text":"done","status":"complete"}), "an ordinary delivery adds nothing");
+    }
+
     #[tokio::test]
     async fn a_restricted_turn_keeps_its_held_reply_off_the_wire() {
         let dir = tempfile::tempdir().unwrap();
@@ -1198,6 +1213,111 @@ mod tests {
             assert_eq!(rows.len(), 2, "{rows:?}");
             assert_eq!(rows[1]["display_kind"], "hidden");
             assert_eq!(rows[1]["text"], "");
+        }
+        gateway.shutdown().await.unwrap();
+        server.abort();
+    }
+
+    /// A completed quiet routine run and the chat it produced.
+    async fn quiet_run_chat(gateway: &RunningGateway) -> String {
+        let store = &gateway.shared.scheduler;
+        let job = store.create(cron::Draft {
+            prompt: "quiet".into(), paused: true, ..Default::default()
+        }, chrono::Utc::now()).unwrap();
+        let claim = store.claim_gateway_now(&job.id, "quiet", chrono::Utc::now()).unwrap();
+        run(gateway.shared.clone(), store.clone(), claim).await.unwrap();
+        store.runs(&job.id).unwrap().pop().unwrap().gateway_session.unwrap()
+    }
+
+    /// Append entries to the only turn of a stored chat, the shape a reload reads.
+    fn append_to_stored_turn(directory: &Path, entries: &[Value]) {
+        let mut saved = mercury_engine::conversation_json(directory).unwrap().expect("the chat's record");
+        saved["turns"][0]["entries"].as_array_mut().unwrap().extend_from_slice(entries);
+        mercury_engine::restore_conversation(directory, saved).unwrap();
+    }
+
+    fn listing_peer() -> Peer {
+        Peer {
+            id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true,
+            local_native: true, principal: None, allow_unattached: false,
+            verified_identity: None, member: None, provider_admin: true,
+        }
+    }
+
+    /// The previews a stored chat carries, from the RPC list and the REST list.
+    async fn listed_previews(gateway: &RunningGateway, chat: &str) -> (Value, Value) {
+        let listed = gateway.shared
+            .dispatch("session.list", &json!({"scope":"stored","limit":100}), &listing_peer()).await.unwrap();
+        let last_reply = listed["sessions"].as_array().unwrap().iter()
+            .find(|row| row["id"] == chat).map(|row| row["last_reply"].clone()).unwrap();
+        let page: Value = reqwest::Client::new()
+            .get(format!("{}/api/sessions?limit=100", gateway.http_url()))
+            .bearer_auth(gateway.token()).send().await.unwrap().json().await.unwrap();
+        let preview = page["sessions"].as_array().unwrap().iter()
+            .find(|row| row["id"] == chat).map(|row| row["last_reply_preview"].clone()).unwrap();
+        (last_reply, preview)
+    }
+
+    #[tokio::test]
+    async fn a_steered_routine_keeps_its_literal_reply_across_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, server) = isolated_gateway(dir.path()).await;
+        let chat = quiet_run_chat(&gateway).await;
+        let run_dir = gateway.shared.library.session_dir(&chat).unwrap();
+        // The stored shape of an automation turn a human interrupted: the marker the routine
+        // produced, then the request for the literal marker and the answer to that request.
+        append_to_stored_turn(&run_dir, &[
+            json!({"role":"user","text":"print the literal marker"}),
+            json!({"role":"assistant","text":"[SILENT]","calls":[]}),
+        ]);
+        gateway.shutdown().await.unwrap();
+        server.abort();
+
+        let (gateway, server) = isolated_gateway(dir.path()).await;
+        // Both list paths read the stored record here: the chat is not open in this gateway.
+        let (last_reply, preview) = listed_previews(&gateway, &chat).await;
+        assert_eq!(last_reply, "[SILENT]", "the steered reply is the chat's last reply");
+        assert_eq!(preview, "[SILENT]", "and the preview of it");
+        let session = gateway.shared.session(&chat).await.unwrap();
+        {
+            let view = lock(&session.view);
+            let rows = transcript(&chat, &view.history, Some(&view.authority));
+            assert_eq!(rows.len(), 4, "{rows:?}");
+            assert_eq!(rows[1]["display_kind"], "hidden", "the automation marker stays withheld");
+            assert_eq!(rows[1]["text"], "");
+            assert_eq!(rows[1]["row_id"], 2, "the marker keeps its row and message id");
+            assert_eq!(rows[3]["text"], "[SILENT]", "the steered reply is interactive delivery");
+            assert_eq!(rows[3]["display_kind"], Value::Null, "{rows:?}");
+        }
+        let page = stored_transcript_page(&chat, &json!({}), &session).unwrap();
+        assert_eq!(page["messages"][1]["display_kind"], "hidden", "{page:?}");
+        assert_eq!(page["messages"][3]["text"], "[SILENT]");
+        gateway.shutdown().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_empty_trailing_entry_keeps_a_silenced_marker_out_of_the_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, server) = isolated_gateway(dir.path()).await;
+        let chat = quiet_run_chat(&gateway).await;
+        let run_dir = gateway.shared.library.session_dir(&chat).unwrap();
+        // The marker is the last nonempty reply even when an empty assistant entry follows it,
+        // so the visibility check and the preview text have to read that same row.
+        append_to_stored_turn(&run_dir, &[json!({"role":"assistant","text":"","calls":[]})]);
+        gateway.shutdown().await.unwrap();
+        server.abort();
+
+        let (gateway, server) = isolated_gateway(dir.path()).await;
+        let (last_reply, preview) = listed_previews(&gateway, &chat).await;
+        assert_eq!(last_reply, Value::Null, "the silenced marker is not a reply");
+        assert_eq!(preview, Value::Null);
+        let session = gateway.shared.session(&chat).await.unwrap();
+        {
+            let view = lock(&session.view);
+            let rows = transcript(&chat, &view.history, Some(&view.authority));
+            assert_eq!(rows[1]["display_kind"], "hidden", "{rows:?}");
+            assert_eq!(rows[2]["text"], "", "{rows:?}");
         }
         gateway.shutdown().await.unwrap();
         server.abort();
