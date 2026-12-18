@@ -390,6 +390,29 @@ third");
     }
 
     #[test]
+    fn a_delegated_member_result_keeps_its_own_turn() {
+        let mut delegated = producer("a", "member report");
+        delegated.submitter = Some(submitter("member-a"));
+        assert_eq!(
+            ids(&claim(&mut queue(vec![receipt("h", "operator prompt"), delegated.clone()]))),
+            ["h"],
+            "a member's result does not join the operator's prompt"
+        );
+        assert_eq!(
+            ids(&claim(&mut queue(vec![delegated, receipt("h", "operator prompt")]))),
+            ["a"],
+            "an operator prompt does not join a member's result"
+        );
+        // The operator's own coordinated result still runs in its prompt's turn.
+        let claim = claim(&mut queue(vec![receipt("h", "operator prompt"), producer("b", "coordinated")]));
+        assert_eq!(ids(&claim), ["h", "b"]);
+        assert_eq!(
+            claim.head.text,
+            "[User message]\noperator prompt\n\n[Internal notification, not user input]\ncoordinated"
+        );
+    }
+
+    #[test]
     fn independent_submitters_never_share_a_turn() {
         let mut first = producer("a", "first");
         first.submitter = Some(submitter("member-a"));

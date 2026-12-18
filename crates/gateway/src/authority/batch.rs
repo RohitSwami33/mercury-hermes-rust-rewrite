@@ -156,19 +156,25 @@ impl Authority {
             if member_scope != scope || !admits(member) {
                 break;
             }
-            // A native reply needs its own delivery envelope, so only the local route
-            // may mix user input with background results in one turn.
             match sender {
                 DrainSender::Prompt { actor, ordinary, pinned, login, python } => {
                     let sender = (actor, ordinary, pinned, login, python);
-                    if prompt.as_ref().is_some_and(|first| first != &sender) || (result.is_some() && !native) {
+                    let joined = result
+                        .as_ref()
+                        .is_none_or(|(_, submitter)| Self::mixes_with_prompt(native, submitter.as_ref()));
+                    if prompt.as_ref().is_some_and(|first| first != &sender) || !joined {
                         break;
                     }
                     prompt = Some(sender);
                 }
                 DrainSender::Result { actor, submitter } => {
+                    // A worked-out answer from a member is that member's, not the
+                    // operator's: it keeps its own turn in either order.
+                    let joined = Self::mixes_with_prompt(native, submitter.as_ref());
                     let sender = (actor, submitter);
-                    if result.as_ref().is_some_and(|first| first != &sender) || (prompt.is_some() && !native) {
+                    if result.as_ref().is_some_and(|first| first != &sender)
+                        || (prompt.is_some() && !joined)
+                    {
                         break;
                     }
                     result = Some(sender);
@@ -190,6 +196,16 @@ impl Authority {
             plan.push(index);
         }
         plan
+    }
+
+    /// Whether produced work may run in the same turn as user input.
+    ///
+    /// A native reply needs its own delivery envelope, so only the local route may mix
+    /// them. Even there the result must be the operator's own coordinated one: a
+    /// delegated result that speaks for a member is that member's answer, and permission
+    /// to use the chat does not make them the actor whose prompt it would join.
+    fn mixes_with_prompt(native: bool, submitter: Option<&Submitter>) -> bool {
+        native && submitter.is_none()
     }
 
     /// The scope and sender of a queued receipt, or `None` when it is a boundary of its own.

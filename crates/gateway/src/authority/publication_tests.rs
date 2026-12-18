@@ -482,6 +482,25 @@ fn withdraw_assignment(shared: &Shared, assignment: reliquary_governance::Assign
         .unwrap();
 }
 
+/// A local native operator socket for this conversation.
+#[cfg(test)]
+fn operator_peer(live: &Arc<LiveSession>, sid: &str) -> Peer {
+    let peer = Peer {
+        id: new_id(),
+        events: Arc::default(),
+        stop: CancellationToken::new(),
+        canonical: true,
+        local_native: true,
+        provider_admin: true,
+        verified_identity: None,
+        member: None,
+        principal: None,
+        allow_unattached: false,
+    };
+    peer.subscribe(live, sid);
+    peer
+}
+
 /// A socket the Teams ticket admitted for one member of this profile.
 #[cfg(test)]
 fn member_peer(shared: &Shared, identity: &auth::mercury::VerifiedIdentity, live: &Arc<LiveSession>, sid: &str) -> Peer {
@@ -634,6 +653,123 @@ async fn a_member_who_lost_access_is_settled_instead_of_run() {
         .unwrap()
         .expect("the operator's turn claims");
     assert_eq!(Some(claim.head.id.as_str()), mine["admission_id"].as_str());
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_members_delegated_result_never_joins_an_operators_prompt() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+    let (gateway, live, member) = teams_gateway(&home).await;
+    let shared = &gateway.shared;
+    let sid = lock(&live.summary).id.clone();
+    let member = member_peer(shared, &member.identity, &live, &sid);
+    let owner = operator_peer(&live, &sid);
+    // Both senders queue behind a running turn, so one claim sees both receipts.
+    lock(&live.view).running = true;
+    let prompt = shared
+        .submit(&json!({"session_id":sid,"text":"operator prompt","queued":true}), &owner)
+        .await
+        .unwrap();
+    let report = shared
+        .submit_background_rpc(&json!({"session_id":sid,"text":"member report","submission_id":"report"}), &member)
+        .await
+        .unwrap();
+    lock(&live.view).running = false;
+    let claim = shared
+        .claim_pending_locked(&live, None, QueueClaimSource::Worker)
+        .unwrap()
+        .expect("the operator's prompt claims");
+    assert_eq!(claim.members.len(), 1, "a member's result is not the operator's turn");
+    assert_eq!(Some(claim.head.id.as_str()), prompt["admission_id"].as_str());
+    assert_eq!(claim.head.text, "operator prompt", "the member's text stayed out of the operator's prompt");
+    let queued = lock(&live.view)
+        .authority
+        .receipts
+        .iter()
+        .find(|row| Some(row.id.as_str()) == report["admission_id"].as_str())
+        .cloned()
+        .expect("the member's submission is retained");
+    assert_eq!(queued.status, "queued", "the member's result waits for its own claim");
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_operators_prompt_never_joins_a_members_delegated_result() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+    let (gateway, live, member) = teams_gateway(&home).await;
+    let shared = &gateway.shared;
+    let sid = lock(&live.summary).id.clone();
+    let member = member_peer(shared, &member.identity, &live, &sid);
+    let owner = operator_peer(&live, &sid);
+    lock(&live.view).running = true;
+    let report = shared
+        .submit_background_rpc(&json!({"session_id":sid,"text":"member report","submission_id":"report"}), &member)
+        .await
+        .unwrap();
+    let prompt = shared
+        .submit(&json!({"session_id":sid,"text":"operator prompt","queued":true}), &owner)
+        .await
+        .unwrap();
+    lock(&live.view).running = false;
+    let claim = shared
+        .claim_pending_locked(&live, None, QueueClaimSource::Worker)
+        .unwrap()
+        .expect("the member's result claims");
+    assert_eq!(claim.members.len(), 1, "the prompt does not join the member's result");
+    assert_eq!(Some(claim.head.id.as_str()), report["admission_id"].as_str());
+    assert_eq!(claim.head.text, "member report");
+    let queued = lock(&live.view)
+        .authority
+        .receipts
+        .iter()
+        .find(|row| Some(row.id.as_str()) == prompt["admission_id"].as_str())
+        .cloned()
+        .expect("the prompt is retained");
+    assert_eq!(queued.status, "queued", "the operator's prompt waits for its own claim");
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_operators_own_coordinated_result_still_joins_its_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        kind: Default::default(),
+        commandcode_env_zdr: None,
+        cliproxyapi: None,
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: String::new(),
+    };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let shared = &gateway.shared;
+    let chat = shared.library.create_session(None, None).unwrap();
+    let live = shared.session(&chat.id).await.unwrap();
+    let owner = operator_peer(&live, &chat.id);
+    lock(&live.view).running = true;
+    let prompt = shared
+        .submit(&json!({"session_id":chat.id,"text":"operator prompt","queued":true}), &owner)
+        .await
+        .unwrap();
+    shared
+        .submit_background(live.clone(), "coordinated note".into(), "coordinated".into(), false, None, None)
+        .await
+        .unwrap();
+    lock(&live.view).running = false;
+    let claim = shared
+        .claim_pending_locked(&live, None, QueueClaimSource::Worker)
+        .unwrap()
+        .expect("the operator's turn claims");
+    assert_eq!(claim.members.len(), 2, "the operator's own result runs with its prompt");
+    assert_eq!(Some(claim.head.id.as_str()), prompt["admission_id"].as_str());
+    assert_eq!(
+        claim.head.text,
+        "[User message]\noperator prompt\n\n[Internal notification, not user input]\ncoordinated note"
+    );
     drop(live);
     gateway.shutdown().await.unwrap();
 }

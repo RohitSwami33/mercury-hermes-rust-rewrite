@@ -293,10 +293,12 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 When a turn ends, the owner claims the FIFO head together with the queued prefix behind it that
 shares its execution scope: the same workspace, model, generation options, provider binding, route
 generation and memory policy. Every member is compared with the head, so an incompatible receipt
-ends the snapshot whichever kind of input carries the change. On the native route a prompt and a
-delegated background result may share the turn; the model reads their text in arrival order, and
-each part is labelled by the provenance its admission recorded, so a result never reads as user
-instruction even when it was submitted with the unattended policy off. Independent work keeps its
+ends the snapshot whichever kind of input carries the change. On the native route a prompt and the
+operator's own coordinated result may share the turn; the model reads their text in arrival order,
+and each part is labelled by the provenance its admission recorded, so a result never reads as user
+instruction even when it was submitted with the unattended policy off. A result that speaks for a
+Teams member keeps its own turn, before or after the prompt: using the chat does not make that
+member the actor whose prompt it would join. Independent work keeps its
 own execution: a scheduled wakeup, a group member, a channel or Telegram input, a peer request, or
 anything with another sender, model or provider binding ends the snapshot.
 
