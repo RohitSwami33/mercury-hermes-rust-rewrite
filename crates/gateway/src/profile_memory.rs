@@ -69,7 +69,7 @@ impl NativeSlot {
             return Ok(None);
         }
         let Some(home) = self.library.canonical_bot_profile(profile)? else { return Ok(None) };
-        let Some(plugin) = self.plugin() else { return Ok(None) };
+        let Some(plugin) = stock_plugins::memory_plugin() else { return Ok(None) };
         if plugin.registered_capture_owner(&home, None)?.is_none() {
             return Ok(None);
         }
@@ -119,7 +119,7 @@ impl NativeSlot {
         mounted: &mut Option<Arc<dyn MemoryStore>>,
         refresh_runtime: bool,
     ) -> Result<()> {
-        let Some(plugin) = stock_plugins::memory_plugin() else {
+        let Some(plugin) = self.plugin() else {
             return Ok(());
         };
         let configured = ProfileSettings::load(self.library.root())?.memory_provider;
@@ -315,7 +315,7 @@ impl Shared {
         let native = self.memory.active();
         let request = params.clone();
         let library = self.library.clone();
-        tokio::task::spawn_blocking(move || library.manage_notes(native, &request))
+        tokio::task::spawn_blocking(move || mercury_engine::memory::review::manage(&library, native, &request))
             .await
             .map_err(RpcError::internal)?
             .map_err(|error| RpcError::invalid(error.to_string()))

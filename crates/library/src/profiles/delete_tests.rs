@@ -427,14 +427,15 @@ fn a_note_editor_cannot_write_through_to_a_recreated_profile() -> anyhow::Result
     let work = registry.create_profile("work")?.path;
     let editor = Library::open(&work)?;
     let list = json!({"action":"list","target":"user"});
-    let page = editor.manage_notes(false, &list)?;
+    use mercury_engine::memory::review::manage;
+    let page = manage(&editor, false, &list)?;
     assert_eq!(page["total"], 0);
     registry.delete_profile("work")?;
     let replacement = Library::open(registry.create_profile("work")?.path)?;
     let add = json!({"action":"add","target":"user","content":"first profile",
         "expected_revision":page["revision"]});
-    let error = editor.manage_notes(false, &add).unwrap_err();
+    let error = manage(&editor, false, &add).unwrap_err();
     assert!(format!("{error:#}").contains("created again"), "{error:#}");
-    assert_eq!(replacement.manage_notes(false, &list)?["total"], 0);
+    assert_eq!(manage(&replacement, false, &list)?["total"], 0);
     Ok(())
 }

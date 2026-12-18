@@ -408,11 +408,6 @@ impl Library {
         mercury_engine::profile_home::ensure_live(&path, expected)?;
         write_soul(&path, text)
     }
-    /// Use the opened profile identity for the whole settings and note transaction.
-    pub fn manage_notes(&self, native_active: bool, request: &serde_json::Value) -> Result<serde_json::Value> {
-        mercury_engine::memory::review::manage(self, native_active, request)
-    }
-
     /// Run a local edit on the profile this handle opened. Do not make network
     /// requests or call another registry operation while this guard is held.
     pub fn with_profile_write<T>(&self, edit: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
