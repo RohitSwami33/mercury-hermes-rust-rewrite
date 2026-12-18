@@ -892,7 +892,7 @@ struct Shared {
     terminal: terminal::Host,
     telegram: Arc<telegram_host::Host>,
     messaging: messaging::Host,
-    creates: Mutex<HashMap<String, (String, String)>>,
+    creates: Mutex<HashMap<String, catalog::CreationReceipt>>,
     catalog_edits: Mutex<()>,
     dotenv_fingerprints: Mutex<HashMap<String, ring::digest::Digest>>,
     // Serialize admission with drain, provider restart, and idle-only profile operations.
@@ -2846,22 +2846,16 @@ impl Shared {
         if params.get("generation_options").is_some() || params.get("reasoning_effort").is_some() || provider.group.is_some() {
             creation["generation_options"] = json!(options);
         }
-        let default_model = provider.endpoint.as_ref().map(|_| provider.config.model.clone());
         let fingerprint = creation.to_string();
         // One admission lock covers durable lookup and creation, including reconnect retries.
         let mut creates = self.creates.lock().await;
-        let existing = match &key {
-            Some(key) => creation::existing_session(
-                &creates,
-                &self.library,
-                key,
-                &fingerprint,
-                default_model.as_deref(),
-            )?,
+        let replay = match &key {
+            Some(key) => catalog::existing_creation(&creates, &self.library, key, &fingerprint)?,
             None => None,
         };
-        let id = if let Some(id) = existing {
-            id
+        let mut resolved_model = None;
+        let id = if let Some(receipt) = &replay {
+            receipt.session.clone()
         } else {
             if !Self::has_session_capacity(&mut *self.sessions.lock().await) {
                 return Err(RpcError::new(
@@ -2871,6 +2865,7 @@ impl Shared {
                 ));
             }
             let model = model.or_else(|| provider.endpoint.as_ref().map(|_| provider.config.model));
+            resolved_model = model.clone();
             let mut prepared = Settings {
                 source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, cols: None, creation_key: key.clone(),
                 creation_fingerprint: Some(fingerprint.clone()), metadata_revision: 0,
@@ -2894,11 +2889,7 @@ impl Shared {
                 self.library.create_initialized_session_with_workspace(project, Some(title), key.as_deref(), |summary, project_workspace| {
                 if summary.directory.join("gateway.json").exists() {
                     let existing = Settings::read(&summary.directory)?;
-                    if let Some(conflict) = creation::commit_conflict(
-                        &existing,
-                        &prepared,
-                        default_model.as_deref(),
-                    ) {
+                    if let Some(conflict) = catalog::commit_conflict(&existing, &prepared) {
                         return Err(anyhow::Error::new(conflict));
                     }
                 } else {
@@ -2916,14 +2907,21 @@ impl Shared {
                     prepared.save(&summary.directory)?;
                 }
                 Ok(())
-            }).map_err(creation::rpc_error) })?;
+            }).map_err(catalog::creation_error) })?;
             summary.id
         };
         if let Some(key) = key {
+            let receipt = replay.unwrap_or(catalog::CreationReceipt {
+                fingerprint,
+                model: resolved_model,
+                session: id.clone(),
+            });
             if creates.len() >= 1024 {
                 creates.clear();
             }
-            creates.insert(key, (fingerprint, id.clone()));
+            // A replay keeps the evidence it was judged on; only a new creation
+            // records the request that made it.
+            creates.entry(key).or_insert(receipt);
         }
         let session = self.session(&id).await?;
         // Keep registry membership through the first subscription. A concurrent

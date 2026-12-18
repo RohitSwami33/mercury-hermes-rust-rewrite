@@ -14,6 +14,7 @@ mod profile;
 mod prune;
 mod request_answer;
 mod resume_queue;
+mod session_create;
 mod session_undo;
 mod stored_sessions;
 mod terminal;

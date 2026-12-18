@@ -715,3 +715,102 @@ impl Shared {
         Ok(reply)
     }
 }
+
+/// One committed creation receipt: the request as it was first sent, the model
+/// it resolved to, and the session it created. Keeping all three lets a retry
+/// be judged against what was committed rather than today's provider default.
+#[derive(Clone, Debug)]
+pub(super) struct CreationReceipt {
+    pub(super) fingerprint: String,
+    pub(super) model: Option<String>,
+    pub(super) session: String,
+}
+
+/// A refused creation retry, carrying only the names of the fields that
+/// changed. It travels through the library callback as an `anyhow::Error`.
+#[derive(Debug)]
+pub(super) struct CreationConflict {
+    fields: Vec<String>,
+}
+
+impl CreationConflict {
+    /// The request identity itself differs, so no field can be named.
+    pub(super) fn request() -> Self {
+        Self { fields: vec!["request".into()] }
+    }
+}
+
+impl std::fmt::Display for CreationConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Creation request identity was reused with different options; changed: {}",
+            self.fields.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for CreationConflict {}
+
+/// The committed creation a retry resumes: the in-memory receipt or the
+/// catalog's saved settings, or a refusal naming the fields that changed.
+pub(super) fn existing_creation(
+    creates: &HashMap<String, CreationReceipt>,
+    library: &Library,
+    key: &str,
+    fingerprint: &str,
+) -> std::result::Result<Option<CreationReceipt>, RpcError> {
+    if let Some(receipt) = creates.get(key) {
+        if let Some(error) = refuse_creation(receipt, fingerprint) {
+            return Err(error);
+        }
+        return Ok(Some(receipt.clone()));
+    }
+    for summary in library.sessions(None).map_err(RpcError::internal)? {
+        // An unreadable file cannot prove a match; the catalog's key still
+        // fences a duplicate, and the create then reports the damage.
+        let Ok(settings) = Settings::read(&summary.directory) else {
+            continue;
+        };
+        if settings.creation_key.as_deref() == Some(key) {
+            let receipt = CreationReceipt {
+                fingerprint: settings.creation_fingerprint.clone().unwrap_or_default(),
+                model: settings.model.clone(),
+                session: summary.id,
+            };
+            if let Some(error) = refuse_creation(&receipt, fingerprint) {
+                return Err(error);
+            }
+            return Ok(Some(receipt));
+        }
+    }
+    Ok(None)
+}
+
+fn refuse_creation(receipt: &CreationReceipt, retry: &str) -> Option<RpcError> {
+    let fields = creation::changed_fields(&receipt.fingerprint, retry, receipt.model.as_deref());
+    (!fields.is_empty()).then(|| RpcError::conflict(&fields))
+}
+
+/// The conflict a creation that found its directory already initialized must
+/// report, or `None` when the retry is the same request.
+pub(super) fn commit_conflict(existing: &Settings, prepared: &Settings) -> Option<CreationConflict> {
+    if existing.creation_key != prepared.creation_key {
+        return Some(CreationConflict::request());
+    }
+    let fields = creation::changed_fields(
+        existing.creation_fingerprint.as_deref().unwrap_or_default(),
+        prepared.creation_fingerprint.as_deref().unwrap_or_default(),
+        existing.model.as_deref(),
+    );
+    (!fields.is_empty()).then_some(CreationConflict { fields })
+}
+
+/// Turn a creation-callback error back into its RPC refusal, keeping a
+/// conflict's named fields.
+pub(super) fn creation_error(error: anyhow::Error) -> RpcError {
+    match error.downcast::<CreationConflict>() {
+        Ok(conflict) => RpcError::conflict(&conflict.fields),
+        Err(error) => RpcError::internal(error),
+    }
+}
