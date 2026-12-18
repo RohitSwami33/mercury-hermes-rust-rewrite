@@ -1015,11 +1015,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restricted_turn_keeps_its_held_reply_off_the_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, server) = isolated_gateway(dir.path()).await;
+        let id = gateway.shared.library.create_session(None, None).unwrap().id;
+        let session = gateway.shared.session(&id).await.unwrap();
+        let mut stream = TurnStream {
+            first_tool_feedback: None, unattended: false, silence_eligible: true,
+            hold: ReplyHold::for_turn(true), approval_context: None, id: "turn".into(),
+            actor: EffectActor::operator(None), workspace: None,
+            segment: 0, offset: 0, sealed: Default::default(), tools: Default::default(), results: Default::default(),
+        };
+        assert_eq!(stream.hold.chunk("A streamed reply."), None, "the reply is held first");
+        let deltas = |session: &Arc<LiveSession>| {
+            let view = lock(&session.view);
+            view.replay_after(0).filter(|event| event["type"] == "message.delta")
+                .map(|event| event["payload"]["text"].as_str().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>()
+        };
+        gateway.shared.settle_finish(&session, &mut stream, true);
+        assert!(deltas(&session).is_empty(), "a restricted turn broadcasts nothing");
+        gateway.shared.settle_finish(&session, &mut stream, false);
+        assert_eq!(deltas(&session), ["A streamed reply."], "the ordinary turn gets its answer once");
+        gateway.shutdown().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn a_quiet_agent_run_keeps_its_transcript_and_skips_channel_delivery() {
         let dir = tempfile::tempdir().unwrap();
         let (gateway, server) = isolated_gateway(dir.path()).await;
         let store = &gateway.shared.scheduler;
         let mut quiet_chat = None;
+        let mut normal_chat = None;
         for (prompt, expected) in [("quiet", ""), ("scheduled", "done")] {
             let job = store.create(cron::Draft {
                 prompt: prompt.into(), deliver: format!("channel:route-{}", "a".repeat(64)), paused: true,
@@ -1059,6 +1087,29 @@ mod tests {
                 let turn_id = marker["turn_id"].as_str().expect("a projected turn id");
                 assert_eq!(marker["message_id"], format!("{turn_id}-row-1"));
                 assert_eq!(marker["turn_status"], "complete");
+                // A running reply that is still a marker prefix stays hidden.
+                let mut growing = view.history.clone();
+                let turn = growing.turns.last_mut().unwrap();
+                turn.status = mercury_engine::Status::Running;
+                if let mercury_engine::Entry::Assistant { text, .. } = turn.entries.last_mut().unwrap() {
+                    *text = "`[SI".into();
+                }
+                let projected = transcript(&chat, &growing, Some(&view.authority));
+                assert_eq!(projected[1]["display_kind"], "hidden", "{projected:?}");
+                assert_eq!(projected[1]["text"], "", "{projected:?}");
+                // A steer and an ordinary answer do not resurrect the earlier marker.
+                let mut steered = view.history.clone();
+                let turn = steered.turns.last_mut().unwrap();
+                turn.entries.push(mercury_engine::Entry::User { text: "steer".into() });
+                turn.entries.push(mercury_engine::Entry::Assistant {
+                    text: "A real answer.".into(), calls: vec![], continuation: None,
+                });
+                let projected = transcript(&chat, &steered, Some(&view.authority));
+                assert_eq!(projected[1]["display_kind"], "hidden", "{projected:?}");
+                assert_eq!(projected[3]["text"], "A real answer.", "{projected:?}");
+                // The inverse: the same marker in an ordinary chat stays visible.
+                let ordinary = transcript(&chat, &view.history, None);
+                assert_eq!(ordinary[1]["text"], "`[SILENT]`", "{ordinary:?}");
                 quiet_chat = Some(chat.clone());
                 assert_eq!(transcript(&chat, &view.history, Some(&view.authority)), rows);
                 drop(view);
@@ -1068,6 +1119,7 @@ mod tests {
                     assert_eq!(page["messages"][1][key], rows[1][key], "{key}");
                 }
             } else {
+                normal_chat = Some(chat.clone());
                 assert_eq!(result.delivery.unwrap().status, DeliveryStatus::MissingRoute);
                 let view = lock(&session.view);
                 let rows = transcript(&chat, &view.history, Some(&view.authority));
@@ -1080,6 +1132,31 @@ mod tests {
                 assert_eq!(receipt.result.as_ref().unwrap()["silenced"], serde_json::Value::Null);
             }
         }
+        // Previews: an automation marker is not a reply, and an ordinary chat keeps it.
+        let human = gateway.shared.library.create_session(None, None).unwrap();
+        mercury_engine::restore_conversation(&human.directory, json!({"version":1,"turns":[{
+            "prompt":"print the marker","model":"fixture",
+            "entries":[{"role":"assistant","text":"[SILENT]","calls":[]}],
+            "status":{"state":"complete"}}]})).unwrap();
+        let peer = Peer {
+            id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true,
+            local_native: true, principal: None, allow_unattached: false,
+            verified_identity: None, member: None, provider_admin: true,
+        };
+        let listed = gateway.shared.dispatch("session.list", &json!({"scope":"stored","limit":100}), &peer).await.unwrap();
+        let row = |id: &str| listed["sessions"].as_array().unwrap().iter()
+            .find(|row| row["id"] == id).cloned().unwrap();
+        assert_eq!(row(quiet_chat.as_deref().unwrap())["last_reply"], Value::Null);
+        assert_eq!(row(normal_chat.as_deref().unwrap())["last_reply"], "done");
+        assert_eq!(row(&human.id)["last_reply"], "[SILENT]");
+        let url = format!("{}/api/sessions?limit=100", gateway.http_url());
+        let page: Value = reqwest::Client::new().get(url)
+            .bearer_auth(gateway.token()).send().await.unwrap().json().await.unwrap();
+        let row = |id: &str| page["sessions"].as_array().unwrap().iter()
+            .find(|row| row["id"] == id).cloned().unwrap();
+        assert_eq!(row(quiet_chat.as_deref().unwrap())["last_reply_preview"], Value::Null);
+        assert_eq!(row(normal_chat.as_deref().unwrap())["last_reply_preview"], "done");
+        assert_eq!(row(&human.id)["last_reply_preview"], "[SILENT]");
         gateway.shutdown().await.unwrap();
         server.abort();
         // A restart reads the verdict from the durable admission, not from this process.

@@ -168,10 +168,7 @@ pub fn quiet_turn(turn: &Turn) -> bool {
 pub fn is_quiet_reply(text: &str) -> bool {
     let text = text.trim();
     if text.len() > 96 { return false; }
-    let text: String = text.chars().filter(|character| !matches!(character,
-        '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
-        '\u{2060}'..='\u{2069}' | '\u{feff}'
-    )).collect();
+    let text: String = text.chars().filter(|character| !is_invisible(*character)).collect();
     let mut marker = text.trim();
     if let Some(fenced) = marker.strip_prefix("```").and_then(|body| body.strip_suffix("```")) {
         if let Some((_, body)) = fenced.split_once('\n') {
@@ -186,6 +183,58 @@ pub fn is_quiet_reply(text: &str) -> bool {
     let token = closed.unwrap_or(inner).trim().to_ascii_uppercase();
     matches!(token.as_str(), "SILENT" | "SLENT" | "SLIENT")
         || (closed.is_none() && "SILENT".starts_with(&token))
+}
+
+/// Whether more text could still turn this into a whole silence marker.
+///
+/// A running turn's reply is projected as it grows, so a partial marker (`[SI`, an
+/// opening backtick, an unclosed fence) must already be withheld; anything that has
+/// diverged from every marker form is not. It errs towards withholding: a false
+/// positive hides text only until it diverges.
+pub fn could_be_quiet_reply(text: &str) -> bool {
+    let text = text.trim();
+    // The length limit is checked before invisibles are stripped, and appending only grows it.
+    if text.len() > 96 { return false; }
+    let text: String = text.chars().filter(|character| !is_invisible(*character)).collect();
+    could_be_marker(text.trim())
+}
+
+fn could_be_marker(mut marker: &str) -> bool {
+    loop {
+        // A fenced block drops its language line; the closing fence may still be coming.
+        if let Some(fenced) = marker.strip_prefix("```") {
+            let Some((_, body)) = fenced.split_once('\n') else { return true };
+            marker = body.trim_end();
+            marker = match marker.strip_suffix("```") {
+                Some(body) => body.trim(),
+                // A closing fence may still be arriving; its backticks are not content.
+                None => marker.trim_end_matches('`').trim_end(),
+            };
+            continue;
+        }
+        // Inline code may still be waiting for its closing backtick.
+        let Some(inline) = marker.strip_prefix('`') else { break };
+        marker = match inline.strip_suffix('`') {
+            Some(inner) => inner.trim(),
+            None => inline.trim_start(),
+        };
+    }
+    // An empty remainder can still grow into a marker.
+    let Some(inner) = marker.strip_prefix('[') else { return marker.is_empty() };
+    match inner.strip_suffix(']') {
+        Some(closed) => matches!(closed.trim().to_ascii_uppercase().as_str(), "SILENT" | "SLENT" | "SLIENT"),
+        // The closing bracket may still come, and a damaged token only needs that bracket.
+        None => {
+            let token = inner.trim().to_ascii_uppercase();
+            ["SILENT", "SLENT", "SLIENT"].iter().any(|accepted| accepted.starts_with(&token))
+        }
+    }
+}
+
+fn is_invisible(character: char) -> bool {
+    matches!(character,
+        '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
+        '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 #[cfg(test)]
@@ -234,6 +283,22 @@ mod tests {
             &["Example [SILENT]"][..],
         ] {
             assert!(!quiet_turn(&turn(content)), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn a_growing_reply_is_withheld_while_it_could_still_be_a_marker() {
+        for growing in [
+            "", "[", "[S", "[SI", "[SLENT", "[SLIENT", "[\u{200b}SI", "[ silent", "`", "`[SI",
+            "```", "```text", "```text\n[SI", "```text\n[SILENT]\n", "```text\n[SILENT]\n``",
+        ] {
+            assert!(could_be_quiet_reply(growing), "{growing:?}");
+        }
+        for content in [
+            "Hello", "[URGENT]", "[SILVER]", "[SILENT] then more", "`done`",
+            "```text\nReport", "Example [SILENT]",
+        ] {
+            assert!(!could_be_quiet_reply(content), "{content:?}");
         }
     }
 

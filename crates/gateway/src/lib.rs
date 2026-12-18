@@ -3155,12 +3155,12 @@ impl Shared {
                 rows.push(json!({"id":summary.id,"session_id":summary.id,"title":summary.title,"archived":summary.archived}));
                 continue;
             }
-            let (history, running) = if let Some(session) = sessions.get(&summary.id) {
+            let (history, running, authority) = if let Some(session) = sessions.get(&summary.id) {
                 let view = lock(&session.view);
-                (view.history.clone(), view.running)
+                (view.history.clone(), view.running, Some(view.authority.clone()))
             } else {
-                match read_history(&summary.directory) {
-                    Ok(history) => (history, false),
+                match read_record(&summary.directory) {
+                    Ok(record) => (record.history, false, record.authority),
                     Err(_) => {
                         eprintln!("Skipped conversation {} with an unreadable transcript", summary.id);
                         continue;
@@ -3176,15 +3176,7 @@ impl Shared {
                 .first()
                 .map(|t| shorten(&t.prompt, 160))
                 .unwrap_or_default();
-            // An intentionally silent routine has no reply to preview.
-            let last_reply = history.turns.last()
-                .filter(|turn| !mercury_engine::cron::quiet_turn(turn))
-                .and_then(|t| {
-                    t.entries.iter().rev().find_map(|e| match e {
-                        Entry::Assistant { text, .. } => Some(shorten(text, 160)),
-                        _ => None,
-                    })
-                });
+            let last_reply = visible_last_reply(&history, authority.as_ref());
             if filter.compact {
                 rows.push(json!({"current":false,"id":summary.id,"last_active":epoch_time(&summary.updated_at),
                     "message_count":message_count,"model":model,"preview":preview,"session_key":summary.id,
@@ -4073,7 +4065,7 @@ impl Shared {
             }
         }
         // Publish the held answer once, unless it was an intentional silence.
-        self.settle_finish(&session, &mut stream);
+        self.settle_finish(&session, &mut stream, restricted);
         if restricted {
             let turn = history.turns.get(initial_count).cloned();
             history = prior.clone();
@@ -4339,8 +4331,19 @@ impl Shared {
     }
 
     /// The turn ended: publish what the hold still owns unless it was silence.
-    fn settle_finish(&self, session: &LiveSession, stream: &mut TurnStream) {
+    fn settle_finish(&self, session: &LiveSession, stream: &mut TurnStream, restricted: bool) {
+        // A restricted turn's reply is never broadcast, and a sent delta cannot be withdrawn.
+        if restricted {
+            return;
+        }
         if let Some(held) = stream.hold.finish() {
+            self.publish_held(session, stream, held);
+        }
+    }
+
+    /// A steer closed the held reply: publish a real answer once, keep a marker quiet.
+    fn settle_boundary(&self, session: &LiveSession, stream: &mut TurnStream) {
+        if let Some(held) = stream.hold.boundary() {
             self.publish_held(session, stream, held);
         }
     }
@@ -4417,10 +4420,7 @@ impl Shared {
                 self.emit_locked(session, &id, &mut view, "clarify.request", payload);
             }
             Event::Correction { text } => {
-                // A steer closes a held reply: publish a real answer once, keep a marker quiet.
-                if let Some(held) = stream.hold.boundary() {
-                    self.publish_held(session, stream, held);
-                }
+                self.settle_boundary(session, stream);
                 self.emit(session,"message.correction",json!({"text":text,"turn_id":stream.id,"segment":stream.segment}));
                 stream.segment += 1;
                 stream.offset = 0;
@@ -4703,6 +4703,56 @@ fn mark_silenced(payload: &mut Value, quiet: bool) {
     }
 }
 
+/// Whether a turn is automation: work the gateway started itself, or a routine run.
+fn automation(receipt: Option<&Receipt>) -> bool {
+    receipt.is_some_and(|receipt| receipt.unattended
+        || receipt.input_id.as_deref().is_some_and(|id| id.starts_with("cron:")))
+}
+
+/// A turn is still growing while its admission has no outcome (or the stored turn says so).
+fn turn_running(turn: &mercury_engine::Turn, receipt: Option<&Receipt>) -> bool {
+    matches!(turn.status, Status::Running) || receipt.is_some_and(|receipt| receipt.outcome.is_none())
+}
+
+/// Whether this reply must be withheld from a viewer. In an automation turn a silence
+/// marker is the model's control text, and while the turn runs anything that could still
+/// become one is withheld too.
+fn withheld_reply(text: &str, running: bool) -> bool {
+    if running {
+        mercury_engine::cron::could_be_quiet_reply(text)
+    } else {
+        mercury_engine::cron::is_quiet_reply(text)
+    }
+}
+
+/// The admission of a turn, from the durable authority.
+fn turn_receipt<'a>(authority: Option<&'a Authority>, turn_index: usize) -> Option<&'a Receipt> {
+    authority?.receipts.iter().rev().find(|receipt| receipt.turn_index == Some(turn_index))
+}
+
+/// The last reply a viewer may read. An automation turn's marker is not a reply, but an
+/// ordinary chat that prints the literal marker keeps it.
+fn visible_last_reply(history: &History, authority: Option<&Authority>) -> Option<String> {
+    let index = history.turns.len().checked_sub(1)?;
+    let turn = &history.turns[index];
+    let receipt = turn_receipt(authority, index);
+    if automation(receipt) {
+        let last = turn.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        if let Some(text) = last
+            && withheld_reply(text, turn_running(turn, receipt))
+        {
+            return None;
+        }
+    }
+    turn.entries.iter().rev().find_map(|entry| match entry {
+        Entry::Assistant { text, .. } if !text.is_empty() => Some(shorten(text, 160)),
+        _ => None,
+    })
+}
+
 // The transcript emits one prompt row per turn and one row per entry.
 fn message_count(history: &History) -> usize {
     history.turns.iter().map(|turn| 1 + turn.entries.len()).sum()
@@ -4717,12 +4767,13 @@ fn turn_transcript<'a>(
     restored_at: Option<i64>, row_offset: usize, ordinals: std::ops::Range<usize>,
 ) -> impl Iterator<Item = Value> + 'a {
     let turn = &history.turns[turn_index];
-    // Silence is a turn-level verdict, and only automation turns may be silent: work the
-    // gateway started itself (a schedule, a loop, a peer) or a routine run. The admission
-    // is durable, so a reconnect or restart projects the same hidden row.
-    let automation = receipt.is_some_and(|receipt| receipt.unattended
-        || receipt.input_id.as_deref().is_some_and(|id| id.starts_with("cron:")));
-    let silenced = automation && mercury_engine::cron::quiet_turn(turn);
+    // Only automation turns may be silent: work the gateway started itself (a schedule, a
+    // loop, a peer) or a routine run. The admission is durable, so a reconnect or restart
+    // projects the same hidden rows. Each reply is judged on its own, so a marker stays
+    // hidden after a steer adds a real answer, and a literal marker in a human chat stays
+    // visible.
+    let automation = automation(receipt);
+    let running = turn_running(turn, receipt);
     let compacted = u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through));
     transcript_page::entries(turn, receipt, restored_at, ordinals).map(move |(ordinal, entry, timestamp)| {
         #[cfg(test)]
@@ -4734,7 +4785,7 @@ fn turn_transcript<'a>(
             Some(Entry::Assistant { text, calls, .. }) => {
                 // A routine's silence marker is the model's row, not a viewer's: keep its
                 // ordinal (so later row IDs and page cursors do not move) and withhold it.
-                let hidden = silenced && calls.is_empty() && mercury_engine::cron::is_quiet_reply(text);
+                let hidden = automation && calls.is_empty() && withheld_reply(text, running);
                 let mut message = if hidden {
                     json!({"role":"assistant","text":"","content":"","display_kind":"hidden"})
                 } else {
