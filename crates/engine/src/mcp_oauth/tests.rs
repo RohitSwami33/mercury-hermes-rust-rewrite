@@ -7,8 +7,8 @@ async fn mcp_oauth_requests_identify_mercury_and_refuse_redirects() {
 
 use axum::{Json, Router, extract::Query, routing::{get, post}};
 
-async fn token(data: &Path, server: &str) -> Result<Option<String>> {
-    Ok(authorization(data, data, server).await?.map(|grant| grant.bearer))
+async fn token(data: &Path, server: &str, server_url: &str) -> Result<Option<String>> {
+    Ok(authorization(data, data, server, server_url).await?.map(|grant| grant.bearer))
 }
 #[tokio::test]
 async fn discovers_registers_signs_in_and_refreshes() {
@@ -36,17 +36,18 @@ async fn discovers_registers_signs_in_and_refreshes() {
     sign_in(data.path(), data.path(), "srv", &format!("{base}/mcp"), open).await.unwrap();
     let path = token_path(data.path(), "srv");
     let original: Value = serde_json::from_str(&crate::secret::unseal(&std::fs::read_to_string(&path).unwrap()).unwrap()).unwrap();
-    let grant = authorization(data.path(), data.path(), "srv").await.unwrap().unwrap();
+    assert_eq!(original["server_url"], format!("{base}/mcp"), "sign-in records the URL the grant was granted for");
+    let grant = authorization(data.path(), data.path(), "srv", &format!("{base}/mcp")).await.unwrap().unwrap();
     assert_eq!(grant.bearer, "fresh", "an expired token is refreshed");
     let refreshed: Value = serde_json::from_str(&crate::secret::unseal(&std::fs::read_to_string(&path).unwrap()).unwrap()).unwrap();
     assert_eq!(original["authorization_id"], refreshed["authorization_id"]);
-    assert!(current_authorization(data.path(), "srv").unwrap().is_some_and(|current| current == grant));
+    assert!(current_authorization(data.path(), "srv", &format!("{base}/mcp")).unwrap().is_some_and(|current| current == grant));
     sign_in(data.path(), data.path(), "srv", &format!("{base}/mcp"), open).await.unwrap();
-    let replacement = authorization(data.path(), data.path(), "srv").await.unwrap().unwrap();
+    let replacement = authorization(data.path(), data.path(), "srv", &format!("{base}/mcp")).await.unwrap().unwrap();
     assert_ne!(grant.identity, replacement.identity, "explicit sign-in starts a new grant");
     std::fs::remove_file(path).unwrap();
-    assert!(current_authorization(data.path(), "srv").unwrap().is_none());
-    assert_eq!(token(data.path(), "other").await.unwrap(), None);
+    assert!(current_authorization(data.path(), "srv", &format!("{base}/mcp")).unwrap().is_none());
+    assert_eq!(token(data.path(), "other", "https://other.example/mcp").await.unwrap(), None);
 
     // The sign-in window still belongs to the profile that opened it. A
     // callback after name reuse cannot even create the token lock file.
@@ -64,6 +65,43 @@ async fn discovers_registers_signs_in_and_refreshes() {
     }).await;
     assert!(format!("{:#}", result.unwrap_err()).contains("created again"));
     assert!(!plugin.exists());
+}
+
+#[tokio::test]
+async fn a_grant_is_not_used_for_a_server_url_it_was_not_granted_for() {
+    let data = tempfile::tempdir().unwrap();
+    let path = token_path(data.path(), "srv");
+    let mut record = json!({"access_token": "a-one", "expires_at": now() + 3600, "authorization_id": "id-1",
+        "resource": "https://mcp.example/mcp"});
+    record["server_url"] = json!("https://mcp.example/mcp");
+    save(&path, &record).unwrap();
+    let grant = authorization(data.path(), data.path(), "srv", "https://MCP.Example:443/mcp/").await.unwrap()
+        .expect("an equivalent origin keeps the grant");
+    assert_eq!(grant.bearer, "a-one");
+    assert!(current_authorization(data.path(), "srv", "https://MCP.Example:443/mcp/").unwrap().is_some_and(|current| current == grant));
+    assert!(authorization(data.path(), data.path(), "srv", "https://moved.example/mcp").await.unwrap().is_none(),
+        "a grant made at another URL is not attached to requests sent there");
+    assert!(authorization(data.path(), data.path(), "srv", "https://mcp.example/other").await.unwrap().is_none());
+    assert!(current_authorization(data.path(), "srv", "https://moved.example/mcp").unwrap().is_none());
+    assert!(!grant_bound_to(data.path(), "srv", "https://moved.example/mcp"));
+    assert!(grant_bound_to(data.path(), "srv", "https://mcp.example/mcp"));
+}
+
+#[tokio::test]
+async fn a_grant_from_before_the_binding_adopts_the_url_it_is_first_used_with() {
+    let data = tempfile::tempdir().unwrap();
+    let path = token_path(data.path(), "srv");
+    let expiry = now() + 3600;
+    save(&path, &json!({"access_token": "legacy", "expires_at": expiry, "authorization_id": "id-legacy",
+        "resource": "https://mcp.example/mcp"})).unwrap();
+    let first = authorization(data.path(), data.path(), "srv", "https://mcp.example/mcp").await.unwrap()
+        .expect("a legacy grant stays usable at the URL it is first used with");
+    assert_eq!(first.bearer, "legacy");
+    let stamped: Value = serde_json::from_str(&crate::secret::unseal(std::fs::read_to_string(&path).unwrap().trim()).unwrap()).unwrap();
+    assert_eq!(stamped["server_url"], "https://mcp.example/mcp", "the first use records the URL");
+    assert_eq!(stamped["expires_at"].as_i64(), Some(expiry), "adoption keeps the recorded expiry");
+    assert!(authorization(data.path(), data.path(), "srv", "https://other.example/mcp").await.unwrap().is_none(),
+        "a URL change after adoption is caught");
 }
 
 #[test]
@@ -91,8 +129,8 @@ async fn a_refresh_reply_without_a_token_is_retried_next_time() {
     let data = tempfile::tempdir().unwrap();
     save(&token_path(data.path(), "srv"), &json!({"access_token": "old", "refresh_token": "r-1", "expires_at": 0,
         "client_id": "c-1", "token_endpoint": format!("{base}/token"), "resource": format!("{base}/mcp")})).unwrap();
-    assert_eq!(token(data.path(), "srv").await.unwrap(), None);
-    assert_eq!(token(data.path(), "srv").await.unwrap().as_deref(), Some("fresh"), "the refresh token was kept and tried again");
+    assert_eq!(token(data.path(), "srv", &format!("{base}/mcp")).await.unwrap(), None);
+    assert_eq!(token(data.path(), "srv", &format!("{base}/mcp")).await.unwrap().as_deref(), Some("fresh"), "the refresh token was kept and tried again");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 #[tokio::test]
@@ -105,7 +143,7 @@ async fn a_public_grant_refuses_loopback_before_refreshing() {
         "token_endpoint": "http://127.0.0.1:1/token",
         "resource": "https://mcp.example/mcp"
     })).unwrap();
-    let error = authorization(profile.path(), profile.path(), "srv").await.err().expect("public grant must be refused");
+    let error = authorization(profile.path(), profile.path(), "srv", "https://mcp.example/mcp").await.err().expect("public grant must be refused");
     assert!(error.to_string().contains("cannot refresh through loopback"), "{error}");
 }
 
@@ -129,7 +167,7 @@ async fn two_chats_share_a_rotated_refresh_token() {
     let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
     let data = tempfile::tempdir().unwrap();
     save(&token_path(data.path(), "fixture"), &json!({"refresh_token":"old","expires_at":0,"token_endpoint":url,"client_id":"fixture","resource":url})).unwrap();
-    let (first, second) = tokio::join!(token(data.path(), "fixture"), token(data.path(), "fixture"));
+    let (first, second) = tokio::join!(token(data.path(), "fixture", &url), token(data.path(), "fixture", &url));
     assert_eq!(first.unwrap().as_deref(), Some("fresh"));
     assert_eq!(second.unwrap().as_deref(), Some("fresh"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
