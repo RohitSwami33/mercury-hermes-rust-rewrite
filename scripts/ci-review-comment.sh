@@ -17,11 +17,16 @@ workflows=${WORKFLOWS:-$'Build\nStandards\nSecurity'}
 marker='<!-- mercury-ci-review -->'
 here=$(dirname "$0")
 
-if [[ -z "$pr" ]]; then
-  # A pull request from a fork has no pull_requests in its workflow_run event: look it up.
-  pr=$(gh api "repos/$repo/commits/$sha/pulls" --jq '[.[] | select(.state == "open")][0].number // empty' 2>/dev/null || true)
-  [[ -n "$pr" ]] || pr=$(gh pr list -R "$repo" --state open --search "$sha" --json number --jq '.[0].number // empty')
+# A workflow event can suggest an upstream PR number for a fork run. Resolve
+# repository-local associations before looking up a number or editing a comment.
+candidates=$(TARGET_REPO=$repo HEAD_COMMIT=$sha gh api "repos/$repo/commits/$sha/pulls" --paginate \
+  --jq '.[] | select(.state == "open" and .head.sha == env.HEAD_COMMIT and (.base.repo.full_name | ascii_downcase) == (env.TARGET_REPO | ascii_downcase)) | .number')
+if [[ -z "$candidates" ]]; then
+  candidates=$(HEAD_COMMIT=$sha gh pr list -R "$repo" --state open --search "$sha" --json number,headRefOid \
+    --jq '.[] | select(.headRefOid == env.HEAD_COMMIT) | .number')
 fi
+# Preserve the supplied target if several local PRs share this commit.
+pr=$(awk -v hint="$pr" 'NR == 1 { first = $1 } $1 == hint { first = $1; exit } END { print first }' <<<"$candidates")
 [[ -n "$pr" ]] || { echo "No open pull request has $sha as its head."; exit 0; }
 # Report only on the pull request's current head: an older push's results would mislead.
 head=$(gh api "repos/$repo/pulls/$pr" --jq .head.sha)
@@ -31,8 +36,8 @@ head=$(gh api "repos/$repo/pulls/$pr" --jq .head.sha)
 runs=$(gh api "repos/$repo/actions/runs?head_sha=$sha&per_page=100" --paginate \
   --jq '.workflow_runs[] | select(.event == "pull_request" and .conclusion != "skipped") | [.name, .id, .run_number, .run_attempt, .status, (.conclusion // "")] | @tsv' |
   sort -t$'\t' -k1,1 -k3,3nr -k4,4nr |
-  awk -F'\t' -v workflows="$workflows" '
-    BEGIN { split(workflows, names, "\n"); for (i in names) report[names[i]] = 1 }
+  WORKFLOWS="$workflows" awk -F'\t' '
+    BEGIN { split(ENVIRON["WORKFLOWS"], names, "\n"); for (i in names) report[names[i]] = 1 }
     report[$1] && !seen[$1]++')
 [[ -n "$runs" ]] || { echo "No CI workflows yet for $sha."; exit 0; }
 jobs=$(while IFS=$'\t' read -r name id _; do

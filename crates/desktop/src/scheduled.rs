@@ -871,7 +871,9 @@ impl Scheduled {
             let chip_ink = tone(chip, dark);
             let dot = container(Space::new().width(7).height(7)).style(move |_| ui::panel(chip_ink, 4.0, None));
             let ink = if selected { roles::ink(dark, 1.0) } else { roles::ink(dark, 0.78) };
-            list = list.push(button(container(row![dot, text(short(job.title(), 30)).size(13).font(if selected { ui::medium() } else { iced::Font::DEFAULT }).color(ink).width(Fill),
+            let title = text(short(job.title(), 30)).size(13).color(ink).width(Fill);
+            let title = if selected { title.font(ui::medium()) } else { title };
+            list = list.push(button(container(row![dot, title,
                     text(tr(chip)).size(11).font(mono()).color(chip_ink)].spacing(10).align_y(Alignment::Center)).center_y(Fill))
                 .height(40).padding([0, 10]).width(Fill)
                 .on_press(Action::Select(job.id.clone()))

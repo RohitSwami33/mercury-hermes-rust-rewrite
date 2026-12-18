@@ -374,17 +374,23 @@ impl Shared {
         Ok(result)
     }
 
-    pub(crate) async fn profile_method(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
-        let unknown = || RpcError::new(-32601, "method_not_found", format!("Method not implemented by the Rust gateway: {method}"));
-        // Clients on any connection read -32601 as a missing method, so the name is checked before access.
-        if !METHODS.contains(&method) {
-            return Err(unknown());
-        }
+    fn legacy_profile_read(method: &str, params: &Value, peer: &Peer) -> bool {
         // Stock Desktop probes readiness on its legacy connection before opening a chat.
         let startup_read = matches!(method, "onboarding.state" | "setup.runtime_check" | "setup.status");
-        if !peer.canonical && !startup_read {
-            return Err(RpcError::unsupported("A native session is required"));
-        }
+        // Token-authenticated stock clients open the agent and its saved
+        // sessions before they have a native chat. Keep writes native-only.
+        let stock_read = peer.stock_profile_reader()
+            && (matches!(method, "projects.tree" | "projects.list" | "projects.get"
+                | "profiles.list" | "profiles.describe" | "complete.slash" | "command.complete"
+                | "command.resolve" | "command.dispatch"
+                | "projects.project_sessions" | "session.most_recent" | "model.options"
+                | "plugins.list" | "mcp.servers.list" | "cron.status")
+                || (matches!(method, "plugins.manage" | "cron.manage")
+                    && (params["action"].is_null() || params["action"] == "list")));
+        startup_read || stock_read
+    }
+
+    fn check_profile_control(method: &str, params: &Value, peer: &Peer) -> Result<(), RpcError> {
         // Writes need the private local client, like `cron.manage` changes. Upstream
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
@@ -408,6 +414,19 @@ impl Shared {
         {
             return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
         }
+        Ok(())
+    }
+
+    pub(crate) async fn profile_method(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
+        let unknown = || RpcError::new(-32601, "method_not_found", format!("Method not implemented by the Rust gateway: {method}"));
+        // Clients on any connection read -32601 as a missing method, so the name is checked before access.
+        if !METHODS.contains(&method) {
+            return Err(unknown());
+        }
+        if !peer.canonical && !Self::legacy_profile_read(method, params, peer) {
+            return Err(RpcError::unsupported("A native session is required"));
+        }
+        Self::check_profile_control(method, params, peer)?;
         let library = self.library.clone();
         match method {
             "session.search" => {
@@ -544,7 +563,7 @@ impl Shared {
                 // bot_mode_protocol: true — the engine injects the roster
                 // protocol section + message_agent tool into canonical Bot
                 // Chat sessions (gateway marks them at open; engine gate).
-                let hosted = !self.mount.is_empty();
+                let hosted = !self.mount.is_empty() || !peer.canonical;
                 let profiles = blocking(move || {
                     if hosted { Ok(vec![library.current_profile()]) } else { library.registry()?.profiles() }
                 }).await?;
@@ -562,7 +581,7 @@ impl Shared {
             }
             "profiles.describe" => {
                 let requested = optional_string(params, "name")?;
-                let hosted = !self.mount.is_empty();
+                let hosted = !self.mount.is_empty() || !peer.canonical;
                 if hosted && requested.is_some_and(|name| name != self.profile_name && name != self.profile_id && name != "current") {
                     return Err(RpcError::new(4403, "permission_denied", "This authority describes its own profile"));
                 }
@@ -1262,9 +1281,9 @@ impl Shared {
             "subagent.interrupt" => self.subagent_interrupt(params, peer).await,
             "subagent.steer" => self.subagent_steer(params, peer).await,
             "subagent.tail" => self.subagent_tail(params, peer).await,
-            "image.attach" => self.native_image_attach(params, peer).await,
-            "image.attach_bytes" => self.native_image_attach_bytes(params, peer).await,
-            "image.detach" => self.native_image_detach(params, peer).await,
+            "image.attach" | "image.attach_bytes" | "image.detach" | "media.attach" | "media.attach_bytes" => {
+                self.staging_method(method, params, peer).await
+            }
             "rollback.list" | "rollback.diff" | "rollback.restore" | "rollback.session_diff" => {
                 self.workspace_recovery(method, params, peer).await
             }

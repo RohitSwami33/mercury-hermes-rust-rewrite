@@ -166,7 +166,7 @@ impl TerminalPathKey {
     }
 }
 
-fn path_identity(dir: &Dir, path: &Path) -> Result<Option<(u64, u64)>> {
+pub(crate) fn path_identity(dir: &Dir, path: &Path) -> Result<Option<(u64, u64)>> {
     let metadata = match dir.symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

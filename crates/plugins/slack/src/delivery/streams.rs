@@ -231,16 +231,15 @@ async fn status(
     status: &str,
     cancel: &CancellationToken,
 ) -> Result<(), DeliveryResult> {
+    let mut body = json!({"channel_id":room.chat,"thread_ts":thread,"status":status});
+    // Slack applies a title only when setStatus creates the session. Either
+    // progress or the completed reply may reach the thread first.
+    if let Some(title) = &connection.settings.agent_session_title {
+        body["title"] = json!(title);
+    }
     let result = connection
         .api
-        .scoped(
-            ingress,
-            "agents.sessions.setStatus",
-            json!({
-                "channel_id":room.chat,"thread_ts":thread,"status":status,
-            }),
-            cancel,
-        )
+        .scoped(ingress, "agents.sessions.setStatus", body, cancel)
         .await
         .map_err(failure)?;
     if result["agent_status"] != status {
