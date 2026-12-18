@@ -300,6 +300,9 @@ mod tests {
         ] {
             assert!(!could_be_quiet_reply(content), "{content:?}");
         }
+        // The 96-character bound is checked before appending can only grow the text.
+        assert!(could_be_quiet_reply(&format!("[{}SILENT]", " ".repeat(88))));
+        assert!(!could_be_quiet_reply(&format!("[{}SILENT]", " ".repeat(89))));
     }
 
     #[test]
