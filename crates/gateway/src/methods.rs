@@ -64,6 +64,8 @@ pub(super) const METHODS: &[&str] = &[
     "mcp.servers.set_api_key",
     "mcp.servers.status",
     "mcp.servers.test",
+    "media.attach",
+    "media.attach_bytes",
     "model.options",
     "onboarding.state",
     "plugins.catalog.lookup",
@@ -153,6 +155,8 @@ pub(super) const METHODS: &[&str] = &[
 
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
+    // Reads a file on this host.
+    "media.attach",
     "mcp.servers.add",
     "mcp.servers.oauth.callback",
     "mcp.servers.oauth.cancel",
@@ -1404,7 +1408,7 @@ use small_verbs::{
 };
 
 /// One `cron.manage` list row, shared with the native cron methods.
-fn cron_job_row(job: &cron::Job) -> Value {
+pub(super) fn cron_job_row(job: &cron::Job) -> Value {
     json!({"job_id":job.id,"name":job.name,"prompt_preview":job.prompt.chars().take(120).collect::<String>(),"model":job.model,"provider":job.provider,
         "schedule":job.draft().schedule,"repeat":job.repeat.times,"deliver":job.deliver,"next_run_at":job.next_run_at,"last_run_at":job.last_run_at,
         "last_status":job.last_status,"last_error":job.last_error,"enabled":job.enabled,"state":job.state,"paused_at":job.paused_at,"workdir":job.workdir,

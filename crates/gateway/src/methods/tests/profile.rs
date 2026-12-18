@@ -1540,3 +1540,25 @@ async fn projects_create_blank_primary_path_falls_back_to_first_folder() {
     assert_eq!(shared.library.projects().unwrap().len(), 1);
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn mobile_token_can_read_project_tree_but_cannot_change_profile_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), Config::from_env())).await.unwrap();
+    let mut principal = crate::permissions::Principal::full(gateway.shared.profile_id.clone(), "owner".into());
+    principal.stock_profile_ticket = true;
+    let mobile = Peer { canonical: false, provider_admin: true, principal: Some(principal), ..peer(false) };
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &mobile).await;
+    let session = gateway.shared.library.create_session(None, Some("Mobile fixture")).unwrap();
+    assert_eq!(call("session.most_recent", json!({})).await.unwrap()["session_id"], session.id);
+    let tree = call("projects.tree", json!({})).await.unwrap();
+    assert!(tree["projects"].is_array());
+    for method in ["plugins.manage", "cron.manage"] {
+        assert!(call(method, json!({"action":"list"})).await.is_ok(), "{method}");
+        assert!(call(method, json!({"action":"remove"})).await.is_err());
+    }
+    assert!(call("projects.create", json!({"name":"No"})).await.is_err());
+    let restricted = Peer { canonical:false, ..peer(false) };
+    assert!(gateway.shared.dispatch("projects.tree", &json!({}), &restricted).await.is_err());
+    gateway.shutdown().await.unwrap();
+}
