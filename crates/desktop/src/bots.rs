@@ -378,6 +378,14 @@ fn merge_host_groups(cache: &mut std::collections::BTreeMap<String, Vec<RemoteGr
     rows
 }
 
+/// A `groups.list` row arrives without a profile: it belongs to the connection that listed it.
+/// Binding it where the listing arrives is what lets display, open, confirmation and the write
+/// agree on one owner instead of falling back to `default`.
+fn scoped_group(mut group: RemoteGroup, owner: Option<&str>) -> RemoteGroup {
+    group.profile = owner.map(str::to_owned);
+    group
+}
+
 /// Whether a roster reply belongs to this window's connection, generation and request.
 fn roster_reply_current(app:&Mercury,key:&str,epoch:u64,revision:u64)->bool {
     app.chat.route_key().as_deref()==Some(key) && app.run_id==epoch && app.bots.remote_key==key && app.bots.remote_revision==revision
@@ -396,9 +404,10 @@ fn unread_note(unread:&[String])->Option<String> {
     (!unread.is_empty()).then(|| crate::tr_format!("Showing the last known groups for: {}", "显示以下配置文件的最近已知群聊：{}", "顯示以下設定檔的最近已知群組：{}", unread.join(", ")))
 }
 
-/// Whether the row belongs to the profile this window is attached to.
+/// Whether the row's owner is the profile this window serves. A row whose owner is not
+/// established is withheld on a named route, never sent to `default` on its behalf.
 fn same_profile(group: &RemoteGroup, active_profile: Option<&str>) -> bool {
-    group.profile.as_deref().is_none_or(|profile| owns_profile(Some(profile), active_profile))
+    owns_profile(group.profile.as_deref(), active_profile)
 }
 
 /// Whether a row's profile is the one this window serves.
@@ -496,7 +505,7 @@ pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
         },
         Action::RemoteGroupsLoaded(key,epoch,revision,result) if roster_reply_current(app,&key,epoch,revision)=>match result {
             Ok(GroupListing::Host{rows,unread})=>{app.bots.remote_groups=merge_host_groups(&mut app.bots.remote_group_cache,rows,&unread);app.bots.remote_unread=unread;},
-            Ok(GroupListing::Scoped(rows))=>{app.bots.remote_group_cache.clear();app.bots.remote_unread.clear();app.bots.remote_groups=rows;},
+            Ok(GroupListing::Scoped(rows))=>{let owner=active_profile(app);app.bots.remote_group_cache.clear();app.bots.remote_unread.clear();app.bots.remote_groups=rows.into_iter().map(|group|scoped_group(group,owner.as_deref())).collect();},
             Err(error)=>app.bots.error=Some(error),
         },
         Action::Open(id)=>return remote_open(app,id,true,None),
@@ -890,8 +899,9 @@ mod host_tests {
         assert_eq!(group_label(&row("g4","Team","default","p4"), None), "Team");
         assert!(same_profile(&row("g1","Team","worker","p1"), Some("worker")));
         assert!(!same_profile(&row("g2","Team","studio","p2"), Some("worker")));
-        let unlabelled = RemoteGroup { profile:None, profile_id:None, ..row("g5","Team","","") };
-        assert!(same_profile(&unlabelled, Some("worker")), "an old gateway has one profile");
+        let unowned = RemoteGroup { profile:None, profile_id:None, ..row("g5","Team","","") };
+        assert!(!same_profile(&unowned, Some("worker")), "an unowned row is withheld on a named route");
+        assert!(same_profile(&unowned, None), "a window that serves no named profile still reads it");
     }
 
     #[test]
@@ -900,8 +910,8 @@ mod host_tests {
         assert_eq!(unread_note(&["worker".into(), "studio".into()]).unwrap(), "Showing the last known groups for: worker, studio");
     }
 
-    fn remote_app(app: &mut Mercury) -> String {
-        let route = route(None, false);
+    fn remote_app_on(app: &mut Mercury, profile: Option<&str>, stock: bool) -> String {
+        let route = route(profile, stock);
         let key = route.view_key().unwrap();
         let root = app.library.as_ref().unwrap().root().to_owned();
         app.chat.connection = Some(super::super::remote::Connection::new(root, route, app.config.clone()));
@@ -909,6 +919,10 @@ mod host_tests {
         app.bots.remote_revision = 3;
         app.bots.remote_key = key.clone();
         key
+    }
+    fn remote_app(app: &mut Mercury) -> String { remote_app_on(app, None, false) }
+    fn group_row(id:&str, name:&str, profile:Option<&str>)->RemoteGroup {
+        RemoteGroup { id:id.into(), name:name.into(), members:vec![], profile:profile.map(str::to_owned), profile_id:None }
     }
 
     #[test]
@@ -1100,5 +1114,106 @@ mod host_tests {
             "the fallback ran once, for the refusal only");
         conn.close();
         server.abort();
+    }
+
+    fn scoped_listing(id:&str, name:&str)->Result<GroupListing, String> {
+        Ok(GroupListing::Scoped(vec![serde_json::from_value::<RemoteGroup>(json!({"id":id,"name":name})).unwrap()]))
+    }
+
+    /// A `groups.list` row arrives without a profile. On a named route it belongs to the
+    /// connection that listed it, so Edit opens that row instead of reporting it is `default`'s.
+    #[test]
+    fn a_scoped_group_on_a_named_route_is_edited_on_that_profile() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let key = remote_app_on(&mut app, Some("worker"), true);
+            let _ = update_remote(&mut app, Action::RemoteGroupsLoaded(key, 7, 3, scoped_listing("g1", "Local")));
+            let listed = app.bots.remote_groups.first().cloned().expect("the scoped row is listed");
+            assert_eq!(listed.profile.as_deref(), Some("worker"), "the listing's own connection owns the row");
+            let labels = crate::profiles::tests::text_labels(remote_sidebar(&app));
+            assert!(labels.iter().any(|label| label == "Local"), "{labels:?}");
+            assert_eq!(labels.iter().filter(|label| *label == "Edit").count(), 1, "{labels:?}");
+            assert_eq!(labels.iter().filter(|label| *label == "Delete").count(), 1, "{labels:?}");
+            let _ = update_remote(&mut app, Action::EditGroup("g1".into(), listed.profile.clone()));
+            assert!(app.bots.error.is_none(), "{:?}", app.bots.error);
+            assert_eq!(app.bots.group_form.as_ref().map(|form| form.0.as_str()), Some("Local"), "the row's own name reaches the form");
+            assert_eq!(app.bots.remote_editing.as_ref().and_then(|key| key.profile.as_deref()), Some("worker"), "the edit carries the row's owner");
+            let _ = update_remote(&mut app, Action::SaveGroup);
+            assert!(app.bots.remote_busy, "the save is written on the row's profile");
+            assert!(app.bots.error.is_none(), "{:?}", app.bots.error);
+        });
+    }
+
+    /// The same row's Delete opens its confirmation and lets the write through on its profile.
+    #[test]
+    fn a_scoped_group_on_a_named_route_is_deleted_on_that_profile() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let key = remote_app_on(&mut app, Some("worker"), true);
+            let _ = update_remote(&mut app, Action::RemoteGroupsLoaded(key, 7, 3, scoped_listing("g1", "Local")));
+            let listed = app.bots.remote_groups.first().cloned().expect("the scoped row is listed");
+            let _ = update_remote(&mut app, Action::DeleteGroup("g1".into(), listed.profile.clone()));
+            assert!(app.bots.error.is_none(), "{:?}", app.bots.error);
+            assert_eq!(app.bots.remote_deleting.as_ref().and_then(|key| key.profile.as_deref()), Some("worker"), "the confirmation carries the row's owner");
+            let labels = crate::profiles::tests::text_labels(remote_view(&app));
+            assert!(labels.iter().any(|label| label == "Delete Local?"), "{labels:?}");
+            let _ = update_remote(&mut app, Action::ConfirmDelete);
+            assert!(app.bots.remote_busy, "the delete is written on the row's profile");
+            assert!(app.bots.error.is_none(), "{:?}", app.bots.error);
+        });
+    }
+
+    /// Moving the window to another profile leaves the row it listed no actionable path.
+    #[test]
+    fn switching_profiles_withholds_the_actions_of_the_previous_rosters_rows() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let _ = remote_app_on(&mut app, Some("worker"), true);
+            app.bots.remote_groups = vec![group_row("g1", "Local", Some("worker"))];
+            let _ = remote_app_on(&mut app, Some("studio"), true);
+            let before = app.chat.connection.clone().unwrap();
+            let _ = remote_open(&mut app, "g1".into(), false, Some("worker".into()));
+            assert!(app.bots.error.is_some(), "a row from the previous profile is not opened");
+            assert!(std::sync::Arc::ptr_eq(app.chat.connection.as_ref().unwrap(), &before), "the chat the window now serves stays usable");
+            for stale in [Action::EditGroup("g1".into(), Some("worker".into())), Action::DeleteGroup("g1".into(), Some("worker".into()))] {
+                app.bots.error = None;
+                let _ = update_remote(&mut app, stale);
+                assert!(app.bots.error.is_some(), "a stale row offers no action");
+            }
+            assert!(app.bots.group_form.is_none() && app.bots.remote_deleting.is_none(), "neither form opened");
+            app.bots.group_form = Some(("Local".into(), Default::default()));
+            app.bots.remote_editing = Some(GroupKey { id: "g1".into(), profile: Some("worker".into()) });
+            app.bots.error = None;
+            let _ = update_remote(&mut app, Action::SaveGroup);
+            assert!(app.bots.error.is_some() && !app.bots.remote_busy, "a stale edit is not written");
+            app.bots.group_form = None;
+            app.bots.remote_editing = None;
+            app.bots.remote_deleting = Some(GroupKey { id: "g1".into(), profile: Some("worker".into()) });
+            app.bots.error = None;
+            let _ = update_remote(&mut app, Action::ConfirmDelete);
+            assert!(app.bots.error.is_some() && !app.bots.remote_busy, "a stale delete is not written");
+            let labels = crate::profiles::tests::text_labels(remote_sidebar(&app));
+            assert_eq!(labels.iter().filter(|label| *label == "Edit").count(), 0, "{labels:?}");
+            assert_eq!(labels.iter().filter(|label| *label == "Delete").count(), 0, "{labels:?}");
+        });
+    }
+
+    /// A row whose owner cannot be established is withheld, never sent to `default` for it.
+    #[test]
+    fn an_unowned_row_on_a_named_route_withholds_its_actions() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let _ = remote_app_on(&mut app, Some("worker"), true);
+            app.bots.remote_groups = vec![group_row("g1", "Local", None)];
+            let labels = crate::profiles::tests::text_labels(remote_sidebar(&app));
+            assert!(labels.iter().any(|label| label == "Local"), "{labels:?}");
+            assert_eq!(labels.iter().filter(|label| *label == "Edit").count(), 0, "{labels:?}");
+            assert_eq!(labels.iter().filter(|label| *label == "Delete").count(), 0, "{labels:?}");
+            let _ = update_remote(&mut app, Action::EditGroup("g1".into(), None));
+            assert!(app.bots.error.is_some() && app.bots.group_form.is_none(), "the edit names no owner to write on");
+            app.bots.error = None;
+            let _ = update_remote(&mut app, Action::DeleteGroup("g1".into(), None));
+            assert!(app.bots.error.is_some() && app.bots.remote_deleting.is_none(), "the delete names no owner to write on");
+        });
     }
 }
