@@ -124,7 +124,7 @@ impl Page {
         ))?);
         Ok(Self {
             revision,
-            entries: parse_entries(raw),
+            entries: note_rows(raw).map(str::to_owned).collect(),
             modified_ms: modified
                 .map(|time| u64::try_from(time.as_millis()))
                 .transpose()?,
@@ -179,18 +179,20 @@ impl Page {
             id == self.id(index),
             "Unknown note ID. List the current notes again"
         );
-        let entry = self
-            .entries
+        self.entries
             .get(index)
-            .context("The note no longer exists")?;
-        ensure!(
-            self.entries.iter().filter(|other| *other == entry).count() == 1,
-            "Duplicate note. Resolve identical rows in the file before editing or deleting"
-        );
-        Ok(entry)
+            .map(String::as_str)
+            .context("The note no longer exists")
     }
 
     fn operation(&self, request: Request, target: Target) -> Result<Vec<Operation>> {
+        // The runtime store coalesces equal text when it writes. Even adding an
+        // unrelated entry would silently lose a manually duplicated Markdown row.
+        let mut seen = HashSet::new();
+        ensure!(
+            self.entries.iter().all(|row| seen.insert(row)),
+            "Duplicate note. Resolve identical rows in the file before changing notes"
+        );
         let (revision, args) = match request {
             Request::Add {
                 expected_revision,

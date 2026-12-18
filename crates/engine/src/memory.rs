@@ -750,11 +750,15 @@ fn parse_operations(
     Ok((operations, single))
 }
 
-fn parse_entries(raw: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
+fn note_rows(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(ENTRY_DELIMITER)
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
+}
+
+fn parse_entries(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    note_rows(raw)
         .filter(|entry| seen.insert(*entry))
         .map(str::to_owned)
         .collect()

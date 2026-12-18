@@ -66,6 +66,10 @@ fn ambiguous_rows_cannot_change_the_first_matching_note() -> Result<()> {
     fs::write(&file, &contents)?;
     let page = list(home, "memory")?;
     assert_eq!(page["entries"][2]["text"], "alpha");
+    assert_ne!(page["entries"][0]["id"], page["entries"][2]["id"]);
+    assert!(add(home, "memory", "new note").is_err());
+    assert!(manage(home, false, &change(&page, 1, None)).is_err());
+    assert_eq!(fs::read_to_string(&file)?, contents);
     for replacement in [Some("replaced"), None] {
         let result = manage(home, false, &change(&page, 2, replacement));
         assert!(result.unwrap_err().to_string().contains("Duplicate note"));
