@@ -55,21 +55,60 @@ pub(super) fn keep_files(
     Ok(())
 }
 
+/// The files of a recorded revision, once that revision's own digest proves them. A record missing
+/// either half is refused: its files, or the digest that vouches for them, are all the proof there is.
+fn verified_files(
+    name: &str,
+    revision: &str,
+    files: Option<String>,
+    recorded: Option<String>,
+) -> Result<BTreeMap<String, String>> {
+    let files = files.with_context(|| {
+        format!(
+            "The copy of {name} at revision {revision} was recorded without its files, so {name} cannot return to it"
+        )
+    })?;
+    let recorded = recorded.with_context(|| {
+        format!(
+            "The copy of {name} at revision {revision} was recorded without an integrity check, so {name} cannot return to it"
+        )
+    })?;
+    ensure!(
+        recorded == revision_digest(name, revision, &files),
+        "The copy of {name} at revision {revision} no longer holds the files recorded there"
+    );
+    serde_json::from_str(&files)
+        .with_context(|| format!("The copy of {name} at revision {revision} is damaged"))
+}
+
 /// The files `name` held at `revision`, if a copy from then or before it is kept and that copy is
 /// the one recorded there.
+///
+/// The latest revision either table records decides which copy that is, so a digest whose files row
+/// is gone is refused as a lost copy instead of being read as a revision that changed only state. A
+/// revision recorded in neither table keeps no copy, and the copy before it answers.
 fn files_at(
     db: &Connection,
     name: &str,
     revision: u64,
 ) -> Result<Option<BTreeMap<String, String>>> {
-    let kept: Option<(String, String, Option<String>)> = db
+    let kept: Option<(String, Option<String>, Option<String>)> = db
         .query_row(
-            "SELECT kept.revision, kept.files, integrity.digest
-             FROM skill_revision_files kept
-             LEFT JOIN skill_revision_integrity integrity
-                 ON integrity.name = kept.name AND integrity.revision = kept.revision
-             WHERE kept.name = ?1 AND CAST(kept.revision AS INTEGER) <= ?2
-             ORDER BY CAST(kept.revision AS INTEGER) DESC LIMIT 1",
+            "SELECT revision, files, digest FROM (
+                 SELECT kept.revision AS revision, kept.files AS files, integrity.digest AS digest
+                 FROM skill_revision_files kept
+                 LEFT JOIN skill_revision_integrity integrity
+                     ON integrity.name = kept.name AND integrity.revision = kept.revision
+                 WHERE kept.name = ?1
+                 UNION
+                 SELECT integrity.revision, NULL, integrity.digest
+                 FROM skill_revision_integrity integrity
+                 LEFT JOIN skill_revision_files kept
+                     ON kept.name = integrity.name AND kept.revision = integrity.revision
+                 WHERE integrity.name = ?1 AND kept.revision IS NULL
+             )
+             WHERE CAST(revision AS INTEGER) <= ?2
+             ORDER BY CAST(revision AS INTEGER) DESC LIMIT 1",
             params![name, revision as i64],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -77,18 +116,7 @@ fn files_at(
     let Some((revision, files, recorded)) = kept else {
         return Ok(None);
     };
-    let recorded = recorded.with_context(|| {
-        format!(
-            "The copy of {name} at revision {revision} was recorded without an integrity check, so {name} cannot return to it"
-        )
-    })?;
-    ensure!(
-        recorded == revision_digest(name, &revision, &files),
-        "The copy of {name} at revision {revision} no longer holds the files recorded there"
-    );
-    serde_json::from_str(&files)
-        .with_context(|| format!("The copy of {name} at revision {revision} is damaged"))
-        .map(Some)
+    verified_files(name, &revision, files, recorded).map(Some)
 }
 
 impl Store {

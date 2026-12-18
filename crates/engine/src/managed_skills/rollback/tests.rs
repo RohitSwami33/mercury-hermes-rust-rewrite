@@ -313,3 +313,51 @@ fn a_copy_recorded_without_an_integrity_check_is_refused_rather_than_certified()
         skill_md("Build, test, then ship carefully.")
     );
 }
+
+#[test]
+fn a_rollback_refuses_a_recorded_revision_whose_files_row_is_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::new(directory.path());
+    let first = approve_named(&store, create("deploy", "Build, then ship."));
+    let second = approve_named(&store, change("deploy", first, "Build, test, then ship."));
+    let third = approve_named(&store, change("deploy", second, "Ship carefully."));
+    // The digest proves a copy was recorded at revision 2; the files row is what was lost. Falling
+    // back to revision 1 would propose files nobody asked to return to.
+    damage(
+        directory.path(),
+        "DELETE FROM skill_revision_files WHERE name = 'deploy' AND revision = '2'",
+    );
+    let store = Store::new(directory.path());
+
+    let error = store.propose_rollback("deploy", second).unwrap_err().to_string();
+    assert!(error.contains("without its files"), "{error}");
+    assert!(store.reviews().unwrap().is_empty(), "a refused rollback publishes no review");
+    let active = store.read_snapshot("deploy").unwrap();
+    assert_eq!(active.skill.revision, third, "a refused rollback changes nothing");
+    assert_eq!(active.files["SKILL.md"], skill_md("Ship carefully."));
+}
+
+#[test]
+fn a_state_only_revision_still_returns_the_verified_copy_before_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::new(directory.path());
+    let first = approve_named(&store, create("deploy", "Build, then ship."));
+    let second = approve_named(&store, change("deploy", first, "Build, test, then ship."));
+    // Protecting and unprotecting change the revision and keep no copy: neither table records 3 or 4.
+    let protected = store.set_protected("deploy", second, true).unwrap().revision;
+    let unprotected = store.set_protected("deploy", protected, false).unwrap().revision;
+    assert_eq!((protected, unprotected), (3, 4));
+    approve_named(&store, change("deploy", unprotected, "Ship carefully."));
+
+    // Revision 3 is recorded in neither table, so the copy before it answers.
+    let back = Store::new(directory.path())
+        .propose_rollback("deploy", protected)
+        .unwrap();
+    let store = Store::new(directory.path());
+    store.resolve(&back.id, &back.revision, true).unwrap();
+    assert_eq!(
+        store.read_snapshot("deploy").unwrap().files["SKILL.md"],
+        skill_md("Build, test, then ship."),
+        "a revision recorded in neither table returns the copy before it"
+    );
+}
