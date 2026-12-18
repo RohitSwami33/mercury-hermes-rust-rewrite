@@ -8,6 +8,72 @@ use tempfile::tempdir;
 type Requests = Arc<Mutex<Vec<Value>>>;
 
 #[tokio::test]
+async fn mounted_provider_modules_read_only_their_bound_profile() {
+    use mercury_engine::credentials::EndpointStore;
+    use mercury_gateway::{GatewayConfig, GatewayHost, client::{ClientOptions, GatewayClient}};
+    use std::{fs, path::Path};
+
+    // Isolate process variables and give the child a conflicting default home
+    // and working directory without mutating other tests' environment.
+    let marker = "TEST_MOUNTED_PROVIDER_CHILD";
+    if std::env::var_os(marker).is_none() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join(".env"), "CPA_LOCAL_API_KEY=default-fixture\n").unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        for key in ["MERCURY_PROVIDER_KIND", "MERCURY_BASE_URL", "MERCURY_MODEL",
+            "MERCURY_API_KEY", "CPA_LOCAL_API_KEY", "CPA_LOCAL_BASE_URL"] {
+            child.env_remove(key);
+            if let Some(alias) = mercury_engine::environment::legacy(key) {
+                child.env_remove(alias);
+            }
+        }
+        let status = child.args(["--exact", "mounted_provider_modules_read_only_their_bound_profile"])
+            .current_dir(root.path()).env(marker, "1").env("MERCURY_DATA_DIR", root.path())
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    mercury_cliproxyapi_plugin::register();
+    let alpha = tempdir().unwrap();
+    let beta = tempdir().unwrap();
+    let write = |home: &Path, key: &str| {
+        fs::write(home.join(".env"), format!("CPA_LOCAL_API_KEY={key}\n")).unwrap();
+    };
+    write(alpha.path(), "alpha-fixture");
+    write(beta.path(), "beta-fixture");
+    assert!(Config::from_env().api_key == "default-fixture");
+    assert!(Config::from_profile_env(None).api_key.is_empty());
+    assert!(EndpointStore::open(Path::new("providers")).unwrap().config("cpa-local").is_err());
+    let a = GatewayConfig::for_profile(alpha.path());
+    let b = GatewayConfig::for_profile(beta.path());
+    assert!(a.provider.api_key == "alpha-fixture");
+    assert!(b.provider.api_key == "beta-fixture");
+    let host = GatewayHost::bind(([127, 0, 0, 1], 0).into()).await.unwrap();
+    let first = host.start_profile(a).await.unwrap();
+    let second = host.start_profile(b).await.unwrap();
+    for profile in [first, second] {
+        let client = GatewayClient::new(ClientOptions::default());
+        profile.connect(&client).await.unwrap();
+        let value = client.request("provider.get", json!({})).await.unwrap();
+        assert_eq!(value["source"], "profile");
+        assert_eq!(value["has_key"], true);
+        assert!(!value.to_string().contains("-fixture"));
+        client.close();
+    }
+    let store = EndpointStore::open(&alpha.path().join("providers")).unwrap();
+    let old = store.snapshot().unwrap();
+    write(alpha.path(), "rotated-fixture");
+    assert!(old.config("cpa-local").unwrap().api_key == "alpha-fixture");
+    assert!(store.snapshot().unwrap().config("cpa-local").unwrap().api_key == "rotated-fixture");
+    fs::remove_file(alpha.path().join(".env")).unwrap();
+    assert!(GatewayConfig::for_profile(alpha.path()).provider.api_key.is_empty());
+    assert!(GatewayConfig::for_profile(beta.path()).provider.api_key == "beta-fixture");
+    assert!(Config::from_profile_env(None).api_key.is_empty());
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn provider_fallbacks_reach_messaging_and_scheduled_turns() {
     mercury_cliproxyapi_plugin::register();
     use axum::{http::StatusCode, response::IntoResponse};

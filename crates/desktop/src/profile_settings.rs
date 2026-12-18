@@ -39,6 +39,7 @@ const FIELDS:&[Field]=&[
     field(View::Advanced,"plugin_auto_update","Update plugins automatically","Each time Mercury starts and once a day, refresh the plugin catalog, show newly published plugins and move installed plugins to the newest versions in the catalog. Plugins you switched off stay off.",Kind::Check),
     field(View::Advanced,"max_turns","Maximum iterations","Maximum tool-call rounds per agent turn.",Kind::Count),
     field(View::Advanced,"prompt_cache_ttl","Prompt cache lifetime","auto, 5m or 1h. Auto keeps routines on 5 minutes and moves a chat to 1 hour after its first pause longer than 5 minutes.",Kind::Text),
+    field(View::Advanced,"audio_input","Audio attachments","auto, native or text. Auto sends an attached audio clip to models listed as accepting audio, native sends it to any model whose API carries audio, and text never sends it.",Kind::Text),
     field(View::Advanced,"tool_output_bytes","Maximum output bytes","Size limit for each tool result.",Kind::Count),
     field(View::Advanced,"tool_output_lines","Maximum output lines","Line limit for tool output.",Kind::Count),
     field(View::Advanced,"tool_output_line_length","Maximum line length","Character limit for each line of tool output.",Kind::Count),
@@ -182,7 +183,7 @@ impl State {
         let v=serde_json::to_value(&self.saved).unwrap_or_default();
         match &v[f.key] {serde_json::Value::Null=>String::new(),serde_json::Value::String(s)=>s.clone(),other=>other.to_string()}
     }
-    fn apply(&mut self,page:View,root:&Path)->Result<(),String>{
+    fn apply(&mut self,page:View,profile:&Library)->Result<(),String>{
         let mut changes=serde_json::Map::new();
         for f in FIELDS.iter().filter(|f|f.page==page){
             let Some(entry)=self.edits.get(f.key) else{continue;};
@@ -196,7 +197,7 @@ impl State {
                 _=>serde_json::json!(entry),
             });
         }
-        let next=ProfileSettings::update(root,&changes).map_err(|e|format!("{e:#}"))?;
+        let next=ProfileSettings::update(profile,&changes).map_err(|e|format!("{e:#}"))?;
         self.saved=next;self.edits.retain(|k,_|!FIELDS.iter().any(|f|f.key==*k && f.page==page));
         self.sync_awake()
     }
@@ -256,7 +257,7 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
     match action {
         Action::Approval(mode) => {
             let changes = serde_json::Map::from_iter([("approval_mode".to_owned(), serde_json::json!(mode))]);
-            match ProfileSettings::update(lib.root(), &changes) {
+            match ProfileSettings::update(&lib, &changes) {
                 Ok(saved) => {
                     state.saved = saved;
                     state.feedback = Some(Ok(tr("Approval mode saved.").into()));
@@ -389,7 +390,7 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
                 "memory_phy_perception_enabled".to_owned(),
                 serde_json::json!(enabled),
             )]);
-            match ProfileSettings::update(lib.root(), &changes) {
+            match ProfileSettings::update(&lib, &changes) {
                 Ok(saved) => {
                     state.saved = saved;
                     state.feedback = Some(Ok(tr("Private PHY Perception settings saved.").into()));
@@ -404,7 +405,7 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
                 "memory_ego_enabled".to_owned(),
                 serde_json::json!(enabled),
             )]);
-            match ProfileSettings::update(lib.root(), &changes) {
+            match ProfileSettings::update(&lib, &changes) {
                 Ok(saved) => {
                     state.saved = saved;
                     state.feedback = Some(Ok(tr("Reliquary Ego settings saved.").into()));
@@ -417,7 +418,7 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
         Action::Set(key,value,page)=>{state.edits.insert(key,value);return update(app,Action::Apply(page));}
         Action::Edit(key,value)=>{state.edits.insert(key,value);state.feedback=None;}
         Action::Apply(page)=>{
-            let result=state.apply(page,lib.root());let applied=result.is_ok();state.feedback=Some(result.map(|_|tr("Settings saved").into()));
+            let result=state.apply(page,&lib);let applied=result.is_ok();state.feedback=Some(result.map(|_|tr("Settings saved").into()));
             if applied && page==View::Sessions{return update(app,Action::Maintain)}
         }
         Action::Browse=>return Task::perform(async {tokio::task::spawn_blocking(|| super::choose_folder(super::picker::choose)).await.map_err(|e|e.to_string()).and_then(|r|r)},|r|Message::ProfileSetting(Action::DirectoryChosen(r))),
@@ -768,6 +769,26 @@ fn selected_workspace_stages_the_default_directory() {
         let (mut app, _boot) = Mercury::new();
         let _ = update(&mut app, Action::DirectoryChosen(Ok(Some("work space".into()))));
         assert_eq!(app.profile_settings.edits["default_directory"], "work space");
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn a_staged_settings_edit_cannot_be_saved_to_a_reused_name() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let registry = app.library.as_ref().unwrap().registry().unwrap();
+        let home = registry.create_profile("work").unwrap().path;
+        let profile = Library::open(&home).unwrap();
+        let state = &mut app.profile_settings;
+        state.edits.insert("timezone", "UTC".into());
+        state.apply(View::Chat, &profile).unwrap();
+        assert_eq!(ProfileSettings::load(&home).unwrap().timezone, "UTC");
+        state.edits.insert("timezone", "Australia/Sydney".into());
+        registry.rename_profile("work", "office").unwrap();
+        registry.create_profile("work").unwrap();
+        assert!(state.apply(View::Chat, &profile).is_err());
+        assert!(!home.join("agent-settings.json").exists());
     });
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+mod manual;
 mod turn;
 use crate::{
     Config, accounts,

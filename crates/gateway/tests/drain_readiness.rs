@@ -74,7 +74,7 @@ fn config(home: &Path, provider: &Provider) -> GatewayConfig {
 fn manual_approvals(home: &Path) {
     let mut changes = serde_json::Map::new();
     changes.insert("approval_mode".into(), json!("manual"));
-    ProfileSettings::update(home, &changes).unwrap();
+    ProfileSettings::update(&Library::open(home).unwrap(), &changes).unwrap();
 }
 
 async fn ready(owner: &OwnerConnection) -> Value {

@@ -112,6 +112,18 @@ pub(crate) fn general_scope(profile: ProfileId) -> ScopeId {
     resource_scope(profile, ScopeKind::General, "")
 }
 
+/// Resolve a read-only project lookup. A move still needs an exact registered
+/// destination and cannot inherit write access through a linked checkout.
+pub(super) fn project_path_scope(
+    library: &mercury_library::Library,
+    profile: ProfileId,
+    cwd: &Path,
+) -> Result<Option<ScopeId>> {
+    Ok(library
+        .project_for_cwd(cwd)?
+        .map(|project| resource_scope(profile, ScopeKind::Project, &project.id)))
+}
+
 /// Derive the policy scope from an ID supplied by a trusted host catalog.
 pub(crate) fn resource_scope(profile: ProfileId, kind: ScopeKind, registration: &str) -> ScopeId {
     let domain = match kind {

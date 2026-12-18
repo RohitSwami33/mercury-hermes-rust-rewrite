@@ -105,6 +105,29 @@ async fn model_key_mutations_refuse_a_concurrent_provider_switch() {
 }
 
 #[tokio::test]
+async fn pending_key_edit_refuses_a_change_of_authority_even_with_identical_values() {
+    let dir = tempfile::tempdir().unwrap();
+    seal_marker(dir.path());
+    let mut config = model_gateway_config(dir.path());
+    config.provider.api_key = "shared-fixture".into();
+    let gateway = Gateway::start(config).await.unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let params = json!({"slug":"current"});
+    let sessions = shared.sessions.lock().await;
+    let mut disconnect = Box::pin(shared.dispatch("model.disconnect", &params, &local));
+    assert!(futures_util::poll!(disconnect.as_mut()).is_pending());
+    let before = lock(&shared.provider).clone();
+    assert!(before.source == crate::provider::Source::Environment);
+    shared.replace_provider(before.config, before.route, crate::provider::Source::Profile);
+    drop(sessions);
+    let error = disconnect.await.unwrap_err();
+    assert_eq!(error.data["reason"], "provider_changed");
+    assert!(shared.provider().api_key == "shared-fixture");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn model_rotation_keeps_a_stale_current_binding_fenced() {
     let dir = tempfile::tempdir().unwrap();
     seal_marker(dir.path());

@@ -237,6 +237,41 @@ fn backward_pages_cover_every_row_once_while_new_rows_arrive() {
 }
 
 #[test]
+fn a_recreated_named_profile_cannot_reuse_the_original_cursor() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = mercury_library::Library::open(root.path()).unwrap();
+    let home = registry.create_profile("work").unwrap().path;
+    let profile = mercury_library::Library::open(&home).unwrap();
+    let key = profile_key(&profile);
+    let scope = Scope {
+        profile: &key,
+        ..CHAT
+    };
+    let messages = rows("t", 0, 3);
+    let cursor = window(&messages, scope, latest(1, None))
+        .unwrap()
+        .next_cursor
+        .unwrap();
+    let encoded = Cursor::decode(&cursor).unwrap();
+    assert_eq!(encoded.profile, key);
+    assert!(!key.contains(profile.root().to_str().unwrap()));
+    assert!(!key.contains(profile.identity().unwrap()));
+    drop(profile);
+
+    registry.delete_profile("work").unwrap();
+    assert_eq!(registry.create_profile("work").unwrap().path, home);
+    let replacement = mercury_library::Library::open(&home).unwrap();
+    let other = Scope {
+        profile: &profile_key(&replacement),
+        ..CHAT
+    };
+    assert_eq!(
+        window(&messages, other, latest(1, Some(&cursor))),
+        Err("before_cursor belongs to a different chat")
+    );
+}
+
+#[test]
 fn a_cursor_is_refused_by_another_profile_chat_view_or_a_rewritten_turn() {
     let messages = rows("t", 0, 6);
     let cursor = window(&messages, CHAT, latest(2, None))

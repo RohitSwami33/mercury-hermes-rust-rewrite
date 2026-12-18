@@ -79,13 +79,13 @@ pub(super) fn is_listed_endpoint(id: &str, kind: ProviderKind) -> bool {
 }
 
 pub(super) fn entries(home: &Path) -> Result<Vec<Entry>> {
-    let vault = EndpointStore::open(&home.join("providers"))?;
-    Ok(vault
-        .list()?
+    let snapshot = EndpointStore::open(&home.join("providers"))?.snapshot()?;
+    Ok(snapshot
+        .profiles()
         .into_iter()
         .filter(|profile| is_listed_endpoint(&profile.id, profile.kind))
         .filter_map(|profile| {
-            let config = vault.config(&profile.id).ok()?;
+            let config = snapshot.config(&profile.id).ok()?;
             Some(Entry {
                 id: profile.id,
                 name: profile.name,
