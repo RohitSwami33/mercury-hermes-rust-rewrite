@@ -32,6 +32,9 @@ pub struct Settings {
     pub files: bool,
     #[serde(default = "enabled_by_default")]
     pub agent: bool,
+    /// Owner-selected label for new sessions created by the status API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_session_title: Option<String>,
     pub native_streams: bool,
     pub link_unfurls: bool,
     pub media_unfurls: bool,
@@ -167,6 +170,18 @@ impl Settings {
             !self.native_streams || self.agent,
             "Native streams require the Slack Agent view"
         );
+        if let Some(title) = &self.agent_session_title {
+            ensure!(
+                self.agent && !self.native_streams,
+                "A Slack session title requires the Agent view with status updates"
+            );
+            ensure!(
+                !title.trim().is_empty()
+                    && !title.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+                    && title.chars().count() <= 200,
+                "Use a Slack session title of 1 to 200 characters on a single line"
+            );
+        }
         Ok(())
     }
 

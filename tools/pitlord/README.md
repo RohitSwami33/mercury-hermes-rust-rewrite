@@ -94,3 +94,5 @@ The [workspace rules](semantic.json) own every Rust file under `crates/`. The la
 
 When moving authentication test fixtures, move their registered wire literals to the new test path and recount them there.
 Named MCP fixture exceptions cover the legacy environment aliases and the sealed token marker accepted by older profiles.
+
+After a merge that changes gateway dispatch, run the Standards comparison with `--tighten` against the new base. The measured limit for `profile_method` depends on both the upstream methods and the extracted access checks.

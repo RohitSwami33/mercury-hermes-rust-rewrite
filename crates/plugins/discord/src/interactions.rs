@@ -591,8 +591,14 @@ impl DiscordAdapter {
         })?;
         let response = match (prompt, interaction.kind, choice, parameter) {
             (Some(Prompt::Approval { .. }), 3, "once", None) => Response::Approve,
-            (Some(Prompt::Approval { .. }), 3, "session", None) => Response::ApproveForSession,
-            (Some(Prompt::Approval { .. }), 3, "always", None) => Response::ApprovePersistently,
+            // The stored prompt bounds the choices even if the room's policy
+            // later changes. The owner still checks current policy at commit.
+            (Some(Prompt::Approval { allow_session: true, .. }), 3, "session", None) => {
+                Response::ApproveForSession
+            }
+            (Some(Prompt::Approval { allow_persistent: true, .. }), 3, "always", None) => {
+                Response::ApprovePersistently
+            }
             (Some(Prompt::Approval { .. }), 3, "deny", None) => Response::Deny,
             (Some(Prompt::Clarification { choices, .. }), 3, "c", Some(index)) => {
                 let Some(answer) = index

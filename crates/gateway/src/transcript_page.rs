@@ -35,6 +35,17 @@ impl View {
     }
 }
 
+/// Display names repeat across installations, and a restored copy can carry
+/// the same chat and row IDs. Use the library's canonical home and its identity
+/// (when named), without embedding a local path in the client-visible cursor.
+pub(crate) fn profile_key(library: &mercury_library::Library) -> String {
+    let mut key = blake3::Hasher::new_derive_key("Mercury transcript cursor profile");
+    key.update(library.root().as_os_str().as_encoded_bytes());
+    key.update(&[0]);
+    key.update(library.identity().unwrap_or_default().as_bytes());
+    format!("home:{}", key.finalize().to_hex())
+}
+
 /// The transcript a cursor belongs to.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Scope<'a> {

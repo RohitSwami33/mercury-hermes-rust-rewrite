@@ -612,6 +612,167 @@ mod tests {
         assert!(add_server(root, "files", "http://127.0.0.1:9/mcp", BTreeMap::new(), None, true).is_err());
     }
 
+    #[derive(Default)]
+    struct Sessions {
+        opens: std::sync::Mutex<Vec<String>>,
+        listings: std::sync::Mutex<Vec<String>>,
+        calls: std::sync::Mutex<Vec<String>>,
+        expire: tokio::sync::Notify,
+    }
+
+    async fn restarting_server() -> (String, std::sync::Arc<Sessions>) {
+        use axum::{
+            Json, Router,
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::post,
+        };
+        use serde_json::{Value, json};
+        use std::sync::Arc;
+        let records = Arc::new(Sessions::default());
+        let handler = post(|State(service): State<Arc<Sessions>>, headers: HeaderMap, Json(msg): Json<Value>| async move {
+            let reply = |result: Value| Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result}));
+            let session = headers.get("mcp-session-id").map(|h|h.to_str().unwrap()).unwrap_or_default();
+            match msg["method"].as_str().unwrap() {
+                "initialize" => {
+                    assert!(session.is_empty());
+                    let mut opens = service.opens.lock().unwrap();
+                    opens.push(headers["authorization"].to_str().unwrap().to_owned());
+                    let result = json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}}});
+                    ([("mcp-session-id",format!("s{}",opens.len()))],reply(result)).into_response()
+                }
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "tools/list" => {
+                    let mut listings = service.listings.lock().unwrap();
+                    if listings.iter().any(|id| id == session) {
+                        service.expire.notify_one();
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    listings.push(session.into());
+                    reply(json!({"tools":[
+                        {"name":"read","description":session,"inputSchema":{"type":"object"}},
+                        {"name":"write","inputSchema":{"type":"object"}}
+                    ]})).into_response()
+                }
+                "tools/call" => {
+                    service.calls.lock().unwrap().push(session.into());
+                    if session == "s1" {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    reply(json!({"handled":session})).into_response()
+                }
+                method => panic!("unexpected method {method}"),
+            }
+        }).delete(||async{StatusCode::NO_CONTENT});
+        let router = Router::new()
+            .route("/mcp", handler)
+            .with_state(records.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (url, records)
+    }
+
+    #[tokio::test]
+    async fn discovery_can_restart_once_and_preserves_filters_but_refreshes_specs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (url, records) = restarting_server().await;
+        let filter = crate::settings::McpToolFilter {
+            include: Some(vec!["read".into(), "list_resources".into()]),
+            exclude: vec![],
+        };
+        let entry = add_server_with_tools(
+            root,
+            "files",
+            &url,
+            BTreeMap::new(),
+            Some("first"),
+            true,
+            Some(filter),
+        )
+        .unwrap();
+        let mut server = connect_entry(root, &entry).await.unwrap().unwrap();
+        let owner = server.owner().unwrap().to_owned();
+        let spec = server
+            .specs()
+            .into_iter()
+            .find(|s| s["function"]["name"] == "files__read")
+            .unwrap();
+        assert!(server.matches_spec("files__read", &spec));
+        let settings = crate::settings::ProfileSettings::load(root).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        fs::copy(
+            root.join("mcp-servers.json"),
+            other.path().join("mcp-servers.json"),
+        )
+        .unwrap();
+        assert!(!server.current(other.path(), &settings));
+
+        server.refresh_tools().await.unwrap();
+        assert!(server.current(root, &settings));
+        assert_eq!(server.owner(), Some(owner.as_str()));
+        assert!(!server.matches_spec("files__read", &spec));
+        assert!(server.contains("files__list_resources"));
+        assert!(!server.contains("files__write"));
+        assert!(!server.contains("files__read_resource"));
+        assert_eq!(server.specs().len(), 2);
+        assert_eq!(*records.listings.lock().unwrap(), ["s1", "s2"]);
+        assert!(server.refresh_tools().await.is_err());
+        assert!(server.refresh_tools().await.is_err());
+        assert!(
+            server
+                .call("files__read", &serde_json::json!({}))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            *records.opens.lock().unwrap(),
+            ["Bearer first", "Bearer first"]
+        );
+        assert!(records.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rotation_during_discovery_denies_the_old_connection_and_never_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (url, records) = restarting_server().await;
+        let entry = add_server(root, "files", &url, BTreeMap::new(), Some("prior"), true).unwrap();
+        let mut old = connect_entry(root, &entry).await.unwrap().unwrap();
+        let mut other = connect_entry(root, &entry).await.unwrap().unwrap();
+        let args = serde_json::json!({});
+        let failure = old.call("files__read", &args).await.unwrap_err();
+        assert!(failure.to_string().contains("404"));
+        let refresh = other.refresh_tools();
+        tokio::pin!(refresh);
+        tokio::select! {
+            _ = records.expire.notified() => {}
+            result = &mut refresh => panic!("unexpected refresh before rotation {result:?}"),
+        }
+        let new_entry = set_server_api_key(root, "files", "rotated").unwrap();
+        assert!(refresh.await.is_err());
+        assert!(old.refresh_tools().await.is_err());
+        assert_eq!(
+            *records.opens.lock().unwrap(),
+            ["Bearer prior", "Bearer prior"]
+        );
+        assert_eq!(*records.calls.lock().unwrap(), ["s1"]);
+
+        let mut current = connect_entry(root, &new_entry).await.unwrap().unwrap();
+        assert_ne!(old.owner(), current.owner());
+        assert_eq!(
+            current.call("files__read", &args).await.unwrap()["handled"],
+            "s3"
+        );
+        assert_eq!(
+            *records.opens.lock().unwrap(),
+            ["Bearer prior", "Bearer prior", "Bearer rotated"]
+        );
+        assert_eq!(*records.calls.lock().unwrap(), ["s1", "s3"]);
+    }
+
     #[tokio::test]
     async fn a_bound_connection_is_retired_when_its_named_entry_is_recreated() {
         let dir = tempfile::tempdir().unwrap();

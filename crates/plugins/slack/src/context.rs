@@ -1,7 +1,7 @@
 use crate::{
     Connection,
     api::Failure,
-    identity::{id, string, timestamp, ts},
+    identity::{Identity, id, string, timestamp, ts},
     intake::{self, FileSource, attached_files},
 };
 use mercury_engine::ChannelHistoryMessage;
@@ -131,6 +131,7 @@ where
                         &source.message_id,
                         previous.as_deref(),
                         connection.settings.files,
+                        &connection.id,
                     )?;
                     // A read that stopped early resumes after its last reply, not after the
                     // mention, so the replies it never reached are read next time.
@@ -217,12 +218,14 @@ async fn replies(
 }
 
 /// The thread root (it frames the conversation) and then the replies nearest `before`, in order.
+/// The connection's own replies are marked verified; the gateway checks every other author.
 fn bounded_history(
     response: &Value,
     thread: &str,
     before: &str,
     after: Option<&str>,
     include_media: bool,
+    own: &Identity,
 ) -> Result<(Vec<ChannelHistoryMessage>, Vec<FileSource>), GatewayError> {
     let messages = response["messages"]
         .as_array()
@@ -269,6 +272,7 @@ fn bounded_history(
             message_id: time.into(),
             author_id: author.into(),
             text: text.into(),
+            verified: author == own.user || author == own.bot,
         })
     };
     let opener = opener.and_then(take);

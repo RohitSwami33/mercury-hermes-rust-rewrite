@@ -15,6 +15,8 @@ use std::{
 };
 use url::Url;
 
+mod policy;
+
 pub const RECENT_SESSIONS: usize = 30;
 const SAFE_LOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ARTIFACTS: usize = 50_000;
@@ -651,38 +653,10 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History)>) -> Resul
     Ok(index)
 }
 
-pub fn local_path(artifact: &Artifact) -> Result<PathBuf, String> {
-    if web(&artifact.value) || artifact.value.starts_with("data:") {
-        return Err(tr("This artifact is not a local file").to_owned());
-    }
-    let value = &artifact.value;
-    let path = if value.to_ascii_lowercase().starts_with("file:") {
-        Url::parse(value)
-            .map_err(|error| error.to_string())?
-            .to_file_path()
-            .map_err(|_| tr("This file URL is not a local path on this system").to_owned())?
-    } else if value.starts_with("~/") || value.starts_with("~\\") {
-        PathBuf::from(std::env::var_os("HOME").ok_or(tr("Could not find your home directory"))?)
-            .join(&value[2..])
-    } else {
-        #[cfg(not(windows))]
-        if (value.as_bytes().get(1) == Some(&b':')
-            && value
-                .as_bytes()
-                .get(2)
-                .is_some_and(|byte| matches!(byte, b'/' | b'\\')))
-            || value.starts_with("\\\\")
-        {
-            return Err(tr("This artifact belongs to a Windows filesystem").to_owned());
-        }
-        let value = Path::new(value);
-        if value.is_absolute() {
-            value.to_owned()
-        } else {
-            artifact.base_dir.join(value)
-        }
-    };
-    Ok(path)
+/// The local file an artifact names, once the path policy allows reading or opening it. Every
+/// read and open of a model-named file goes through here.
+pub fn readable_path(artifact: &Artifact) -> Result<PathBuf, String> {
+    policy::check(&artifact.value, &artifact.base_dir, &policy::Homes::current()?)
 }
 
 #[cfg(test)]

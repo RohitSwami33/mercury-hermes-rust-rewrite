@@ -235,7 +235,12 @@ impl Mercury {
         if !self.flipped && let Some(pane) = self.right_pane { panes = panes.push(hairline(p)).push(self.right_sidebar(pane)); }
         if self.flipped && self.sidebar_open { panes = panes.push(hairline(p)).push(self.sidebar()); }
         }
-        let base = container(if portal { column![panes] } else { column![panes, self.statusbar()] }).width(Fill).height(Fill)
+        // Above the panes of every screen, so a window that opens on a settings page shows it too.
+        let mut parts: Vec<Element<'_, Message>> = self.recovery_notice.as_deref()
+            .map(|notice| self.recovery_notice_view(notice)).into_iter().collect();
+        parts.push(panes.into());
+        if !portal { parts.push(self.statusbar()); }
+        let base = container(iced::widget::Column::with_children(parts)).width(Fill).height(Fill)
             .style(move |_| container::Style { background: (!portal).then(|| p.background.into()), text_color: Some(p.foreground), ..Default::default() });
         let mut layers = stack![];
         if portal && let Some(artwork) = self.artwork { layers = layers.push(shell_art::layer(shell_art::for_mode(artwork, dark), dark)); }
@@ -871,6 +876,16 @@ impl Mercury {
             .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
     }
 
+    /// The one notice a previous unexpected exit left. It sits above every screen, apart from
+    /// the generic banner, so a startup error and the notice can show together.
+    fn recovery_notice_view<'a>(&self, notice: &'a str) -> Element<'a, Message> {
+        let p = palette(self.dark);
+        container(row![text(notice).size(12).color(p.muted).width(Fill),
+            icon_button("close", tr("Dismiss"), Message::DismissRecovery, p)]
+            .spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
+            .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
+    }
+
     /// HUD mode: a drag strip, the composer on top, the transcript hanging below.
     pub(super) fn hud_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
@@ -1061,6 +1076,18 @@ impl Mercury {
         ].spacing(10)).padding(14).width(Fill).style(move |_| panel(p.background, 8.0, Some(p.border))).into()
     }
 
+    /// The dictation row: what the recorder is doing, how loud its input is and the words
+    /// heard so far. The words are temporary until the recording's transcript arrives.
+    fn dictation_status(&self, p: Palette) -> Element<'_, Message> {
+        let heard: &str = if self.voice.transcript.is_empty() { &self.voice.preview } else { &self.voice.transcript };
+        let label = if self.voice.authorizing {tr("Waiting for microphone and speech permission…")} else if self.voice.finishing {tr("Finishing dictation…")} else if heard.is_empty() {tr("Listening…")} else {heard};
+        let mut status = row![icon("mic",12,p.accent)].spacing(6).align_y(Alignment::Center);
+        if let Some(step) = self.voice.level.filter(|_| self.voice.recording) {
+            status = status.push(container(iced::widget::progress_bar(0.0..=f32::from(voice::LEVEL_STEPS), f32::from(step)).girth(4)).width(36));
+        }
+        status.push(text(label).size(12).color(p.muted)).push(Space::new().width(Fill))
+            .push(button(text(tr("Cancel")).size(11)).on_press(Message::Voice(voice::Action::CancelRecord)).padding([3,6]).style(quiet_button)).into()
+    }
     pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
@@ -1144,10 +1171,7 @@ impl Mercury {
             dock = dock.push(row![icon("pulse", 12, p.accent), text(state).size(12).color(p.muted), Space::new().width(Fill),
                 button(text(tr("End")).size(11)).on_press(Message::Voice(voice::Action::Conversation(false))).padding([3, 8]).style(quiet_button)].spacing(6).align_y(Alignment::Center));
         }
-        if dictation_busy {
-            let label=if self.voice.authorizing {tr("Waiting for microphone and speech permission…")} else if self.voice.finishing {tr("Finishing dictation…")} else if self.voice.transcript.is_empty() {tr("Listening…")} else {&self.voice.transcript};
-            dock=dock.push(row![icon("mic",12,p.accent),text(label).size(12).color(p.muted),Space::new().width(Fill),button(text(tr("Cancel")).size(11)).on_press(Message::Voice(voice::Action::CancelRecord)).padding([3,6]).style(quiet_button)].spacing(6).align_y(Alignment::Center));
-        }
+        if dictation_busy { dock=dock.push(self.dictation_status(p)); }
         if let Some(error)=&self.voice.error {dock=dock.push(text(error).size(11).color(p.muted));}
         if let Some(current) = &self.current {
             for entry in &self.chat.pending_queue {

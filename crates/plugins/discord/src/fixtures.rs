@@ -1364,3 +1364,171 @@ async fn discord_approval_is_bound_to_the_exact_bot_message_and_acks_committed_c
     assert_eq!(model.requests().len(), 2);
     gateway.shutdown().await.unwrap();
 }
+
+mod thread_approval_fixtures {
+    use super::*;
+
+    fn click(sequence: u64, actor: &str, channel: &str, message: &str, custom_id: &str) -> Value {
+        let id = (((now() - 1_420_070_400_000) as u64) << 22) + sequence;
+        json!({
+            "id":id.to_string(), "application_id":"90", "token":format!("callback-{id}"), "type":3,
+            "guild_id":"11", "channel_id":channel, "member":{"user":{"id":actor},"roles":[]},
+            "data":{"custom_id":custom_id},
+            "message":{"id":message,"channel_id":channel,"author":{"id":"9","bot":true}}
+        })
+    }
+
+    async fn refusal(fixture: &mut Fixtures, wire: &Wire, sequence: u64, click: Value) {
+        wire.dispatch(sequence, "INTERACTION_CREATE", click).await;
+        let Write::Callback(callback) = fixture
+            .next_write("private refusal", |write| {
+                matches!(write, Write::Callback(_))
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(callback["type"], 4, "interaction {sequence}: {callback}");
+        assert_eq!(callback["data"]["flags"], 64);
+    }
+
+    #[tokio::test]
+    async fn only_the_requester_can_use_a_rendered_control_in_the_original_shared_thread() {
+        decision(None, "once").await;
+        decision(None, "deny").await;
+    }
+
+    #[tokio::test]
+    async fn reusable_approvals_require_their_own_rendered_thread_button() {
+        decision(Some("session"), "session").await;
+        decision(Some("persistent"), "always").await;
+    }
+
+    async fn decision(reuse: Option<&str>, choice: &str) {
+        let root = tempfile::tempdir().unwrap();
+        let model = Model::new().await.with_stock_adapter(crate::STOCK_ADAPTER);
+        let mut fixture = Fixtures::start().await;
+        let settings = json!({
+            "grants":{"users":["7","8"]}, "operators":["7","8"],
+            "guilds":{"11":{"rules":{"turn":{"tools":true,"approval":"manual","approval_reuse":reuse}},
+                "channels":{"21":{"threads":{"22":{"shared_session":true}}}}}},
+            "commands":{"enabled":true,"sync":false}
+        });
+        let owner = model
+            .gateway(
+                root.path(),
+                vec![fixture.configuration_with(root.path(), settings.clone())],
+            )
+            .await;
+        fixture.activate(&owner).await;
+        let mut wire = fixture.wire().await;
+        wire.authentication(2).await;
+        fixture.ready(&wire, "thread-approvals").await;
+        let original = message("280", "22", "<@9> approval", true);
+        wire.dispatch(2, "MESSAGE_CREATE", original.clone()).await;
+        let Write::Message {channel, payload, id} = fixture.next_write("a thread prompt", |write| {
+            matches!(write, Write::Message { payload, .. } if payload["components"][0]["components"][0]["custom_id"].is_string())
+        }).await else {
+            unreachable!()
+        };
+        assert_eq!(channel, "22");
+        let buttons = payload["components"][0]["components"].as_array().unwrap();
+        let once = buttons[0]["custom_id"].as_str().unwrap();
+        let control = once.strip_suffix(":once").unwrap();
+        let action = control.strip_prefix("mrc:").unwrap();
+        let offered = |name: &str| {
+            buttons
+                .iter()
+                .any(|b| b["custom_id"] == format!("{control}:{name}"))
+        };
+        assert!(offered(choice));
+        assert_eq!(offered("session"), reuse.is_some());
+        assert_eq!(offered("always"), reuse == Some("persistent"));
+        wait_status(&owner, |status| {
+            status["deliveries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|delivery| delivery["id"] == action && delivery["state"] == "sent")
+        })
+        .await;
+
+        // Both members have operator access to this shared conversation.
+        refusal(&mut fixture, &wire, 3, click(3, "8", "22", &id, once)).await;
+        refusal(&mut fixture, &wire, 4, click(4, "7", "21", &id, once)).await;
+        let mut seq = 5;
+        for name in ["session", "always"] {
+            if !offered(name) {
+                let stale = click(seq, "7", "22", &id, &format!("{control}:{name}"));
+                refusal(&mut fixture, &wire, seq, stale).await;
+                seq += 1;
+            }
+        }
+        assert_eq!(model.requests().len(), 1);
+
+        let response = click(seq, "7", "22", &id, &format!("{control}:{choice}"));
+        wire.dispatch(seq, "INTERACTION_CREATE", response.clone())
+            .await;
+        let mut applied = false;
+        let mut replied = false;
+        while !applied || !replied {
+            match fixture.write().await {
+                Write::Callback(value) => assert_eq!(value["type"], 5),
+                Write::Followup(value) => {
+                    assert_eq!(value["content"], "Applied.");
+                    applied = true;
+                }
+                Write::Message {
+                    channel, payload, ..
+                } => {
+                    assert_eq!(channel, "22");
+                    replied |= payload["content"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("answer"));
+                }
+                _ => panic!("unexpected publication outside the thread"),
+            }
+        }
+        wait_reply(&owner, "discord-message-280").await;
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2);
+        let tool = requests[1]["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(tool["role"], "tool");
+        assert_eq!(
+            tool["content"].as_str().unwrap().contains("denied"),
+            choice == "deny"
+        );
+        owner.shutdown().await.unwrap();
+
+        let reopened = model
+            .gateway(
+                root.path(),
+                vec![fixture.configuration_with(root.path(), settings)],
+            )
+            .await;
+        let mut wire = fixture.wire().await;
+        let resume = wire.authentication(6).await;
+        assert_eq!(resume["d"]["session_id"], "thread-approvals");
+        assert_eq!(resume["d"]["seq"], seq);
+        wire.dispatch(seq + 1, "RESUMED", json!({})).await;
+        wire.dispatch(seq + 2, "MESSAGE_CREATE", original).await;
+        wire.dispatch(seq + 3, "INTERACTION_CREATE", response).await;
+        wire.dispatch(
+            seq + 4,
+            "MESSAGE_CREATE",
+            message("281", "22", "<@9> next", true),
+        )
+        .await;
+        let Write::Message {
+            channel, payload, ..
+        } = fixture.reply().await
+        else {
+            unreachable!()
+        };
+        assert_eq!(channel, "22");
+        assert_eq!(payload["content"], "answer next");
+        wait_reply(&reopened, "discord-message-281").await;
+        assert_eq!(model.requests().len(), 3);
+        reopened.shutdown().await.unwrap();
+    }
+}

@@ -737,6 +737,7 @@ impl DiscordSettings {
                     durable_presentation: true,
                     ..Capabilities::TEXT.effects
                 },
+                prompt_text: crate::delivery::PROMPT_TEXT,
                 ..Capabilities::TEXT
             },
         }
