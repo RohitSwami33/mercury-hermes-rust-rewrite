@@ -1111,9 +1111,7 @@ impl Mercury {
                     }
                 }
                 if capturing_shortcut || bindings.action_for_key(&press.key, press.physical_key, press.modifiers, true).is_some() { None }
-                else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && press.modifiers.command() && press.modifiers.shift() { Some(text_editor::Binding::Custom(Message::QueueResume)) }
-                else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && press.modifiers.command() { Some(text_editor::Binding::Custom(Message::QueueCurrent)) }
-                else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && !press.modifiers.shift() { Some(text_editor::Binding::Custom(Message::Send)) }
+                else if let Some(message) = composer_enter(&press.key, press.modifiers) { Some(text_editor::Binding::Custom(message)) }
                 else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::SHIFT { Some(text_editor::Binding::Paste) }
                 else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::CTRL { Some(text_editor::Binding::Copy) }
                 else { text_editor::Binding::from_key_press(press) }
@@ -1595,3 +1593,37 @@ impl<'a> markdown::Viewer<'a, Message> for Reply {
 #[cfg(test)]
 #[path = "tool_summary_view_tests.rs"]
 mod tool_summary_view_tests;
+
+/// What Enter does in the composer: Alt+Enter replaces the running reply with the draft,
+/// Command/Ctrl+Enter queues (Shift resumes the queue), and plain Enter sends. Shift on its
+/// own stays a newline for the editor, and every other key keeps its own binding.
+fn composer_enter(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Message> {
+    if !matches!(key, keyboard::Key::Named(keyboard::key::Named::Enter)) {
+        return None;
+    }
+    if modifiers.alt() {
+        Some(Message::InterruptSend)
+    } else if modifiers.command() && modifiers.shift() {
+        Some(Message::QueueResume)
+    } else if modifiers.command() {
+        Some(Message::QueueCurrent)
+    } else if modifiers.shift() {
+        None
+    } else {
+        Some(Message::Send)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_composers_enter_bindings_stay_apart() {
+    use keyboard::{Key, Modifiers, key::Named};
+    let enter = Key::Named(Named::Enter);
+    let debug = |key: &Key, modifiers: Modifiers| format!("{:?}", composer_enter(key, modifiers));
+    assert_eq!(debug(&enter, Modifiers::ALT), "Some(InterruptSend)", "alt+enter replaces the reply");
+    assert_eq!(debug(&enter, Modifiers::CTRL), "Some(QueueCurrent)");
+    assert_eq!(debug(&enter, Modifiers::CTRL | Modifiers::SHIFT), "Some(QueueResume)");
+    assert_eq!(debug(&enter, Modifiers::SHIFT), "None", "shift+enter is a newline");
+    assert_eq!(debug(&enter, Modifiers::empty()), "Some(Send)");
+    assert_eq!(debug(&Key::Character("a".into()), Modifiers::ALT), "None", "other keys keep their binding");
+}
