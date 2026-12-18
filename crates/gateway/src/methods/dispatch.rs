@@ -403,6 +403,9 @@ impl Shared {
     }
 
     fn check_profile_control(method: &str, params: &Value, peer: &Peer) -> Result<(), RpcError> {
+        if !peer.canonical && !Self::legacy_profile_read(method, params, peer) {
+            return Err(RpcError::unsupported("A native session is required"));
+        }
         // Writes need the private local client, like `cron.manage` changes. Upstream
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
@@ -426,9 +429,6 @@ impl Shared {
         // Clients on any connection read -32601 as a missing method, so the name is checked before access.
         if !METHODS.contains(&method) {
             return Err(unknown());
-        }
-        if !peer.canonical && !Self::legacy_profile_read(method, params, peer) {
-            return Err(RpcError::unsupported("A native session is required"));
         }
         Self::check_profile_control(method, params, peer)?;
         let library = self.library.clone();
