@@ -2650,6 +2650,30 @@ impl Shared {
         Ok(session)
     }
 
+    /// The staged upload a request names, resolved under the identity that submitted it.
+    ///
+    /// A member's descriptor resolves under that member's scope; every other caller
+    /// resolves against the profile's own staging area. Resolution happens before the
+    /// preview so a refused or unavailable source writes no blob.
+    fn staged_source(
+        &self,
+        session: &LiveSession,
+        peer: &Peer,
+        params: &Value,
+    ) -> std::result::Result<Option<PathBuf>, RpcError> {
+        Ok(match params.get("staged_upload").filter(|value| !value.is_null()) {
+            Some(descriptor) => Some(
+                if let Some(member) = peer.member {
+                    upload::resolve_scoped(&session.dir, member.member(), descriptor)
+                } else {
+                    upload::resolve_staged(self.library.root(), descriptor)
+                }
+                .map_err(|_| RpcError::invalid("Invalid or unavailable staged upload"))?,
+            ),
+            None => None,
+        })
+    }
+
     /// `session.detach {session_id, subscription_id, end_reason?}`: this peer hands the
     /// session back without closing it. A subscription this peer does not hold answers
     /// `detached:false` (upstream's mismatch verdict, never an error); a held one is

@@ -739,14 +739,7 @@ impl Shared {
             // Preview first: identify the attachment without writing its
             // blob, refuse over-cap staging, and only then capture. A
             // refused `file.attach` leaves no new blob behind.
-            let source = match params.get("staged_upload").filter(|v| !v.is_null()) {
-                Some(descriptor) => Some(if let Some(member) = peer.member {
-                    upload::resolve_scoped(&session.dir, member.member(), descriptor)
-                } else {
-                    upload::resolve_staged(self.library.root(), descriptor)
-                }.map_err(|_| RpcError::invalid("Invalid or unavailable staged upload"))?),
-                None => None,
-            };
+            let source = self.staged_source(&session, peer, params)?;
             // A staged upload is read exactly once: the preview and the
             // capture both derive from these in-memory bytes, so the
             // checked identity and the stored snapshot cannot diverge
