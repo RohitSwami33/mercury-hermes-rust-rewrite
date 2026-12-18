@@ -3,6 +3,7 @@ mod tests {
     use super::*;
     use crate::authority::*;
     use crate::{EffectActor, MAX_PROMPT_BYTES};
+    use crate::authority::batch::Budget;
     use crate::peer_routes::initial_route_generation;
     use crate::session_loop::LoopOccurrence;
     use crate::GenerationOptions;
@@ -46,13 +47,45 @@ mod tests {
             group: None,
             actor: Some(EffectActor::operator(None)),
             workspace: None,
+            submitter: None,
         }
     }
 
+    fn submitter(member: &str) -> Submitter {
+        Submitter {
+            member: member.into(),
+            identity: auth::mercury::VerifiedIdentity {
+                issuer: "https://accounts.google.com".into(),
+                subject: format!("{member}-fixture"),
+            },
+        }
+    }
+
+    fn protected_route() -> governed_memory::ProtectedRoute {
+        let profile = reliquary_governance::ProfileId::new();
+        governed_memory::ProtectedRoute {
+            profile,
+            scope: teams::general_scope(profile),
+            owner: reliquary_governance::RelOwnerId::from_bytes([7; 16]),
+            source_identity: None,
+        }
+    }
+
+    fn binding(base_url: &str, api_key: &str) -> provider_catalog::ModelEndpoint {
+        let config = Config {
+            base_url: base_url.into(),
+            model: "fixture-model".into(),
+            api_key: api_key.into(),
+            ..Default::default()
+        };
+        provider_catalog::ModelEndpoint::new(None, &config).unwrap()
+    }
+
+    /// A delegated result as `prompt.background` admits one: produced work a
+    /// coordinator submitted, so the unattended delivery policy stays false.
     fn producer(id: &str, text: &str) -> Receipt {
         let mut row = receipt(id, text);
         row.actor = Some(EffectActor::producer("delegated"));
-        row.unattended = true;
         row
     }
 
@@ -64,7 +97,7 @@ mod tests {
 
     fn claim(authority: &mut Authority) -> Claim {
         authority
-            .claim(0, 7, false, true, || true)
+            .claim(0, 7, false, true, || true, &|_| true)
             .expect("head claimed")
     }
 
@@ -96,7 +129,7 @@ mod tests {
     #[test]
     fn a_connector_claim_takes_one_receipt() {
         let mut authority = queue(vec![receipt("a", "first"), receipt("b", "second")]);
-        let claim = authority.claim(0, 7, false, false, || true).expect("head claimed");
+        let claim = authority.claim(0, 7, false, false, || true, &|_| true).expect("head claimed");
         assert_eq!(ids(&claim), ["a"]);
         assert_eq!(authority.receipts[1].status, "queued");
     }
@@ -148,8 +181,8 @@ mod tests {
         let mut head = receipt("a", "");
         head.loop_occurrence = Some(LoopOccurrence { loop_id: "loop".into(), ordinal: 1 });
         let mut authority = queue(vec![head, receipt("b", "second")]);
-        assert!(authority.claim(0, 7, false, true, || false).is_none(), "a due loop still waits");
-        let claim = authority.claim(0, 7, false, true, || true).expect("loop claimed");
+        assert!(authority.claim(0, 7, false, true, || false, &|_| true).is_none(), "a due loop still waits");
+        let claim = authority.claim(0, 7, false, true, || true, &|_| true).expect("loop claimed");
         assert_eq!(ids(&claim), ["a"]);
     }
 
@@ -212,11 +245,11 @@ third");
     fn a_non_native_route_does_not_mix_results_with_prompts() {
         let mut authority = queue(vec![receipt("a", "first"), producer("b", "background done")]);
         authority.route.hosted_room = Some(HostedRoomLease { expires_at_ms: i64::MAX });
-        let claim = authority.claim(0, 7, true, true, || true).expect("head claimed");
+        let claim = authority.claim(0, 7, true, true, || true, &|_| true).expect("head claimed");
         assert_eq!(ids(&claim), ["a"], "a hosted route delivers its own reply envelope");
         let mut authority = queue(vec![producer("a", "note"), receipt("b", "second")]);
         authority.route.hosted_room = Some(HostedRoomLease { expires_at_ms: i64::MAX });
-        let claim = authority.claim(0, 7, true, true, || true).expect("head claimed");
+        let claim = authority.claim(0, 7, true, true, || true, &|_| true).expect("head claimed");
         assert_eq!(ids(&claim), ["a"], "a prompt joins a result only on the native route");
     }
 
@@ -316,6 +349,156 @@ third");
         claim(&mut partial);
         partial.receipts[0].status = "unknown".into();
         assert!(partial.resolve_unknown_execution("b").is_none(), "a started member is not resolvable");
+    }
+
+    #[test]
+    fn a_follower_must_share_the_head_execution_scope() {
+        let changes: Vec<(&str, fn(&mut Receipt))> = vec![
+            ("model", |row| row.model = "another-model".into()),
+            ("workspace", |row| row.workspace = Some("/srv/other".into())),
+            ("route generation", |row| row.route_generation = 2),
+            ("options", |row| row.options.temperature = Some(0.5)),
+            ("provider binding", |row| row.admitted_endpoint = Some(binding("http://127.0.0.1:1/v1", "other"))),
+            ("memory policy", |row| row.governed_memory = Some(protected_route())),
+            ("unattended policy", |row| row.unattended = true),
+        ];
+        for (label, change) in changes {
+            // A produced result never joins a turn whose scope differs, and neither
+            // does a prompt behind a produced head.
+            let mut follower = producer("b", "background done");
+            change(&mut follower);
+            let mut authority = queue(vec![receipt("a", "first"), follower]);
+            assert_eq!(ids(&claim(&mut authority)), ["a"], "a result with another {label} is another execution");
+            let mut follower = receipt("b", "second");
+            change(&mut follower);
+            let mut authority = queue(vec![producer("a", "background done"), follower]);
+            assert_eq!(ids(&claim(&mut authority)), ["a"], "a prompt with another {label} is another execution");
+        }
+        // A pinned produced route is never replayed inside someone else's turn.
+        let mut pinned = producer("b", "background done");
+        pinned.model_route_pinned = Some(true);
+        assert_eq!(
+            ids(&claim(&mut queue(vec![receipt("a", "first"), pinned]))),
+            ["a"],
+            "a pinned provider binding is its own execution"
+        );
+        let mut first = receipt("a", "first");
+        first.admitted_endpoint = Some(binding("http://127.0.0.1:1/v1", "fixture"));
+        let mut second = producer("b", "background done");
+        second.admitted_endpoint = first.admitted_endpoint.clone();
+        assert_eq!(ids(&claim(&mut queue(vec![first, second]))), ["a", "b"], "one binding still joins");
+    }
+
+    #[test]
+    fn independent_submitters_never_share_a_turn() {
+        let mut first = producer("a", "first");
+        first.submitter = Some(submitter("member-a"));
+        let mut other = producer("b", "second");
+        other.submitter = Some(submitter("member-b"));
+        assert_eq!(ids(&claim(&mut queue(vec![first.clone(), other]))), ["a"], "another member is another sender");
+        let mut same = producer("b", "second");
+        same.submitter = first.submitter.clone();
+        assert_eq!(
+            ids(&claim(&mut queue(vec![first.clone(), same]))),
+            ["a", "b"],
+            "one member keeps one execution"
+        );
+        let mut coordinated = producer("b", "second");
+        coordinated.submitter = None;
+        assert_eq!(
+            ids(&claim(&mut queue(vec![first, coordinated]))),
+            ["a"],
+            "a coordinated receipt is not the member's own sender"
+        );
+    }
+
+    #[test]
+    fn a_submitter_that_lost_access_is_settled_instead_of_run() {
+        let mut row = producer("a", "text");
+        row.submitter = Some(submitter("member-a"));
+        let mut authority = queue(vec![row]);
+        let admits = |receipt: &Receipt| receipt.submitter.as_ref().is_some_and(|who| who.member == "member-a");
+        assert!(!authority.refuse_unadmitted_submitters(&admits), "an admitted submitter keeps its place");
+        assert_eq!(authority.receipts[0].status, "queued");
+        assert!(authority.refuse_unadmitted_submitters(&|_| false), "a revoked submitter is settled");
+        assert_eq!(authority.receipts[0].status, "terminal");
+        assert_eq!(authority.receipts[0].outcome.as_deref(), Some("denied"));
+        assert_eq!(authority.receipts[0].result, Some(json!({"status":"denied","reason":"submitter_changed"})));
+        let mut plain = queue(vec![producer("a", "text"), receipt("b", "second")]);
+        assert!(!plain.refuse_unadmitted_submitters(&|_| false), "a receipt without a submitter keeps its claim");
+        assert!(plain.receipts.iter().all(|row| row.status == "queued"));
+    }
+
+    #[test]
+    fn the_claim_rechecks_the_head_submitter() {
+        let mut row = producer("a", "text");
+        row.submitter = Some(submitter("member-a"));
+        let mut authority = queue(vec![row]);
+        assert!(
+            authority.claim(0, 7, false, true, || true, &|_| false).is_none(),
+            "the running claim rechecks the head's submitter"
+        );
+        assert_eq!(authority.receipts[0].status, "queued", "a refused claim starts nothing");
+        assert!(
+            authority.claim(0, 7, false, true, || true, &|receipt| receipt.submitter.is_none()).is_none(),
+            "another sender's admission is not this one's permission"
+        );
+        assert!(
+            authority.claim(0, 7, false, true, || true, &|receipt| receipt.submitter.is_some()).is_some(),
+            "an admitted submitter still claims"
+        );
+    }
+
+    #[test]
+    fn a_result_is_labelled_by_provenance_not_the_unattended_flag() {
+        let mut authority = queue(vec![receipt("a", "first"), producer("b", "background done")]);
+        let mixed = claim(&mut authority);
+        assert_eq!(ids(&mixed), ["a", "b"]);
+        assert!(authority.receipts.iter().all(|row| !row.unattended), "the fixture matches prompt.background");
+        assert_eq!(
+            mixed.head.text,
+            "[User message]\nfirst\n\n[Internal notification, not user input]\nbackground done",
+            "the provider reads which part is user input"
+        );
+        // A turn that only holds produced work takes no labels.
+        let mut note = producer("a", "note");
+        note.unattended = true;
+        let mut second = producer("b", "second");
+        second.unattended = true;
+        let produced = claim(&mut queue(vec![note, second]));
+        assert_eq!(ids(&produced), ["a", "b"]);
+        assert_eq!(produced.head.text, "note\n\nsecond", "produced work alone needs no label");
+        // An unattended result is its own execution, so it never inherits user text.
+        let mut unattended = producer("b", "second");
+        unattended.unattended = true;
+        let alone = claim(&mut queue(vec![receipt("a", "first"), unattended]));
+        assert_eq!(ids(&alone), ["a"], "the unattended policy is a boundary");
+    }
+
+    #[test]
+    fn the_label_bytes_count_against_the_prompt_limit() {
+        let half = "x".repeat(MAX_PROMPT_BYTES / 2 - 10);
+        let mut mixed = queue(vec![receipt("a", &half), producer("b", &half)]);
+        assert_eq!(
+            ids(&claim(&mut mixed)),
+            ["a"],
+            "a mixed turn that only fits without its labels leaves the overflowing item queued"
+        );
+        let mut plain = queue(vec![receipt("a", &half), receipt("b", &half)]);
+        assert_eq!(ids(&claim(&mut plain)), ["a", "b"], "an unlabelled turn still fits");
+        assert_eq!(Budget::of(&plain.receipts[0]).len(), half.len(), "one row carries no separator or label");
+        let mut budget = Budget::of(&plain.receipts[0]);
+        budget.add(&plain.receipts[1]);
+        assert_eq!(budget.len(), 2 * half.len() + 2, "the projection is the text plus its separators");
+        assert_eq!(Budget::of(&producer("a", "")).len(), 0, "an empty row adds nothing");
+        let mut projected = Budget::of(&receipt("a", "first"));
+        projected.add(&producer("b", "second"));
+        assert_eq!(
+            projected.len(),
+            Authority::execution_text(&[receipt("a", "first"), producer("b", "second")]).len(),
+            "the size bound is the exact rendered length"
+        );
+        assert!(projected.len() < MAX_PROMPT_BYTES, "the fixture stays inside the limit");
     }
 
     #[test]

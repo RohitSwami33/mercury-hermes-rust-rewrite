@@ -6,34 +6,101 @@
 //! boundary, so independent executions never share a turn.
 use super::*;
 
+/// The label a user message carries when the turn also holds a produced result.
+const USER_LABEL: &str = "User message";
+/// The label a produced result carries when it shares a turn with user input.
+const RESULT_LABEL: &str = "Internal notification, not user input";
+
 /// One claimed execution: the head's execution copy and every claimed receipt, in FIFO order.
 pub(crate) struct Claim {
     pub(crate) head: Receipt,
     pub(crate) members: Vec<Receipt>,
 }
 
-/// What makes two queued receipts part of the same execution.
+/// The scope every member of one execution shares: destination, model, provider
+/// binding, generation options and memory policy. A change in any field is a FIFO
+/// boundary whichever kind of input carries it, so a produced result never joins a
+/// turn that runs under another model, workspace or binding.
+///
+/// A pinned provider route is not a field here: a scheduled result is already its own
+/// execution, and every other receipt records the same absent value.
 #[derive(Clone, PartialEq)]
-enum DrainKey {
+struct DrainScope {
+    route: u64,
+    workspace: Option<String>,
+    model: String,
+    options: String,
+    endpoint: Option<String>,
+    governed: bool,
+    unattended: bool,
+}
+
+/// Who one receipt speaks for. A prompt carries the actor that admitted it, together
+/// with the memory selection and sign-in frozen at admission; a produced result
+/// carries its class and the member that submitted it. Two senders never share a turn,
+/// even when the producer class is the same.
+#[derive(Clone, PartialEq)]
+enum DrainSender {
     Prompt {
-        route: u64,
         actor: EffectActor,
-        workspace: Option<String>,
-        model: String,
-        options: String,
-        endpoint: Option<String>,
         ordinary: bool,
         pinned: Option<bool>,
-        governed: bool,
         login: bool,
         python: bool,
     },
     Result {
-        route: u64,
         actor: EffectActor,
-        workspace: Option<String>,
-        model: String,
+        submitter: Option<Submitter>,
     },
+}
+
+/// The turn size a claim may build: text, separators and the labels a mixed turn adds.
+#[derive(Clone, Copy)]
+struct Budget {
+    bytes: usize,
+    rows: usize,
+    users: usize,
+    results: usize,
+}
+
+impl Budget {
+    fn of(receipt: &Receipt) -> Self {
+        let mut budget = Self {
+            bytes: 0,
+            rows: 0,
+            users: 0,
+            results: 0,
+        };
+        budget.add(receipt);
+        budget
+    }
+
+    /// Count one member of the turn, its label included when the turn is mixed.
+    fn add(&mut self, receipt: &Receipt) {
+        if receipt.text.is_empty() {
+            return;
+        }
+        self.bytes += receipt.text.len();
+        self.rows += 1;
+        if Authority::produced(receipt) {
+            self.results += 1;
+        } else {
+            self.users += 1;
+        }
+    }
+
+    /// The bytes `execution_text` builds for the members counted so far.
+    fn len(&self) -> usize {
+        if self.rows == 0 {
+            return 0;
+        }
+        let labels = if self.users > 0 && self.results > 0 {
+            self.users * (USER_LABEL.len() + 3) + self.results * (RESULT_LABEL.len() + 3)
+        } else {
+            0
+        };
+        self.bytes + labels + 2 * (self.rows - 1)
+    }
 }
 
 impl Authority {
@@ -57,42 +124,60 @@ impl Authority {
         Claim { head, members }
     }
 
-    /// The ordered indices the next claim starts: the head, then every compatible queued
-    /// receipt before the first boundary.
-    pub(super) fn drain_plan(&self, head_index: usize) -> Vec<usize> {
+    /// The ordered indices the next claim starts: the head, then every queued receipt
+    /// that shares its scope and sender before the first incompatible receipt.
+    ///
+    /// `admits` rechecks a submitter's permission at claim time, so text submitted by a
+    /// member who lost this conversation is never run for them.
+    pub(super) fn drain_plan(&self, head_index: usize, admits: &dyn Fn(&Receipt) -> bool) -> Vec<usize> {
         let mut plan = vec![head_index];
-        let Some(first) = Self::drain_key(&self.receipts[head_index]) else {
+        let head = &self.receipts[head_index];
+        let Some((scope, head_sender)) = Self::drain_key(head) else {
             return plan;
         };
-        let mut prompt = matches!(first, DrainKey::Prompt { .. }).then(|| first.clone());
-        let mut result = matches!(first, DrainKey::Result { .. }).then_some(first);
+        let (mut prompt, mut result) = match head_sender {
+            DrainSender::Prompt { actor, ordinary, pinned, login, python } => {
+                (Some((actor, ordinary, pinned, login, python)), None)
+            }
+            DrainSender::Result { actor, submitter } => (None, Some((actor, submitter))),
+        };
         let native = self.route.is_native();
-        let mut text = self.receipts[head_index].text.len();
-        let mut attachments = self.receipts[head_index].attachments.clone();
+        let mut budget = Budget::of(head);
+        let mut attachments = head.attachments.clone();
         for (index, member) in self.receipts.iter().enumerate().skip(head_index + 1) {
-            // The route generation is part of the key, so a moved route already ends it.
+            // The route generation is part of the scope, so a moved route already ends it.
             if member.status != "queued" {
                 break;
             }
-            let Some(key) = Self::drain_key(member) else { break };
+            let Some((member_scope, sender)) = Self::drain_key(member) else { break };
+            // Every member runs under the head's scope: another model, provider binding,
+            // workspace or memory policy is a separate execution whichever kind of input
+            // carries it. The first incompatible receipt ends the snapshot.
+            if member_scope != scope || !admits(member) {
+                break;
+            }
             // A native reply needs its own delivery envelope, so only the local route
             // may mix user input with background results in one turn.
-            match &key {
-                DrainKey::Prompt { .. } => {
-                    if prompt.as_ref().is_some_and(|first| first != &key) || (result.is_some() && !native) {
+            match sender {
+                DrainSender::Prompt { actor, ordinary, pinned, login, python } => {
+                    let sender = (actor, ordinary, pinned, login, python);
+                    if prompt.as_ref().is_some_and(|first| first != &sender) || (result.is_some() && !native) {
                         break;
                     }
-                    prompt = Some(key.clone());
+                    prompt = Some(sender);
                 }
-                DrainKey::Result { .. } => {
-                    if result.as_ref().is_some_and(|first| first != &key) || (prompt.is_some() && !native) {
+                DrainSender::Result { actor, submitter } => {
+                    let sender = (actor, submitter);
+                    if result.as_ref().is_some_and(|first| first != &sender) || (prompt.is_some() && !native) {
                         break;
                     }
-                    result = Some(key.clone());
+                    result = Some(sender);
                 }
             }
-            let joined = text.saturating_add(2).saturating_add(member.text.len());
-            if joined > MAX_PROMPT_BYTES {
+            // The labels a mixed turn adds are part of the text the provider receives.
+            let mut sized = budget;
+            sized.add(member);
+            if sized.len() > MAX_PROMPT_BYTES {
                 break;
             }
             let mut combined = attachments.clone();
@@ -100,15 +185,15 @@ impl Authority {
             if mercury_engine::Attachment::validate_set(&combined).is_err() {
                 break;
             }
-            text = joined;
+            budget = sized;
             attachments = combined;
             plan.push(index);
         }
         plan
     }
 
-    /// The compatibility key of a queued receipt, or `None` when it is a boundary of its own.
-    fn drain_key(receipt: &Receipt) -> Option<DrainKey> {
+    /// The scope and sender of a queued receipt, or `None` when it is a boundary of its own.
+    fn drain_key(receipt: &Receipt) -> Option<(DrainScope, DrainSender)> {
         if receipt.status != "queued"
             || receipt.peer_admission.is_some()
             || receipt.loop_occurrence.is_some()
@@ -119,31 +204,37 @@ impl Authority {
             return None;
         }
         let actor = receipt.actor.clone()?;
-        let route = receipt.route_generation;
-        let workspace = receipt.workspace.clone();
-        let model = receipt.model.clone();
+        let scope = DrainScope {
+            route: receipt.route_generation,
+            workspace: receipt.workspace.clone(),
+            model: receipt.model.clone(),
+            options: serde_json::to_string(&receipt.options).unwrap_or_default(),
+            endpoint: receipt.admitted_endpoint.as_ref().and_then(|endpoint| serde_json::to_string(endpoint).ok()),
+            governed: receipt.governed_memory.is_some(),
+            unattended: receipt.unattended,
+        };
         if matches!(actor, EffectActor::Producer { .. }) {
             // A scheduled run or a webhook delivery keeps its own execution: its provider
             // binding, delivery receipt and unattended policy belong to that run.
-            let own_execution = receipt.input_id.as_deref().is_none_or(|id| id.starts_with("cron:") || id.starts_with("webhook:"));
+            let own_execution = receipt
+                .input_id
+                .as_deref()
+                .is_none_or(|id| id.starts_with("cron:") || id.starts_with("webhook:"));
             if receipt.model_route_pinned == Some(true) || own_execution {
                 return None;
             }
-            return Some(DrainKey::Result { route, actor, workspace, model });
+            return Some((scope, DrainSender::Result { actor, submitter: receipt.submitter.clone() }));
         }
-        Some(DrainKey::Prompt {
-            route,
-            actor,
-            workspace,
-            model,
-            options: serde_json::to_string(&receipt.options).unwrap_or_default(),
-            endpoint: receipt.admitted_endpoint.as_ref().and_then(|endpoint| serde_json::to_string(endpoint).ok()),
-            ordinary: receipt.ordinary_chat,
-            pinned: receipt.model_route_pinned,
-            governed: receipt.governed_memory.is_some(),
-            login: receipt.verified_login.is_some(),
-            python: receipt.python_selection.is_some(),
-        })
+        Some((
+            scope,
+            DrainSender::Prompt {
+                actor,
+                ordinary: receipt.ordinary_chat,
+                pinned: receipt.model_route_pinned,
+                login: receipt.verified_login.is_some(),
+                python: receipt.python_selection.is_some(),
+            },
+        ))
     }
 
     /// The copy the turn runs: the head's identity with the batch's ordered input.
@@ -154,20 +245,33 @@ impl Authority {
         head
     }
 
+    /// Whether this receipt carries a produced result rather than user input.
+    ///
+    /// The admission recorded the actor from the credential that submitted the work, so
+    /// provenance is trusted. `unattended` is a delivery policy, not provenance, and
+    /// `prompt.background` admits a result with it false.
+    fn produced(receipt: &Receipt) -> bool {
+        matches!(receipt.actor, Some(EffectActor::Producer { .. }))
+    }
+
+    /// The label a member carries when the turn mixes produced results with user input.
+    fn label(receipt: &Receipt) -> &'static str {
+        if Self::produced(receipt) {
+            RESULT_LABEL
+        } else {
+            USER_LABEL
+        }
+    }
+
     fn execution_text(members: &[Receipt]) -> String {
-        let mixed = members.iter().any(|member| member.unattended)
-            && members.iter().any(|member| !member.unattended);
+        let mixed = members.iter().any(Self::produced)
+            && members.iter().any(|member| !Self::produced(member));
         members
             .iter()
             .filter(|member| !member.text.is_empty())
             .map(|member| {
                 if mixed {
-                    let label = if member.unattended {
-                        "Internal notification, not user input"
-                    } else {
-                        "User message"
-                    };
-                    format!("[{label}]\n{}", member.text)
+                    format!("[{}]\n{}", Self::label(member), member.text)
                 } else {
                     member.text.clone()
                 }
@@ -208,6 +312,24 @@ impl Authority {
             .filter(|(_, receipt)| ids.iter().any(|id| id == &receipt.id))
             .map(|(index, _)| index)
             .collect()
+    }
+
+    /// Settle queued work whose trusted submitter no longer holds this conversation.
+    ///
+    /// The permission is rechecked at claim time, not only at admission, so a member who
+    /// lost access after submitting cannot have their text run. Their receipt settles so
+    /// the queue advances to the next sender instead of waiting behind it.
+    pub(crate) fn refuse_unadmitted_submitters(&mut self, admits: &dyn Fn(&Receipt) -> bool) -> bool {
+        let mut changed = false;
+        for receipt in &mut self.receipts {
+            if receipt.status == "queued" && receipt.submitter.is_some() && !admits(receipt) {
+                receipt.status = "terminal".into();
+                receipt.outcome = Some("denied".into());
+                receipt.result = Some(json!({"status":"denied","reason":"submitter_changed"}));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Park every named member after its publication was refused.

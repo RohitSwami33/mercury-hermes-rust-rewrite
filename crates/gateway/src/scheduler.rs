@@ -549,7 +549,7 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
                     return Ok(());
                 }
             }
-            if let Err(error) = shared.submit_background(session.clone(), prompt, submission.clone(), !claim.run.manual, claim.job.provider_pinned().then_some(&route)).await {
+            if let Err(error) = shared.submit_background(session.clone(), prompt, submission.clone(), !claim.run.manual, claim.job.provider_pinned().then_some(&route), None).await {
                 if error.data["reason"] == "owner_draining" { return Ok(()); }
                 // A failed directory sync can follow a successful atomic write.
                 // Re-read the receipt before declaring that no work was admitted.
@@ -869,7 +869,7 @@ mod tests {
                 store.begin(&claim, now).unwrap();
                 let session = shared.session(&chat.id).await.unwrap();
                 let submission = format!("cron:{}", claim.run.id);
-                shared.submit_background(session.clone(), job.prompt.clone(), submission.clone(), false, None).await.unwrap();
+                shared.submit_background(session.clone(), job.prompt.clone(), submission.clone(), false, None, None).await.unwrap();
                 wait_for_receipt(shared, &session, &submission, "terminal").await;
             }
             if matches!(case, "provider" | "admitted") {
@@ -921,7 +921,7 @@ mod tests {
                 let session = result.unwrap();
                 assert_eq!(lock(&session.config).base_url, route.config.base_url);
                 assert!(lock(&session.settings).model_endpoint.is_some());
-                gateway.shared.submit_background(session, job.prompt.clone(), claim.run.id.clone(), false, Some(&route)).await.unwrap();
+                gateway.shared.submit_background(session, job.prompt.clone(), claim.run.id.clone(), false, Some(&route), None).await.unwrap();
             }
             assert!(timeout(Duration::from_millis(100), replacement.accept()).await.is_err());
             server.abort();
@@ -957,6 +957,7 @@ mod tests {
             }
             let error = shared.submit_background(
                 session.clone(), "scheduled".into(), submission.clone(), false, Some(&route),
+                None,
             ).await.unwrap_err();
             assert_eq!(error.data["reason"], "provider_changed", "{change}");
             assert!(lock(&session.view).authority.receipts.is_empty(), "{change}");
@@ -972,6 +973,7 @@ mod tests {
         }
         let admitted = shared.submit_background(
             session.clone(), "scheduled".into(), submission.clone(), false, Some(&route),
+            None,
         ).await.unwrap();
         wait_for_receipt(shared, &session, &submission, "terminal").await;
         {
@@ -980,6 +982,7 @@ mod tests {
         }
         let replay = shared.submit_background(
             session.clone(), "scheduled".into(), submission, false, Some(&route),
+            None,
         ).await.unwrap();
         assert_eq!(admitted["admission_id"], replay["admission_id"]);
         {
@@ -1187,8 +1190,8 @@ mod tests {
         let (gateway, server) = isolated_gateway(dir.path()).await;
         let (claim, session) = bound_claim(&gateway).await;
         let submission = format!("cron:{}", claim.run.id);
-        gateway.shared.submit_background(session.clone(), "slow".into(), submission.clone(), false, None).await.unwrap();
-        gateway.shared.submit_background(session.clone(), "slow".into(), "followup".into(), false, None).await.unwrap();
+        gateway.shared.submit_background(session.clone(), "slow".into(), submission.clone(), false, None, None).await.unwrap();
+        gateway.shared.submit_background(session.clone(), "slow".into(), "followup".into(), false, None, None).await.unwrap();
         wait_for_receipt(&gateway.shared, &session, &submission, "started").await;
         wait_for_receipt(&gateway.shared, &session, "followup", "queued").await;
         gateway.shared.scheduler.cancel(&claim.run.id).unwrap();
@@ -1211,8 +1214,8 @@ mod tests {
         let (gateway, server) = isolated_gateway(dir.path()).await;
         let (claim, session) = bound_claim(&gateway).await;
         let submission = format!("cron:{}", claim.run.id);
-        gateway.shared.submit_background(session.clone(), "slow".into(), "active-user".into(), false, None).await.unwrap();
-        gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, None).await.unwrap();
+        gateway.shared.submit_background(session.clone(), "slow".into(), "active-user".into(), false, None, None).await.unwrap();
+        gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, None, None).await.unwrap();
         gateway.shared.scheduler.cancel(&claim.run.id).unwrap();
         timeout(Duration::from_secs(5), run(gateway.shared.clone(), gateway.shared.scheduler.clone(), claim.clone())).await.unwrap().unwrap();
         {
@@ -1232,7 +1235,7 @@ mod tests {
         let (gateway, server) = isolated_gateway(dir.path()).await;
         let (claim, session) = bound_claim(&gateway).await;
         let submission = format!("cron:{}", claim.run.id);
-        gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, None).await.unwrap();
+        gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, None, None).await.unwrap();
         wait_for_receipt(&gateway.shared, &session, &submission, "terminal").await;
         let workers = std::mem::take(&mut *lock(&gateway.shared.turns));
         for worker in workers { worker.await.unwrap(); }
@@ -1272,7 +1275,7 @@ mod tests {
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let routine = routine_for(&gateway.shared, &job.id, job.title()).await.unwrap();
         let routine_id = lock(&routine.summary).id.clone();
-        gateway.shared.submit_background(routine.clone(), "slow".into(), "block-routine".into(), false, None).await.unwrap();
+        gateway.shared.submit_background(routine.clone(), "slow".into(), "block-routine".into(), false, None, None).await.unwrap();
         let claim = gateway.shared.scheduler.claim_gateway_now(&job.id, "manual-once", chrono::Utc::now()).unwrap();
         gateway.shared.scheduler_notify.notify_one();
         timeout(Duration::from_secs(20), async { loop {
@@ -1337,7 +1340,7 @@ mod tests {
             ..Default::default()
         }).await;
         let submission = format!("cron:{}", claim.run.id);
-        gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, None).await.unwrap();
+        gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, None, None).await.unwrap();
         wait_for_receipt(&gateway.shared, &session, &submission, "terminal").await;
         run(gateway.shared.clone(), gateway.shared.scheduler.clone(), claim.clone()).await.unwrap();
         assert_eq!(gateway.shared.scheduler.runs(&claim.job.id).unwrap()[0].status, RunStatus::Completed);

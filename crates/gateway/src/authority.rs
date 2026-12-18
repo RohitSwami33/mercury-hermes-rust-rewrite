@@ -108,6 +108,18 @@ pub(super) struct Receipt {
     pub(super) actor: Option<EffectActor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) workspace: Option<String>,
+    /// The member this background submission speaks for, recorded from the credential
+    /// that submitted it. The claim rechecks it; a submission ID never proves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) submitter: Option<Submitter>,
+}
+
+/// The trusted identity a background submission speaks for: the member the policy
+/// catalog admitted, and the verified account that proved it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct Submitter {
+    pub(super) member: String,
+    pub(super) identity: auth::mercury::VerifiedIdentity,
 }
 
 impl Receipt {
@@ -121,6 +133,12 @@ impl Receipt {
             execution_generation: self.generation,
             route_generation: Some(route_generation),
         })
+    }
+
+    /// Whether both receipts were started by the same claim, at one generation and
+    /// owner epoch. A queued receipt has no generation, so it is never a member.
+    pub(super) fn same_execution(&self, other: &Receipt) -> bool {
+        self.generation > 0 && self.generation == other.generation && self.owner_epoch == other.owner_epoch
     }
 
     fn group_round_outcome(&self, running: bool) -> GroupRoundOutcome<'_> {
@@ -404,6 +422,7 @@ impl Authority {
                 capture: None,
                 memory_retention: None,
                 group: None,
+                submitter: None,
                 actor: Some(EffectActor::producer("legacy-queue")),
                 workspace: settings.cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned()),
             });
@@ -548,7 +567,8 @@ impl Authority {
     /// at one generation, in one durable write. `allow_loop` is answered once, for a
     /// scheduled head only; a loop wake is never batched with anything else.
     fn claim(&mut self, turns: usize, authority_epoch: u64, hosted_rooms: bool,
-        drain: bool, allow_loop: impl FnOnce() -> bool) -> Option<Claim> {
+        drain: bool, allow_loop: impl FnOnce() -> bool,
+        admits: &dyn Fn(&Receipt) -> bool) -> Option<Claim> {
         self.route.check_hosted_execution(hosted_rooms).ok()?;
         let allows_scheduled_work = self.allows_background();
         let head_index = self.receipts.iter().position(|item| item.status != "terminal")?;
@@ -558,8 +578,12 @@ impl Authority {
         {
             return None;
         }
+        // A submitter's permission is rechecked at claim time, not only at admission.
+        if !admits(head) {
+            return None;
+        }
         let plan = if drain {
-            self.drain_plan(head_index)
+            self.drain_plan(head_index, admits)
         } else {
             vec![head_index]
         };
@@ -593,7 +617,11 @@ enum AdmissionOrigin<'a> {
         login: auth::mercury::VerifiedLogin,
         expected_route_generation: Option<u64>,
     },
-    Background { unattended: bool, scheduled_route: Option<&'a provider_catalog::Selection> },
+    Background {
+        unattended: bool,
+        scheduled_route: Option<&'a provider_catalog::Selection>,
+        submitter: Option<Submitter>,
+    },
     Channel,
     Telegram,
     Peer { admission: PeerAdmission, grant: PeerRouteGrant },
@@ -818,15 +846,26 @@ impl Shared {
                 "submission identity must contain 1-256 bytes",
             ));
         }
-        let input_id = if let Some(actor) = peer.member {
+        let (input_id, submitter) = if let Some(actor) = peer.member {
             let summary = lock(&session.summary).clone();
             self.authorize_member_session(&actor, &summary, &["use_session"])?;
-            format!("teams:{}:{submission_id}", actor.member())
+            // The member is taken from the ticket that admitted this socket, never from
+            // the submission ID the client sends, and the claim rechecks it.
+            let identity = peer
+                .verified_identity
+                .as_ref()
+                .ok_or_else(|| RpcError::new(4001, "untrusted_submitter", "A member submission needs a verified sign-in"))?
+                .identity()
+                .clone();
+            (
+                format!("teams:{}:{submission_id}", actor.member()),
+                Some(Submitter { member: actor.member().to_string(), identity }),
+            )
         } else {
-            submission_id.clone()
+            (submission_id.clone(), None)
         };
         let receipt = self
-            .submit_background(session, text, input_id, false, None)
+            .submit_background(session, text, input_id, false, None, submitter)
             .await?;
         let mut result = if peer.canonical {
             receipt
@@ -1005,11 +1044,12 @@ impl Shared {
         self.admit(session, text.into(), Vec::new(), None, true, origin, None).await
     }
 
-    pub(crate) async fn submit_background(self: &Arc<Self>, session: Arc<LiveSession>, text: String, submission_id: String, unattended: bool, scheduled_route: Option<&provider_catalog::Selection>) -> RpcResult {
+    pub(crate) async fn submit_background(self: &Arc<Self>, session: Arc<LiveSession>, text: String, submission_id: String, unattended: bool, scheduled_route: Option<&provider_catalog::Selection>, submitter: Option<Submitter>) -> RpcResult {
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES || submission_id.is_empty() || submission_id.len() > 256 {
             return Err(RpcError::invalid("Invalid background submission"));
         }
-        self.admit(session, text, Vec::new(), Some(submission_id), true, AdmissionOrigin::Background { unattended, scheduled_route }, None).await
+        let origin = AdmissionOrigin::Background { unattended, scheduled_route, submitter };
+        self.admit(session, text, Vec::new(), Some(submission_id), true, origin, None).await
     }
 
     pub(super) async fn submit_loop(
@@ -1145,6 +1185,7 @@ impl Shared {
             capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None, member_turn: None, verified_login: None, governed_memory: None,
             actor: Some(producer),
             workspace,
+            submitter: None,
         });
         authority.persist(&session.writer, Some(&history))?;
         engine.accept_committed_history(history.clone());
@@ -1272,6 +1313,10 @@ impl Shared {
             governed_memory,
             actor: Some(actor),
             workspace,
+            submitter: match &origin {
+                AdmissionOrigin::Background { submitter, .. } => submitter.clone(),
+                _ => None,
+            },
         };
         let started = {
             let _admissions = lock(&self.admissions);
@@ -1446,7 +1491,7 @@ impl Shared {
                         }
                     }
                     self.library.session(&sid).is_ok_and(|summary| !summary.archived)
-                })
+                }, &|receipt| self.submitter_admits(&summary, receipt))
             };
             if claim.is_none() && next.cancel_unavailable_hosted_queue(self.hosted_rooms) {
                 candidate = next.receipts.iter().find(|receipt| receipt.id == candidate.id)
@@ -1524,6 +1569,35 @@ impl Shared {
         Ok(())
     }
 
+    /// Whether a submission's trusted submitter still holds this conversation.
+    ///
+    /// A receipt without a recorded submitter was admitted by this profile's own operator
+    /// or producer and keeps its claim; a member's receipt is resolved again against the
+    /// current policy, so a revoked member never runs their text.
+    fn submitter_admits(&self, summary: &SessionSummary, receipt: &Receipt) -> bool {
+        let Some(submitter) = receipt.submitter.as_ref() else {
+            return true;
+        };
+        let Some(actor) = self.auth.teams.admit(&submitter.identity.policy_binding()) else {
+            return false;
+        };
+        actor.member().to_string() == submitter.member
+            && self.authorize_member_session(&actor, summary, &["use_session"]).is_ok()
+    }
+
+    /// Settle queued background work whose submitter lost this conversation, so the
+    /// queue advances to the next sender instead of running text for a lost actor.
+    pub(super) fn settle_unadmitted_queue(&self, session: &LiveSession, view: &mut View) -> Result<()> {
+        let summary = lock(&session.summary).clone();
+        let mut next = view.authority.clone();
+        if next.refuse_unadmitted_submitters(&|receipt| self.submitter_admits(&summary, receipt)) {
+            next.persist(&session.writer, None)?;
+            view.authority = next;
+            view.revision += 1;
+        }
+        Ok(())
+    }
+
     pub(super) fn settle_unavailable_hosted_queue(&self, session: &LiveSession, view: &mut View) -> Result<()> {
         if view.authority.route.check_hosted_execution(self.hosted_rooms).is_ok() {
             return Ok(());
@@ -1552,6 +1626,7 @@ impl Shared {
         if view.running || !self.is_accepting_work() {
             return Ok(None);
         }
+        self.settle_unadmitted_queue(session, &mut view)?;
         let mut next = view.authority.clone();
         if let Some((key, permissions)) = channel {
             let Some(head) = next.receipts.iter_mut().find(|receipt| receipt.status != "terminal") else {
@@ -1568,12 +1643,14 @@ impl Shared {
         }
         let mut catalog = None;
         let drain = !matches!(source, QueueClaimSource::Connector);
+        let summary = lock(&session.summary).clone();
+        let admits = |receipt: &Receipt| self.submitter_admits(&summary, receipt);
         let Some(claim) = next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, drain, || {
             // Archive takes the opposite lock order. A busy catalog leaves the
             // loop queued for the scheduler to retry.
             catalog = self.catalog_edits.try_lock().ok();
             catalog.is_some() && self.library.session(&sid).is_ok_and(|summary| !summary.archived)
-        }) else {
+        }, &admits) else {
             return Ok(None);
         };
         let retain_failure = !matches!(source, QueueClaimSource::Connector) && view.authority.route.is_native();

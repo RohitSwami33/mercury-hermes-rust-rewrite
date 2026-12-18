@@ -4332,9 +4332,12 @@ async fn waiting_prompts_and_a_background_result_run_as_one_ordered_turn() {
             .expect("the claimed snapshot reached the provider")
             .to_owned()
     };
-    let positions = ["first queued", "second queued", "background note"]
-        .map(|part| joined.find(part).unwrap_or_else(|| panic!("{part} missing from {joined}")));
-    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{joined}");
+    assert_eq!(
+        joined,
+        "[User message]\nfirst queued\n\n[User message]\nsecond queued\n\n\
+         [Internal notification, not user input]\nbackground note",
+        "the provider reads the snapshot in arrival order and can tell the result from user input"
+    );
     let mut generations = Vec::new();
     for (label, receipt) in [("first", &first), ("second", &second), ("note", &note)] {
         let saved = client.ok("prompt.receipt", json!({"session_id":sid,"admission_id":receipt["admission_id"]})).await;
@@ -4377,13 +4380,20 @@ async fn input_after_a_claimed_snapshot_waits_for_the_next_claim() {
     assert_eq!(row(&first["admission_id"])["status"], "started");
     assert_eq!(row(&second["admission_id"])["status"], "started");
     assert_eq!(row(&late["admission_id"])["status"], "queued", "later input waits for the next claim");
-    client.ok("approval.respond", json!({
+    assert!(approval["payload"]["prompt_id"].is_string(), "{approval}");
+    // A started member answers for the one execution the claim built: cancelling it
+    // stops that turn and reports this member's own receipt.
+    let cancelled = client.ok("prompt.cancel", json!({
         "session_id": sid,
-        "prompt_id": approval["payload"]["prompt_id"],
-        "execution_generation": approval["execution_generation"],
-        "choice": "once",
+        "admission_id": second["admission_id"],
     })).await;
-    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "complete");
+    assert_eq!(cancelled["admission_id"], second["admission_id"], "{cancelled}");
+    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "interrupted");
+    for (label, receipt) in [("first", &first), ("second", &second)] {
+        let saved = client.ok("prompt.receipt", json!({"session_id":sid,"admission_id":receipt["admission_id"]})).await;
+        assert_eq!(saved["outcome"], "interrupted", "{label}: {saved}");
+    }
+    // The later input was never part of the cancelled snapshot, so it runs on its own.
     assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "complete");
     {
         let requests = provider.observed_requests.as_ref().unwrap().lock().unwrap();

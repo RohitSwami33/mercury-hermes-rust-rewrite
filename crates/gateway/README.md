@@ -291,17 +291,25 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 ### Waiting input runs as one turn
 
 When a turn ends, the owner claims the FIFO head together with the queued prefix behind it that
-shares its execution identity: the same actor, workspace, model, generation options, provider
-binding, route generation and memory policy. On the native route a prompt and a delegated
-background result may share the turn; the model reads their text in arrival order, and a result is
-labelled as an internal notification when it is mixed with user input. Independent work keeps its
+shares its execution scope: the same workspace, model, generation options, provider binding, route
+generation and memory policy. Every member is compared with the head, so an incompatible receipt
+ends the snapshot whichever kind of input carries the change. On the native route a prompt and a
+delegated background result may share the turn; the model reads their text in arrival order, and
+each part is labelled by the provenance its admission recorded, so a result never reads as user
+instruction even when it was submitted with the unattended policy off. Independent work keeps its
 own execution: a scheduled wakeup, a group member, a channel or Telegram input, a peer request, or
 anything with another sender, model or provider binding ends the snapshot.
 
+A background submission from a Teams member records the member and the verified account the ticket
+proved, and the claim rechecks that permission instead of trusting the submission ID: a member who
+lost this conversation has their receipt settled as `denied` and the queue advances to the next
+sender. Two members never share a turn.
+
 Every claimed receipt keeps its own admission ID, text and result. The claim starts them at one
 execution generation, `message.complete` reports the turn once, and each receipt answers
-`prompt.receipt` as terminal with the same outcome. `prompt.cancel` of the head or
-`session.interrupt` ends the whole execution. After a lost worker every member reopens `unknown`
+`prompt.receipt` as terminal with the same outcome. `prompt.cancel` addressed to any started member
+of the running claim, or `session.interrupt`, ends the whole execution and answers with the
+requested member's own receipt. After a lost worker every member reopens `unknown`
 at that generation, and `prompt.resolve_unknown` addressed to any member resolves them together so
 the queue advances without replaying the turn. Input admitted after the snapshot waits for the next
 claim.

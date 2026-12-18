@@ -3283,12 +3283,15 @@ impl Shared {
         let action = if admission { "cancel_turn" } else { "interrupt_turn" };
         let mut view = lock(&session.view);
         peer.check_native_route(&view)?;
+        let mut requested = None;
         if admission {
             let admission_id = required_string(params, "admission_id")?;
+            requested = Some(admission_id.to_owned());
             let receipt = view.authority
                 .receipts
                 .iter()
                 .find(|r| r.id == admission_id)
+                .cloned()
                 .ok_or_else(|| RpcError::new(4004, "not_found", "Admission is not retained"))?;
             if receipt.status == "terminal" {
                 return Ok(receipt.value(&self.profile_id, &id, self.authority_epoch, false));
@@ -3323,7 +3326,9 @@ impl Shared {
                 }
                 return Ok(result);
             }
-            if view.current_admission.as_deref() != Some(admission_id) {
+            // A member the running claim started answers for that one execution: a
+            // cancel addressed to it stops the turn and reports this member's receipt.
+            if !Self::answers_for_active_turn(&view, &receipt) {
                 return Err(RpcError::new(
                     4001,
                     "admission_started",
@@ -3347,11 +3352,14 @@ impl Shared {
             Self::stop_active_turn(&session, &mut view, !admission)
         })?;
         if admission {
+            // The requested member answers for itself, whether it headed the claimed
+            // snapshot or followed it in the same execution.
+            let requested = requested.as_deref().expect("the admission branch names the receipt");
             let receipt = view.authority
                 .receipts
                 .iter()
-                .find(|r| Some(&r.id) == view.current_admission.as_ref())
-                .expect("active admission retained");
+                .find(|r| r.id == requested)
+                .expect("the requested admission is retained");
             return Ok(receipt.value(&self.profile_id, &id, self.authority_epoch, false));
         }
         if peer.canonical {
@@ -3364,6 +3372,24 @@ impl Shared {
                 json!({"status":if interrupted {"interrupted"} else {"not_interrupted"},"interrupted":interrupted}),
             )
         }
+    }
+
+    /// Whether `receipt` is the receipt the running turn answers for: the claimed head,
+    /// or a member that same claim started. Independent, later input is neither, so it
+    /// keeps waiting for the next claim.
+    fn answers_for_active_turn(view: &View, receipt: &Receipt) -> bool {
+        let Some(active) = view.current_admission.as_ref() else {
+            return false;
+        };
+        if &receipt.id == active {
+            return true;
+        }
+        matches!(receipt.status.as_str(), "started" | "unknown")
+            && view
+                .authority
+                .receipts
+                .iter()
+                .any(|row| &row.id == active && row.same_execution(receipt))
     }
 
     async fn respond(&self, params: &Value, peer: &Peer) -> RpcResult {
