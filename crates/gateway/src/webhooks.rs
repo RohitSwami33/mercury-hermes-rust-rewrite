@@ -313,7 +313,7 @@ struct FlushGroup {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn admit_turn<'a>(
+async fn admit_turn<'a, T>(
     shared: &'a Arc<Shared>,
     hook: Webhook,
     event: String,
@@ -324,7 +324,7 @@ async fn admit_turn<'a>(
     at: String,
     coalesced_count: usize,
     flush: Option<FlushGroup>,
-    creation: tokio::sync::MutexGuard<'a, HashMap<String, (String, String)>>,
+    creation: tokio::sync::MutexGuard<'a, HashMap<String, T>>,
 ) -> Response {
     // Serialize chat creation and its mapping. A retry after a crash can find the
     // same session even if the process died before acknowledging admission.
