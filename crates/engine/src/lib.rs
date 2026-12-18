@@ -9,6 +9,7 @@ pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL
 pub use channel_context::{ChannelContext, ChannelContextSource, ChannelHistoryMessage, ChannelQuote};
 pub mod environment;
 pub mod language;
+pub mod text;
 pub mod herdr;
 mod history;
 pub mod native_root;
