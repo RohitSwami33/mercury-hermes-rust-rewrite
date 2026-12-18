@@ -38,6 +38,27 @@ async fn a_create_retry_judges_an_omitted_model_by_the_committed_session_across_
         gateway.shared.dispatch("session.create", &create, &peer).await.unwrap()["session_id"],
         sid
     );
+    // The user switches the session itself to B. That is not the creation
+    // request, so the receipt must keep A.
+    let before = gateway
+        .shared
+        .dispatch("session.resume", &json!({"session_id":sid}), &peer)
+        .await
+        .unwrap();
+    gateway
+        .shared
+        .dispatch(
+            "session.mutate",
+            &json!({
+                "session_id": sid, "operation": "model", "request_id": "switch-to-b",
+                "expected_revision": before["revision"],
+                "expected_generation": before["execution_generation"],
+                "payload": {"model":"default-b"}
+            }),
+            &peer,
+        )
+        .await
+        .unwrap();
     gateway.shutdown().await.unwrap();
 
     // The endpoint's default model moves to B; its scope (base URL, kind, key) stays the same.
@@ -49,7 +70,7 @@ async fn a_create_retry_judges_an_omitted_model_by_the_committed_session_across_
         .dispatch("session.info", &json!({"session_id":sid}), &peer)
         .await
         .unwrap();
-    assert_eq!(info["model"], "default-a", "the session keeps the model it was created with");
+    assert_eq!(info["model"], "default-b", "the user's switch is kept");
 
     let retry = |model: &str| {
         json!({"request_id":"create-once","title":"Named fields","provider":"fixture","model":model})

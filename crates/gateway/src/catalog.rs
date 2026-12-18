@@ -775,7 +775,9 @@ pub(super) fn existing_creation(
         if settings.creation_key.as_deref() == Some(key) {
             let receipt = CreationReceipt {
                 fingerprint: settings.creation_fingerprint.clone().unwrap_or_default(),
-                model: settings.model.clone(),
+                // The model the creation committed, not the one the user may
+                // have switched to since.
+                model: settings.creation_model.clone(),
                 session: summary.id,
             };
             if let Some(error) = refuse_creation(&receipt, fingerprint) {
@@ -801,7 +803,7 @@ pub(super) fn commit_conflict(existing: &Settings, prepared: &Settings) -> Optio
     let fields = creation::changed_fields(
         existing.creation_fingerprint.as_deref().unwrap_or_default(),
         prepared.creation_fingerprint.as_deref().unwrap_or_default(),
-        existing.model.as_deref(),
+        existing.creation_model.as_deref(),
     );
     (!fields.is_empty()).then_some(CreationConflict { fields })
 }

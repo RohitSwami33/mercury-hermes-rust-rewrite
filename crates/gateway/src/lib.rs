@@ -1046,6 +1046,11 @@ struct Settings {
     creation_key: Option<String>,
     #[serde(default)]
     creation_fingerprint: Option<String>,
+    /// The model the creation request resolved to. Separate from `model`,
+    /// which `session.mutate` may change, so a retry is still judged against
+    /// the committed creation. Absent on receipts written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation_model: Option<String>,
     #[serde(default)]
     metadata_revision: u64,
     #[serde(default)]
@@ -2868,7 +2873,9 @@ impl Shared {
             resolved_model = model.clone();
             let mut prepared = Settings {
                 source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, cols: None, creation_key: key.clone(),
-                creation_fingerprint: Some(fingerprint.clone()), metadata_revision: 0,
+                creation_fingerprint: Some(fingerprint.clone()),
+                creation_model: key.as_ref().and(resolved_model.clone()),
+                metadata_revision: 0,
                 execution_generation: 0, generation_options: options, memory_binding: None, governed_memory: None, shell_policy: None,
             };
             let default_project = if project.is_none() && peer.member.is_none() {
@@ -3019,6 +3026,7 @@ impl Shared {
             let mut settings = lock(&source.settings).clone();
             settings.creation_key = None;
             settings.creation_fingerprint = None;
+            settings.creation_model = None;
             settings.memory_binding = None;
             settings.governed_memory = None;
             settings.metadata_revision = 0;
