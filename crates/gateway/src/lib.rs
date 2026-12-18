@@ -4110,7 +4110,7 @@ impl Shared {
         };
         let mut payload =
             json!({"text":text,"status":status,"error":error,"partial":status!="complete"});
-        mark_silenced(&mut payload, quiet);
+        mark_delivery(&mut payload, quiet, stream.hold.steered());
         if !restricted && let Some(route) = effective_route {
             payload["route"] = json!(route);
         }
@@ -4679,8 +4679,11 @@ fn transcript_turn_id(sid: &str, turn_index: usize, receipt: Option<&Receipt>) -
 /// The reply text a viewer may receive and whether the turn was an intentional silence.
 /// Silence is a turn-level verdict: only the final non-empty reply decides it.
 fn settled_reply(stream: &TurnStream, turn: Option<&mercury_engine::Turn>, status: &str) -> (String, bool) {
+    // A human steer turns the rest of the turn into interactive delivery: its reply is
+    // answered to that person even when it is the literal marker they asked for.
     let quiet = status == "complete"
         && stream.silence_eligible
+        && !stream.hold.steered()
         && turn.is_some_and(mercury_engine::cron::quiet_turn);
     let text = if quiet {
         String::new()
@@ -4696,10 +4699,14 @@ fn settled_reply(stream: &TurnStream, turn: Option<&mercury_engine::Turn>, statu
     (text, quiet)
 }
 
-/// A silenced completion is not a reply to announce or replay.
-fn mark_silenced(payload: &mut Value, quiet: bool) {
+/// A silenced completion is not a reply to announce or replay, and a steered one is
+/// interactive delivery recorded in the durable receipt.
+fn mark_delivery(payload: &mut Value, quiet: bool, steered: bool) {
     if quiet {
         payload["silenced"] = json!(true);
+    }
+    if steered {
+        payload["interactive"] = json!(true);
     }
 }
 
@@ -4736,21 +4743,17 @@ fn visible_last_reply(history: &History, authority: Option<&Authority>) -> Optio
     let index = history.turns.len().checked_sub(1)?;
     let turn = &history.turns[index];
     let receipt = turn_receipt(authority, index);
-    if automation(receipt) {
-        let last = turn.entries.iter().rev().find_map(|entry| match entry {
-            Entry::Assistant { text, .. } => Some(text.as_str()),
-            _ => None,
-        });
-        if let Some(text) = last
-            && withheld_reply(text, turn_running(turn, receipt))
-        {
-            return None;
-        }
+    // Select the row once, then decide about that exact row: an empty trailing entry must
+    // not hide an earlier marker from the check and then return it as the preview.
+    let position = turn.entries.iter().rposition(
+        |entry| matches!(entry, Entry::Assistant { text, .. } if !text.trim().is_empty()),
+    )?;
+    let mercury_engine::Entry::Assistant { text, .. } = &turn.entries[position] else { return None };
+    let steered = turn.entries[..position].iter().any(|entry| matches!(entry, Entry::User { .. }));
+    if automation(receipt) && !steered && withheld_reply(text, turn_running(turn, receipt)) {
+        return None;
     }
-    turn.entries.iter().rev().find_map(|entry| match entry {
-        Entry::Assistant { text, .. } if !text.is_empty() => Some(shorten(text, 160)),
-        _ => None,
-    })
+    Some(shorten(text, 160))
 }
 
 // The transcript emits one prompt row per turn and one row per entry.
@@ -4774,6 +4777,8 @@ fn turn_transcript<'a>(
     // visible.
     let automation = automation(receipt);
     let running = turn_running(turn, receipt);
+    // After a stored steer the turn is interactive delivery, whatever its admission said.
+    let steer_from = turn.entries.iter().position(|entry| matches!(entry, Entry::User { .. })).map(|index| index + 1);
     let compacted = u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through));
     transcript_page::entries(turn, receipt, restored_at, ordinals).map(move |(ordinal, entry, timestamp)| {
         #[cfg(test)]
@@ -4785,7 +4790,8 @@ fn turn_transcript<'a>(
             Some(Entry::Assistant { text, calls, .. }) => {
                 // A routine's silence marker is the model's row, not a viewer's: keep its
                 // ordinal (so later row IDs and page cursors do not move) and withhold it.
-                let hidden = automation && calls.is_empty() && withheld_reply(text, running);
+                let steered = steer_from.is_some_and(|start| ordinal >= start);
+                let hidden = automation && !steered && calls.is_empty() && withheld_reply(text, running);
                 let mut message = if hidden {
                     json!({"role":"assistant","text":"","content":"","display_kind":"hidden"})
                 } else {

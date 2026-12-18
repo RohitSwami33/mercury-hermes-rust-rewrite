@@ -20,6 +20,8 @@ pub(super) struct ReplyHold {
     eligible: bool,
     /// Set once the held reply was settled; later text streams directly.
     released: bool,
+    /// Set when a human steer turned the rest of the turn into interactive delivery.
+    steered: bool,
 }
 
 impl ReplyHold {
@@ -30,6 +32,11 @@ impl ReplyHold {
     /// Whether reply text is currently withheld from viewers.
     pub(super) fn holding(&self) -> bool {
         self.eligible && !self.released
+    }
+
+    /// Whether a human steer made the rest of this turn interactive.
+    pub(super) fn steered(&self) -> bool {
+        self.steered
     }
 
     /// A streamed chunk: returns the text to publish now, or `None` while it is held.
@@ -66,6 +73,7 @@ impl ReplyHold {
             return None;
         }
         self.released = true;
+        self.steered = true;
         let text = std::mem::take(&mut self.text);
         (!text.trim().is_empty() && !is_quiet_reply(&text)).then_some(text)
     }
@@ -147,8 +155,11 @@ mod tests {
     #[test]
     fn a_steer_after_a_marker_keeps_it_quiet() {
         let mut hold = held(&["[SIL", "ENT]"]);
+        assert!(!hold.steered());
         assert_eq!(hold.boundary(), None);
-        assert_eq!(hold.chunk("Next human reply.").as_deref(), Some("Next human reply."));
+        assert!(hold.steered(), "the rest of the turn is interactive");
+        // A human asking for the literal marker gets it.
+        assert_eq!(hold.chunk("[SILENT]").as_deref(), Some("[SILENT]"));
     }
 
     #[test]

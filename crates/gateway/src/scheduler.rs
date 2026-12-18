@@ -1107,9 +1107,38 @@ mod tests {
                 let projected = transcript(&chat, &steered, Some(&view.authority));
                 assert_eq!(projected[1]["display_kind"], "hidden", "{projected:?}");
                 assert_eq!(projected[3]["text"], "A real answer.", "{projected:?}");
+                // A human steer asking for the literal marker keeps the earlier automation
+                // marker hidden and shows the interactive reply.
+                let mut literal = steered.clone();
+                let turn = literal.turns.last_mut().unwrap();
+                turn.entries.push(mercury_engine::Entry::User { text: "print [SILENT]".into() });
+                turn.entries.push(mercury_engine::Entry::Assistant {
+                    text: "[SILENT]".into(), calls: vec![], continuation: None,
+                });
+                let projected = transcript(&chat, &literal, Some(&view.authority));
+                assert_eq!(projected[1]["display_kind"], "hidden", "{projected:?}");
+                assert_eq!(projected[5]["text"], "[SILENT]", "a steered reply is interactive");
                 // The inverse: the same marker in an ordinary chat stays visible.
                 let ordinary = transcript(&chat, &view.history, None);
                 assert_eq!(ordinary[1]["text"], "`[SILENT]`", "{ordinary:?}");
+                // An empty trailing entry does not hide an earlier marker from the preview check.
+                let mut trailing = view.history.clone();
+                trailing.turns.last_mut().unwrap().entries.push(mercury_engine::Entry::Assistant {
+                    text: String::new(), calls: vec![], continuation: None,
+                });
+                assert_eq!(visible_last_reply(&trailing, Some(&view.authority)), None);
+                // A settled steer is interactive delivery, so its literal marker is quoted.
+                let mut hold = ReplyHold::for_turn(true);
+                assert_eq!(hold.chunk("[SILENT]"), None);
+                assert_eq!(hold.boundary(), None);
+                let stream = TurnStream {
+                    first_tool_feedback: None, unattended: false, silence_eligible: true,
+                    hold, approval_context: None, id: "turn".into(), actor: EffectActor::operator(None),
+                    workspace: None, segment: 0, offset: 0, sealed: Default::default(),
+                    tools: Default::default(), results: Default::default(),
+                };
+                let turn = view.history.turns.last().unwrap().clone();
+                assert_eq!(settled_reply(&stream, Some(&turn), "complete"), ("`[SILENT]`".into(), false));
                 quiet_chat = Some(chat.clone());
                 assert_eq!(transcript(&chat, &view.history, Some(&view.authority)), rows);
                 drop(view);
