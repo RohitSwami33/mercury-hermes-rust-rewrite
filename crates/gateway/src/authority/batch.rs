@@ -211,6 +211,8 @@ impl Authority {
     /// The scope and sender of a queued receipt, or `None` when it is a boundary of its own.
     fn drain_key(receipt: &Receipt) -> Option<(DrainScope, DrainSender)> {
         if receipt.status != "queued"
+            // Tools lent by an editor belong only to that submission.
+            || receipt.client_turn.is_some()
             || receipt.peer_admission.is_some()
             || receipt.loop_occurrence.is_some()
             || receipt.channel.is_some()

@@ -1,3 +1,4 @@
+mod interrupted_batch;
 use super::*;
 use axum::{
     Json, Router,
@@ -1020,7 +1021,7 @@ fn a_stopped_reply_stays_in_the_conversation_with_every_tool_call_answered() {
     let roles: Vec<_> = sent.iter().map(|message| message["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["system", "user", "assistant", "tool", "tool", "assistant", "user", "assistant", "user", "assistant", "user"]);
     assert_eq!(sent[3]["content"], "contents");
-    assert!(sent[4]["content"].as_str().unwrap().contains("stopped before this tool ran"));
+    assert!(sent[4]["content"].as_str().unwrap().contains("outcome is unconfirmed"));
     assert!(sent[7]["content"].as_str().unwrap().starts_with("Half a") && sent[7].get("tool_calls").is_none());
     assert!(!serde_json::to_string(&sent).unwrap().contains("secret detail"));
     anthropic_body("claude-fixture", sent, &[]).unwrap();
@@ -2690,6 +2691,7 @@ mod commandcode_tests {
                 retry_until: None,
                 cooldown_route: None,
                 committed: false,
+                byte_cap: false,
             }.into()
         };
         let cc = provider(ProviderKind::CommandCode);
