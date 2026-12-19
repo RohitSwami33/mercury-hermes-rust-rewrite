@@ -87,6 +87,24 @@ struct PendingWrite {
     id: String,
     lease: Option<File>,
     applied: AtomicBool,
+    patch: bool,
+}
+
+#[derive(Clone, Copy)]
+enum WriteKind {
+    File,
+    Patch,
+    Rollback,
+}
+
+impl WriteKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::File => "before write_file",
+            Self::Patch => "before patch",
+            Self::Rollback => "before rollback",
+        }
+    }
 }
 impl Token {
     pub(crate) fn mark_applied(&self) {
@@ -95,7 +113,7 @@ impl Token {
 }
 impl Drop for PendingWrite {
     fn drop(&mut self) {
-        let finished = self.store.finish_pending(&self.id, self.applied.load(Ordering::Acquire)).is_ok();
+        let finished = self.store.finish_pending(&self.id, self.applied.load(Ordering::Acquire), self.patch).is_ok();
         drop(self.lease.take());
         if finished {
             let _ = fs::remove_file(self.store.lease_path(&self.id));
@@ -259,12 +277,16 @@ impl Store {
             document.records.remove(index);
         }
     }
-    fn finish_pending(&self, id: &str, applied: bool) -> Result<()> {
+    fn finish_pending(&self, id: &str, applied: bool, patch: bool) -> Result<()> {
         self.transaction(|document| {
             if let Some(index) = document.records.iter().position(|record| record.id == id) {
                 let record = &mut document.records[index];
                 if !record.ready {
-                    if !applied && unchanged_before(record) {
+                    // A live patch marks each completed rename. Discard its
+                    // unused reservations even if an external editor wrote
+                    // different bytes. A crashed writer has no Drop and still
+                    // goes through conservative lease recovery above.
+                    if !applied && (patch || unchanged_before(record)) {
                         document.records.remove(index);
                     } else {
                         record.ready = true;
@@ -290,7 +312,16 @@ impl Store {
         before: Option<&str>,
         after: Option<&str>,
     ) -> Result<Token> {
-        self.capture_labeled(workspace, path, before, after, "before write_file")
+        self.capture_labeled(workspace, path, before, after, WriteKind::File)
+    }
+    pub(crate) fn capture_patch(
+        &self,
+        workspace: &Path,
+        path: &Path,
+        before: &str,
+        after: &str,
+    ) -> Result<Token> {
+        self.capture_labeled(workspace, path, Some(before), Some(after), WriteKind::Patch)
     }
     fn capture_labeled(
         &self,
@@ -298,7 +329,7 @@ impl Store {
         path: &Path,
         before: Option<&str>,
         after: Option<&str>,
-        label: &str,
+        kind: WriteKind,
     ) -> Result<Token> {
         ensure!(
             before.is_some() || after.is_some(),
@@ -334,7 +365,7 @@ impl Store {
         let record = Record {
             id: identifier(),
             created_at: stamp(),
-            label: label.into(),
+            label: kind.label().into(),
             workspace,
             path,
             before: before.map(str::to_owned),
@@ -362,6 +393,7 @@ impl Store {
                 for path in released { let _ = fs::remove_file(path); }
                 Ok(Token { id: id.clone(), pending: Arc::new(PendingWrite {
                     store: self.clone(), id, lease: Some(lease), applied: AtomicBool::new(false),
+                    patch: matches!(kind, WriteKind::Patch),
                 }) })
             }
             Err(error) => {
@@ -509,7 +541,7 @@ impl Store {
             &record.path,
             current.as_deref(),
             record.before.as_deref(),
-            "before rollback",
+            WriteKind::Rollback,
         )?;
         verify_after(&record, &directory)?;
         match &record.before {
@@ -900,6 +932,30 @@ mod tests {
     }
 
     #[test]
+    fn only_live_unused_patch_reservations_are_discarded_on_a_conflict() -> Result<()> {
+        let (_directory, workspace, store) = fixture();
+        let path = Path::new("note.txt");
+        let token = store.capture_patch(&workspace, path, "before", "after")?;
+        fs::write(workspace.join(path), "after")?;
+        token.mark_applied();
+        drop(token);
+        let applied = store.list()?.pop().unwrap();
+        assert_eq!(applied.label, "before patch");
+        assert!(applied.ready);
+        let unused = store.capture_patch(&workspace, path, "after", "planned")?;
+        fs::write(workspace.join(path), "editor")?;
+        drop(unused);
+        assert_eq!(store.list()?[0].id, applied.id);
+        let external = store.capture(&workspace, path, Some("editor"), Some("other"))?;
+        fs::write(workspace.join(path), "other")?;
+        drop(external);
+        let saved = store.list()?.pop().unwrap();
+        assert_eq!(saved.label, "before write_file");
+        assert!(store.prepare_restore(&saved.id).is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn an_applied_write_keeps_its_snapshot_when_later_edits_match_the_original() {
         let (_directory, workspace, store) = fixture();
         let token = store.capture(&workspace, Path::new("note.txt"), Some("before"), Some("after")).unwrap();
@@ -976,4 +1032,5 @@ mod tests {
     }
 }
 mod terminal;
+pub(crate) use terminal::path_identity;
 pub use terminal::{TerminalPlan, TerminalRestore, TerminalSummary, TerminalToken};

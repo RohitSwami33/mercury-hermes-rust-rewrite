@@ -27,6 +27,7 @@ pub use peer_routes::{HostedRoomLease, PeerIdentity, SessionRoute};
 use permissions::{EffectActor, EffectIdentity, Principal, Refusal};
 mod provider;
 mod provider_catalog;
+mod creation;
 mod skill_commands;
 mod skill_consolidation;
 mod skill_curator;
@@ -66,10 +67,12 @@ mod summary_preparation;
 pub use status_report::capture_report_environment;
 mod socket_events;
 mod socket_dispatch;
+mod reply_hold;
 mod turn_control;
 mod client_hello;
 mod worker_executions;
-use authority::{Authority, Receipt};
+use authority::{Authority, Claim, Receipt};
+use reply_hold::ReplyHold;
 pub use host::GatewayHost;
 use shutdown_bound::{
     SHUTDOWN_PHASE_TIMEOUT, ShutdownFuture, await_profile_released, await_shutdown_group,
@@ -268,6 +271,12 @@ pub struct GatewayConfig {
 }
 
 impl GatewayConfig {
+    /// Resolve provider modules for this mount, even when another profile
+    /// happens to be the process default.
+    pub fn for_profile(home: &Path) -> Self {
+        Self::new(home, Config::from_profile_env(Some(home)))
+    }
+
     pub fn new(library_root: impl Into<PathBuf>, provider: Config) -> Self {
         Self {
             bind: ([127, 0, 0, 1], 0).into(),
@@ -629,6 +638,7 @@ impl Gateway {
             address,
             listen: bound,
             mount,
+            host: std::sync::OnceLock::new(),
             tls: tls_enabled,
             epoch: new_id(),
             instance_id: new_id(),
@@ -766,6 +776,7 @@ fn profile_router(shared: Arc<Shared>) -> Router {
             .route("/auth/mercury/handoff/approve", post(auth::mercury::handoff_approve).layer(axum::extract::DefaultBodyLimit::max(1024)))
             .route("/auth/mercury/handoff/redeem", post(auth::mercury::handoff_redeem).layer(axum::extract::DefaultBodyLimit::max(1024)))
             .route("/auth/logout", post(auth::logout))
+            .merge(rest::mobile::routes())
             .route("/api/profiles", get(rest::profiles))
             .route("/api/profiles/active", get(rest::active))
             .route("/api/profiles/sessions", get(rest::profile_sessions))
@@ -864,6 +875,8 @@ struct Shared {
     /// projection clients dial when that bind is a wildcard.
     listen: SocketAddr,
     mount: String,
+    /// The shared listener's other profiles, when this one is mounted on a host.
+    host: std::sync::OnceLock<host::Directory>,
     tls: bool,
     epoch: String,
     instance_id: String,
@@ -882,7 +895,7 @@ struct Shared {
     terminal: terminal::Host,
     telegram: Arc<telegram_host::Host>,
     messaging: messaging::Host,
-    creates: Mutex<HashMap<String, (String, String)>>,
+    creates: Mutex<HashMap<String, catalog::CreationReceipt>>,
     catalog_edits: Mutex<()>,
     dotenv_fingerprints: Mutex<HashMap<String, ring::digest::Digest>>,
     // Serialize admission with drain, provider restart, and idle-only profile operations.
@@ -936,6 +949,11 @@ struct Peer {
 }
 
 impl Peer {
+    fn stock_profile_reader(&self) -> bool {
+        !self.canonical && self.provider_admin && !self.scoped() && self.member.is_none()
+            && self.principal.as_ref().is_some_and(|p| p.stock_profile_ticket)
+    }
+
     fn grant(&self) -> Option<&SessionGrant> {
         self.principal.as_ref().and_then(|principal| principal.grant.as_deref())
     }
@@ -1036,6 +1054,11 @@ struct Settings {
     creation_key: Option<String>,
     #[serde(default)]
     creation_fingerprint: Option<String>,
+    /// The model the creation request resolved to. Separate from `model`,
+    /// which `session.mutate` may change, so a retry is still judged against
+    /// the committed creation. Absent on receipts written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation_model: Option<String>,
     #[serde(default)]
     metadata_revision: u64,
     #[serde(default)]
@@ -1322,6 +1345,19 @@ impl RpcError {
     }
     fn internal(error: impl std::fmt::Display) -> Self {
         Self::new(-32603, "internal_error", error.to_string())
+    }
+    /// A reused request identity whose request changed. The fields are names
+    /// only: a value may be a credential or a private path, and this text is
+    /// both logged and framed to the client.
+    fn conflict(fields: &[String]) -> Self {
+        Self {
+            code: 4001,
+            message: format!(
+                "Creation request identity was reused with different options; changed: {}",
+                fields.join(", ")
+            ),
+            data: json!({"reason":"request_conflict","fields":fields}),
+        }
     }
     fn fenced(reason: &str, message: &str, view: &View) -> Self {
         Self {
@@ -1623,7 +1659,7 @@ impl Shared {
         };
         let actual_workspace = workspace.clone().unwrap_or_else(|| dir.join("workspace"));
         let profile = match summary.bot.as_deref() {
-            Some(name) if !name.starts_with("group:") => self.library.bot_profile(name).map_err(RpcError::internal)?,
+            Some(name) if !name.starts_with("group:") => self.library.bot_session_profile(name).map_err(RpcError::internal)?,
             _ => self.library.root().to_owned(),
         };
         let engine = if settings.channel_route.is_some() {
@@ -2038,7 +2074,7 @@ impl Shared {
                     .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
                     .map(str::to_owned)
                     .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
-                    .filter(|method| self.allows_method(peer, method)).collect();
+                    .filter(|method| peer.advertises(method)).filter(|method| self.allows_method(peer, method)).collect();
                 Ok(json!({"implementation":"mercury","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
                     "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
             }
@@ -2614,6 +2650,30 @@ impl Shared {
         Ok(session)
     }
 
+    /// The staged upload a request names, resolved under the identity that submitted it.
+    ///
+    /// A member's descriptor resolves under that member's scope; every other caller
+    /// resolves against the profile's own staging area. Resolution happens before the
+    /// preview so a refused or unavailable source writes no blob.
+    fn staged_source(
+        &self,
+        session: &LiveSession,
+        peer: &Peer,
+        params: &Value,
+    ) -> std::result::Result<Option<PathBuf>, RpcError> {
+        Ok(match params.get("staged_upload").filter(|value| !value.is_null()) {
+            Some(descriptor) => Some(
+                if let Some(member) = peer.member {
+                    upload::resolve_scoped(&session.dir, member.member(), descriptor)
+                } else {
+                    upload::resolve_staged(self.library.root(), descriptor)
+                }
+                .map_err(|_| RpcError::invalid("Invalid or unavailable staged upload"))?,
+            ),
+            None => None,
+        })
+    }
+
     /// `session.detach {session_id, subscription_id, end_reason?}`: this peer hands the
     /// session back without closing it. A subscription this peer does not hold answers
     /// `detached:false` (upstream's mismatch verdict, never an error); a held one is
@@ -2826,40 +2886,13 @@ impl Shared {
         let fingerprint = creation.to_string();
         // One admission lock covers durable lookup and creation, including reconnect retries.
         let mut creates = self.creates.lock().await;
-        let mut existing = None;
-        if let Some(key) = &key {
-            if let Some((old_fingerprint, id)) = creates.get(key) {
-                if old_fingerprint != &fingerprint {
-                    return Err(RpcError::new(
-                        4001,
-                        "request_conflict",
-                        "Creation request identity was reused with different options",
-                    ));
-                }
-                existing = Some(id.clone());
-            } else {
-                for summary in self.library.sessions(None).map_err(RpcError::internal)? {
-                    // An unreadable file cannot prove a match; the catalog's key still
-                    // fences a duplicate, and the create below then reports the damage.
-                    let Ok(settings) = Settings::read(&summary.directory) else {
-                        continue;
-                    };
-                    if settings.creation_key.as_ref() == Some(key) {
-                        if settings.creation_fingerprint.as_ref() != Some(&fingerprint) {
-                            return Err(RpcError::new(
-                                4001,
-                                "request_conflict",
-                                "Creation request identity was reused with different options",
-                            ));
-                        }
-                        existing = Some(summary.id);
-                        break;
-                    }
-                }
-            }
-        }
-        let id = if let Some(id) = existing {
-            id
+        let replay = match &key {
+            Some(key) => catalog::existing_creation(&creates, &self.library, key, &fingerprint)?,
+            None => None,
+        };
+        let mut resolved_model = None;
+        let id = if let Some(receipt) = &replay {
+            receipt.session.clone()
         } else {
             if !Self::has_session_capacity(&mut *self.sessions.lock().await) {
                 return Err(RpcError::new(
@@ -2869,9 +2902,12 @@ impl Shared {
                 ));
             }
             let model = model.or_else(|| provider.endpoint.as_ref().map(|_| provider.config.model));
+            resolved_model = model.clone();
             let mut prepared = Settings {
                 source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, cols: None, creation_key: key.clone(),
-                creation_fingerprint: Some(fingerprint.clone()), metadata_revision: 0,
+                creation_fingerprint: Some(fingerprint.clone()),
+                creation_model: key.as_ref().and(resolved_model.clone()),
+                metadata_revision: 0,
                 execution_generation: 0, generation_options: options, memory_binding: None, governed_memory: None, shell_policy: None,
             };
             let default_project = if project.is_none() && peer.member.is_none() {
@@ -2880,6 +2916,7 @@ impl Shared {
                 None
             };
             let project = project.or_else(|| default_project.as_ref().map(|project| project.id.as_str()));
+            prepared.cwd_explicit = self.pins_project_folder(peer, project, prepared.cwd.as_deref()).await?;
             let selected_memory = if peer.member.is_none() {
                 Some(self.refresh_memory().await.map_err(RpcError::internal)?)
             } else {
@@ -2891,29 +2928,39 @@ impl Shared {
                 self.library.create_initialized_session_with_workspace(project, Some(title), key.as_deref(), |summary, project_workspace| {
                 if summary.directory.join("gateway.json").exists() {
                     let existing = Settings::read(&summary.directory)?;
-                    ensure!(existing.creation_key == prepared.creation_key && existing.creation_fingerprint == prepared.creation_fingerprint,
-                        "Creation identity was previously used with different options");
+                    if let Some(conflict) = catalog::commit_conflict(&existing, &prepared) {
+                        return Err(anyhow::Error::new(conflict));
+                    }
                 } else {
                     if prepared.accepts_profile_memory() && let Some(memory) = &selected_memory {
                         prepared.memory_binding = memory.binding(summary)?;
                     }
                     if let Some(backend) = local_backend {
-                        let cwd = project_workspace.map(Path::to_owned)
-                            .or_else(|| prepared.cwd.clone())
+                        let cwd = prepared.cwd.as_deref().filter(|_| prepared.cwd_explicit)
+                            .or(project_workspace)
+                            .or(prepared.cwd.as_deref())
+                            .map(Path::to_owned)
                             .unwrap_or_else(|| summary.directory.join("workspace"));
                         prepared.shell_policy = Some(shell_exec::Policy { cwd, backend });
                     }
                     prepared.save(&summary.directory)?;
                 }
                 Ok(())
-            }).map_err(RpcError::internal) })?;
+            }).map_err(catalog::creation_error) })?;
             summary.id
         };
         if let Some(key) = key {
+            let receipt = replay.unwrap_or(catalog::CreationReceipt {
+                fingerprint,
+                model: resolved_model,
+                session: id.clone(),
+            });
             if creates.len() >= 1024 {
                 creates.clear();
             }
-            creates.insert(key, (fingerprint, id.clone()));
+            // A replay keeps the evidence it was judged on; only a new creation
+            // records the request that made it.
+            creates.entry(key).or_insert(receipt);
         }
         let session = self.session(&id).await?;
         // Keep registry membership through the first subscription. A concurrent
@@ -3011,6 +3058,7 @@ impl Shared {
             let mut settings = lock(&source.settings).clone();
             settings.creation_key = None;
             settings.creation_fingerprint = None;
+            settings.creation_model = None;
             settings.memory_binding = None;
             settings.governed_memory = None;
             settings.metadata_revision = 0;
@@ -3141,12 +3189,12 @@ impl Shared {
                 rows.push(json!({"id":summary.id,"session_id":summary.id,"title":summary.title,"archived":summary.archived}));
                 continue;
             }
-            let (history, running) = if let Some(session) = sessions.get(&summary.id) {
+            let (history, running, authority) = if let Some(session) = sessions.get(&summary.id) {
                 let view = lock(&session.view);
-                (view.history.clone(), view.running)
+                (view.history.clone(), view.running, Some(view.authority.clone()))
             } else {
-                match read_history(&summary.directory) {
-                    Ok(history) => (history, false),
+                match read_record(&summary.directory) {
+                    Ok(record) => (record.history, false, record.authority),
                     Err(_) => {
                         eprintln!("Skipped conversation {} with an unreadable transcript", summary.id);
                         continue;
@@ -3162,12 +3210,7 @@ impl Shared {
                 .first()
                 .map(|t| shorten(&t.prompt, 160))
                 .unwrap_or_default();
-            let last_reply = history.turns.last().and_then(|t| {
-                t.entries.iter().rev().find_map(|e| match e {
-                    Entry::Assistant { text, .. } => Some(shorten(text, 160)),
-                    _ => None,
-                })
-            });
+            let last_reply = visible_last_reply(&history, authority.as_ref());
             if filter.compact {
                 rows.push(json!({"current":false,"id":summary.id,"last_active":epoch_time(&summary.updated_at),
                     "message_count":message_count,"model":model,"preview":preview,"session_key":summary.id,
@@ -3265,12 +3308,15 @@ impl Shared {
         let action = if admission { "cancel_turn" } else { "interrupt_turn" };
         let mut view = lock(&session.view);
         peer.check_native_route(&view)?;
+        let mut requested = None;
         if admission {
             let admission_id = required_string(params, "admission_id")?;
+            requested = Some(admission_id.to_owned());
             let receipt = view.authority
                 .receipts
                 .iter()
                 .find(|r| r.id == admission_id)
+                .cloned()
                 .ok_or_else(|| RpcError::new(4004, "not_found", "Admission is not retained"))?;
             if receipt.status == "terminal" {
                 return Ok(receipt.value(&self.profile_id, &id, self.authority_epoch, false));
@@ -3305,7 +3351,9 @@ impl Shared {
                 }
                 return Ok(result);
             }
-            if view.current_admission.as_deref() != Some(admission_id) {
+            // A member the running claim started answers for that one execution: a
+            // cancel addressed to it stops the turn and reports this member's receipt.
+            if !Self::answers_for_active_turn(&view, &receipt) {
                 return Err(RpcError::new(
                     4001,
                     "admission_started",
@@ -3329,11 +3377,14 @@ impl Shared {
             Self::stop_active_turn(&session, &mut view, !admission)
         })?;
         if admission {
+            // The requested member answers for itself, whether it headed the claimed
+            // snapshot or followed it in the same execution.
+            let requested = requested.as_deref().expect("the admission branch names the receipt");
             let receipt = view.authority
                 .receipts
                 .iter()
-                .find(|r| Some(&r.id) == view.current_admission.as_ref())
-                .expect("active admission retained");
+                .find(|r| r.id == requested)
+                .expect("the requested admission is retained");
             return Ok(receipt.value(&self.profile_id, &id, self.authority_epoch, false));
         }
         if peer.canonical {
@@ -3346,6 +3397,24 @@ impl Shared {
                 json!({"status":if interrupted {"interrupted"} else {"not_interrupted"},"interrupted":interrupted}),
             )
         }
+    }
+
+    /// Whether `receipt` is the receipt the running turn answers for: the claimed head,
+    /// or a member that same claim started. Independent, later input is neither, so it
+    /// keeps waiting for the next claim.
+    fn answers_for_active_turn(view: &View, receipt: &Receipt) -> bool {
+        let Some(active) = view.current_admission.as_ref() else {
+            return false;
+        };
+        if &receipt.id == active {
+            return true;
+        }
+        matches!(receipt.status.as_str(), "started" | "unknown")
+            && view
+                .authority
+                .receipts
+                .iter()
+                .any(|row| &row.id == active && row.same_execution(receipt))
     }
 
     async fn respond(&self, params: &Value, peer: &Peer) -> RpcResult {
@@ -3761,18 +3830,15 @@ impl Shared {
         admission: &Receipt,
         cause: HostedTurnUncertainty,
     ) {
-        let Some(claim) = peer_routes::active_claim(view, admission) else {
+        if peer_routes::active_claim(view, admission).is_none() {
             return;
-        };
+        }
         let (reason, message) = match cause {
             HostedTurnUncertainty::LeaseExpired => ("room_lease_expired", "The hosted room execution lease ended"),
             HostedTurnUncertainty::EffectUnconfirmed => ("hosted_effect_unconfirmed", "A dispatched tool has an unconfirmed outcome"),
         };
         let mut authority = view.authority.clone();
-        let receipt = &mut authority.receipts[claim];
-        receipt.status = "unknown".into();
-        receipt.turn_index = None;
-        receipt.result = Some(json!({"status":"unknown","reason":reason,"unknown_execution":true}));
+        authority.fence_execution_unknown(&admission.id, &json!({"status":"unknown","reason":reason,"unknown_execution":true}));
         authority.cancel_unavailable_hosted_queue(self.hosted_rooms);
         let failed = authority.persist(&session.writer, None).err();
         // A failed write leaves the started claim on disk. Recovery also marks it unknown.
@@ -3797,9 +3863,11 @@ impl Shared {
         self: Arc<Self>,
         session: Arc<LiveSession>,
         mut config: Config,
-        mut admission: Receipt,
+        claim: Claim,
         cancel: CancellationToken,
     ) -> bool {
+        let Claim { head: mut admission, members } = claim;
+        let member_ids: Vec<String> = members.iter().map(|member| member.id.clone()).collect();
         let governed = self.governed_memory_selected().unwrap_or(true);
         let restricted = admission.member_turn.is_some() || governed;
         let summary = lock(&session.summary).clone();
@@ -3807,9 +3875,9 @@ impl Shared {
         if self.publish_member_turn(admission.member_turn.as_ref(), || ()).is_err() {
             let mut view = lock(&session.view);
             let mut authority = view.authority.clone();
-            if let Some(receipt) = authority.receipts.iter_mut().find(|receipt| receipt.id == admission.id) {
-                receipt.status = "parked".into();
-                receipt.turn_index = None;
+            let members = authority.member_indices(&member_ids);
+            if !members.is_empty() {
+                authority.park_members(&members);
                 if let Some(group) = &admission.group {
                     authority.cancel_group(&group.round);
                 }
@@ -3906,6 +3974,11 @@ impl Shared {
         };
         let feedback_stop = cancel.child_token();
         let _feedback_lifetime = feedback_stop.clone().drop_guard();
+        let unattended = admission.unattended
+            || admission.channel.as_ref().is_some_and(|policy| !policy.interactive);
+        // A manual routine run is still automation: nobody is chatting with it.
+        let silence_eligible = unattended
+            || admission.input_id.as_deref().is_some_and(|id| id.starts_with("cron:"));
         let mut stream = TurnStream {
             actor: admission.actor.clone().unwrap_or_else(|| EffectActor::producer("recovered")),
             workspace: admission.workspace.clone(),
@@ -3913,7 +3986,9 @@ impl Shared {
                 .and_then(|channel| channel.first_tool_feedback.take())
                 .map(|feedback| (feedback, feedback_stop.clone())),
             approval_context: admission.channel.as_ref().and_then(|channel| channel.approval_context.clone()),
-            unattended: admission.unattended || admission.channel.as_ref().is_some_and(|policy| !policy.interactive),
+            unattended,
+            silence_eligible,
+            hold: ReplyHold::for_turn(silence_eligible),
             id: admission.id.clone(),
             segment: 0,
             offset: 0,
@@ -3938,7 +4013,7 @@ impl Shared {
             if let Some(member) = &admission.group {
                 ensure!(self.library.bots()?.iter().any(|bot| bot.name == member.name), "Group member no longer exists");
                 if !members.contains_key(&member.name) {
-                    let profile = self.library.bot_profile(&member.name)?;
+                    let profile = self.library.bot_session_profile(&member.name)?;
                     let variant = engine.profile_variant(&profile, &id)?;
                     if let Some(controls) = variant.process_controls() { lock(&session.member_controls).insert(member.name.clone(), controls); }
                     members.insert(member.name.clone(), variant);
@@ -4048,6 +4123,8 @@ impl Shared {
                 self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
             }
         }
+        // Publish the held answer once, unless it was an intentional silence.
+        self.settle_finish(&session, &mut stream, restricted);
         if restricted {
             let turn = history.turns.get(initial_count).cloned();
             history = prior.clone();
@@ -4073,16 +4150,9 @@ impl Shared {
                 ),
             },
         };
-        let text = history
-            .turns
-            .get(initial_count)
-            .and_then(|turn| {
-                turn.entries.iter().rev().find_map(|entry| match entry {
-                    Entry::Assistant { text, .. } => Some(text.clone()),
-                    _ => None,
-                })
-            })
-            .unwrap_or_default();
+        // A routine's intentional silence stays in the transcript and the receipt, but it is
+        // not a reply a viewer or a replay may receive.
+        let (text, quiet) = settled_reply(&stream, history.turns.get(initial_count), status);
         let verdict = if status == "complete" && let Some(config) = &judge_config {
             tokio::select! {
                 biased;
@@ -4099,6 +4169,7 @@ impl Shared {
         };
         let mut payload =
             json!({"text":text,"status":status,"error":error,"partial":status!="complete"});
+        mark_delivery(&mut payload, quiet, stream.hold.steered());
         if !restricted && let Some(route) = effective_route {
             payload["route"] = json!(route);
         }
@@ -4138,16 +4209,14 @@ impl Shared {
             let open_round = view.open_group_round(admission.group.as_ref().map(|group| group.round.as_str()));
             let mut authority = view.authority.clone();
             view.revision += 1;
+            let settled = authority.member_indices(&member_ids);
             let receipt = &mut authority.receipts[claim];
             if let Some(channel) = &mut receipt.channel {
                 channel.first_tool_feedback = None;
             }
-            receipt.status = "terminal".into();
-            receipt.outcome = Some(status.into());
-            receipt.result = Some(payload.clone());
             receipt.capture = capture;
-            receipt.committed_ns = committed_ns;
             receipt.python_delivery = python_capture;
+            authority.settle_members(&settled, status, &payload, committed_ns);
             if status != "complete" && let Some(group) = &admission.group { authority.cancel_group(&group.round); }
             if let Some(occurrence) = &admission.loop_occurrence
                 && let Some(state) = authority.session_loop.as_mut()
@@ -4190,14 +4259,7 @@ impl Shared {
                 Ok(result) => result,
                 Err(_) => {
                     payload = json!({"text":"","status":"interrupted","error":"Teams access changed","partial":true});
-                    if let Some(receipt) = authority.receipts.iter_mut().find(|receipt| receipt.id == admission.id) {
-                        receipt.outcome = Some("interrupted".into());
-                        receipt.turn_index = None;
-                        receipt.committed_ns = None;
-                        receipt.capture = None;
-                        receipt.python_delivery = None;
-                        receipt.result = Some(payload.clone());
-                    }
+                    authority.interrupt_members(&settled, &payload);
                     if let Some(group) = &admission.group { authority.cancel_group(&group.round); }
                     history = prior.clone();
                     if hosted {
@@ -4221,7 +4283,7 @@ impl Shared {
                 // marks the started receipt unknown instead of retrying the turn.
                 let cause = storage_notice::cause(&error);
                 eprintln!("Could not commit turn {} ({})", admission.id, cause.code());
-                view.authority.receipts[claim].status = "unknown".into();
+                view.authority.mark_members_unknown(&settled);
                 view.current_admission = None;
                 view.correction_receipts.clear();
                 payload = json!({
@@ -4296,6 +4358,65 @@ impl Shared {
         true
     }
 
+    /// One streamed chunk: the durable transcript takes it at once, the viewer only
+    /// after the silence hold releases it.
+    fn stream_text(&self, session: &LiveSession, stream: &mut TurnStream, text: String) {
+        let id = lock(&session.summary).id.clone();
+        let mut view = lock(&session.view);
+        // A resume at this sequence must include the text that the peer will skip on replay.
+        if let Some(Entry::Assistant { text: partial, .. }) = view.history.turns.last_mut().and_then(|turn| turn.entries.last_mut()) {
+            partial.push_str(&text);
+        }
+        if let Some(text) = stream.hold.chunk(&text) {
+            self.emit_locked(session, &id, &mut view, "message.delta", json!({"text":text,"turn_id":stream.id,"segment":stream.segment,"offset":stream.offset}));
+            stream.offset += text.encode_utf16().count();
+        }
+    }
+
+    /// Publish held text as one unstreamed delta, keeping the segment offset consistent.
+    fn publish_held(&self, session: &LiveSession, stream: &mut TurnStream, text: String) {
+        self.emit(session, "message.delta", json!({"text":text,"turn_id":stream.id,
+            "segment":stream.segment,"offset":stream.offset,"unstreamed":true}));
+        stream.offset += text.encode_utf16().count();
+    }
+
+    /// The turn ended: publish what the hold still owns unless it was silence.
+    fn settle_finish(&self, session: &LiveSession, stream: &mut TurnStream, restricted: bool) {
+        // A restricted turn's reply is never broadcast, and a sent delta cannot be withdrawn.
+        if restricted {
+            return;
+        }
+        if let Some(held) = stream.hold.finish() {
+            self.publish_held(session, stream, held);
+        }
+    }
+
+    /// A steer closed the held reply: publish a real answer once, keep a marker quiet.
+    fn settle_boundary(&self, session: &LiveSession, stream: &mut TurnStream) {
+        if let Some(held) = stream.hold.boundary() {
+            self.publish_held(session, stream, held);
+        }
+    }
+
+    /// A snapshot is the authoritative text of the turn, including replies a non-streaming
+    /// provider never sent as chunks. A tool call ends the reply: publish its narration now
+    /// and keep holding the next one.
+    fn settle_snapshot(&self, session: &LiveSession, stream: &mut TurnStream, turn: Option<&mercury_engine::Turn>) {
+        if !stream.hold.holding() {
+            return;
+        }
+        let Some(last) = turn.and_then(|turn| turn.entries.last()) else { return };
+        match last {
+            Entry::Tool { .. } => {
+                if let Some(held) = stream.hold.before_tool() {
+                    self.publish_held(session, stream, held);
+                }
+            }
+            Entry::Assistant { text, .. } => stream.hold.reconcile(text),
+            Entry::User { .. } => {}
+        }
+    }
+
     fn handle_worker_event(
         self: &Arc<Self>,
         session: &Arc<LiveSession>,
@@ -4349,27 +4470,20 @@ impl Shared {
                 self.emit_locked(session, &id, &mut view, "clarify.request", payload);
             }
             Event::Correction { text } => {
+                self.settle_boundary(session, stream);
                 self.emit(session,"message.correction",json!({"text":text,"turn_id":stream.id,"segment":stream.segment}));
                 stream.segment += 1;
                 stream.offset = 0;
             }
-            Event::Text(text) => {
-                let id = lock(&session.summary).id.clone();
-                let mut view = lock(&session.view);
-                // A resume at this sequence must include the text that the peer will skip on replay.
-                if let Some(Entry::Assistant { text: partial, .. }) = view.history.turns.last_mut().and_then(|turn| turn.entries.last_mut()) {
-                    partial.push_str(&text);
-                }
-                self.emit_locked(session, &id, &mut view, "message.delta", json!({"text":text,"turn_id":stream.id,"segment":stream.segment,"offset":stream.offset}));
-                stream.offset += text.encode_utf16().count();
-            }
+            Event::Text(text) => self.stream_text(session, stream, text),
             Event::Snapshot(history) => {
                 if let Some(turn) = history.turns.last() {
                     for (index, entry) in turn.entries.iter().enumerate() {
                         match entry {
                             Entry::User { .. } => {}
                             Entry::Assistant { text, calls, .. } => {
-                                if !calls.is_empty()
+                                if !stream.hold.holding()
+                                    && !calls.is_empty()
                                     && !text.is_empty()
                                     && stream.sealed.insert(index)
                                 {
@@ -4398,6 +4512,7 @@ impl Shared {
                         }
                     }
                 }
+                self.settle_snapshot(session, stream, history.turns.last());
                 lock(&session.view).history = history;
             }
             Event::Approval { call, answer } => {
@@ -4483,6 +4598,11 @@ enum HostedTurnUncertainty {
 struct TurnStream {
     first_tool_feedback: Option<(messaging::FirstToolFeedback, CancellationToken)>,
     unattended: bool,
+    /// A turn whose reply is not addressed to a human viewer: automation, including a
+    /// routine the user triggered by hand. Interactive chats are never silence-eligible.
+    silence_eligible: bool,
+    /// Withholds a silence-eligible reply until its silence verdict is known.
+    hold: ReplyHold,
     /// Carried from the admission so each approval names the actor that asked.
     actor: EffectActor,
     workspace: Option<String>,
@@ -4606,6 +4726,86 @@ fn transcript_turn_id(sid: &str, turn_index: usize, receipt: Option<&Receipt>) -
     receipt.map(|receipt| receipt.id.clone()).unwrap_or_else(|| format!("{sid}-turn-{turn_index}"))
 }
 
+/// The reply text a viewer may receive and whether the turn was an intentional silence.
+/// Silence is a turn-level verdict: only the final non-empty reply decides it.
+fn settled_reply(stream: &TurnStream, turn: Option<&mercury_engine::Turn>, status: &str) -> (String, bool) {
+    // A human steer turns the rest of the turn into interactive delivery: its reply is
+    // answered to that person even when it is the literal marker they asked for.
+    let quiet = status == "complete"
+        && stream.silence_eligible
+        && !stream.hold.steered()
+        && turn.is_some_and(mercury_engine::cron::quiet_turn);
+    let text = if quiet {
+        String::new()
+    } else {
+        turn.and_then(|turn| {
+            turn.entries.iter().rev().find_map(|entry| match entry {
+                Entry::Assistant { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default()
+    };
+    (text, quiet)
+}
+
+/// A silenced completion is not a reply to announce or replay, and a steered one is
+/// interactive delivery recorded in the durable receipt.
+fn mark_delivery(payload: &mut Value, quiet: bool, steered: bool) {
+    if quiet {
+        payload["silenced"] = json!(true);
+    }
+    if steered {
+        payload["interactive"] = json!(true);
+    }
+}
+
+/// Whether a turn is automation: work the gateway started itself, or a routine run.
+fn automation(receipt: Option<&Receipt>) -> bool {
+    receipt.is_some_and(|receipt| receipt.unattended
+        || receipt.input_id.as_deref().is_some_and(|id| id.starts_with("cron:")))
+}
+
+/// A turn is still growing while its admission has no outcome (or the stored turn says so).
+fn turn_running(turn: &mercury_engine::Turn, receipt: Option<&Receipt>) -> bool {
+    matches!(turn.status, Status::Running) || receipt.is_some_and(|receipt| receipt.outcome.is_none())
+}
+
+/// Whether this reply must be withheld from a viewer. In an automation turn a silence
+/// marker is the model's control text, and while the turn runs anything that could still
+/// become one is withheld too.
+fn withheld_reply(text: &str, running: bool) -> bool {
+    if running {
+        mercury_engine::cron::could_be_quiet_reply(text)
+    } else {
+        mercury_engine::cron::is_quiet_reply(text)
+    }
+}
+
+/// The admission of a turn, from the durable authority.
+fn turn_receipt<'a>(authority: Option<&'a Authority>, turn_index: usize) -> Option<&'a Receipt> {
+    authority?.receipts.iter().rev().find(|receipt| receipt.turn_index == Some(turn_index))
+}
+
+/// The last reply a viewer may read. An automation turn's marker is not a reply, but an
+/// ordinary chat that prints the literal marker keeps it.
+fn visible_last_reply(history: &History, authority: Option<&Authority>) -> Option<String> {
+    let index = history.turns.len().checked_sub(1)?;
+    let turn = &history.turns[index];
+    let receipt = turn_receipt(authority, index);
+    // Select the row once, then decide about that exact row: an empty trailing entry must
+    // not hide an earlier marker from the check and then return it as the preview.
+    let position = turn.entries.iter().rposition(
+        |entry| matches!(entry, Entry::Assistant { text, .. } if !text.trim().is_empty()),
+    )?;
+    let mercury_engine::Entry::Assistant { text, .. } = &turn.entries[position] else { return None };
+    let steered = turn.entries[..position].iter().any(|entry| matches!(entry, Entry::User { .. }));
+    if automation(receipt) && !steered && withheld_reply(text, turn_running(turn, receipt)) {
+        return None;
+    }
+    Some(shorten(text, 160))
+}
+
 // The transcript emits one prompt row per turn and one row per entry.
 fn message_count(history: &History) -> usize {
     history.turns.iter().map(|turn| 1 + turn.entries.len()).sum()
@@ -4620,6 +4820,15 @@ fn turn_transcript<'a>(
     restored_at: Option<i64>, row_offset: usize, ordinals: std::ops::Range<usize>,
 ) -> impl Iterator<Item = Value> + 'a {
     let turn = &history.turns[turn_index];
+    // Only automation turns may be silent: work the gateway started itself (a schedule, a
+    // loop, a peer) or a routine run. The admission is durable, so a reconnect or restart
+    // projects the same hidden rows. Each reply is judged on its own, so a marker stays
+    // hidden after a steer adds a real answer, and a literal marker in a human chat stays
+    // visible.
+    let automation = automation(receipt);
+    let running = turn_running(turn, receipt);
+    // After a stored steer the turn is interactive delivery, whatever its admission said.
+    let steer_from = turn.entries.iter().position(|entry| matches!(entry, Entry::User { .. })).map(|index| index + 1);
     let compacted = u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through));
     transcript_page::entries(turn, receipt, restored_at, ordinals).map(move |(ordinal, entry, timestamp)| {
         #[cfg(test)]
@@ -4629,7 +4838,15 @@ fn turn_transcript<'a>(
                 "turn_index":turn_index,"attachments":turn.attachments,"model":turn.model,"status":turn.status}),
             Some(Entry::User { text }) => json!({"role":"user","text":text,"content":text}),
             Some(Entry::Assistant { text, calls, .. }) => {
-                let mut message = json!({"role":"assistant","text":text,"content":text});
+                // A routine's silence marker is the model's row, not a viewer's: keep its
+                // ordinal (so later row IDs and page cursors do not move) and withhold it.
+                let steered = steer_from.is_some_and(|start| ordinal >= start);
+                let hidden = automation && !steered && calls.is_empty() && withheld_reply(text, running);
+                let mut message = if hidden {
+                    json!({"role":"assistant","text":"","content":"","display_kind":"hidden"})
+                } else {
+                    json!({"role":"assistant","text":text,"content":text})
+                };
                 if !calls.is_empty() {
                     message["tool_calls"] = json!(calls.iter().map(|call|json!({"id":call.id,"type":"function",
                         "function":{"name":call.name,"arguments":call.arguments}})).collect::<Vec<_>>());
@@ -4992,6 +5209,9 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel::<SocketReply>(256);
     let stop = shared.shutdown.child_token();
+    let mut principal = ticket.and_then(auth::Ticket::principal)
+        .unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "legacy".into()));
+    principal.stock_profile_ticket = ticket.is_some();
     let peer = Peer {
         id: new_id(),
         events: Arc::default(),
@@ -5001,7 +5221,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
         provider_admin: ticket.is_none_or(auth::Ticket::provider_admin),
         verified_identity: ticket.and_then(auth::Ticket::verified_identity).cloned(),
         member: ticket.and_then(auth::Ticket::member),
-        principal: Some(ticket.and_then(auth::Ticket::principal).unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "legacy".into()))),
+        principal: Some(principal),
         allow_unattached: false,
     };
     let mut ready = json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{

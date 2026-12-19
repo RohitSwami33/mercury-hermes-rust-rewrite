@@ -11,6 +11,7 @@ impl State {
         self.finishing = false;
         self.authorizing = false;
         self.transcript.clear();
+        self.clear_feedback();
         self.input.take();
         self.pending_speech = None;
     }

@@ -238,7 +238,7 @@ impl Shared {
             read_record(&row.session_dir).map_err(RpcError::internal)?
         };
         let scope = crate::transcript_page::Scope {
-            profile: &self.profile_name,
+            profile: &crate::transcript_page::profile_key(&self.library),
             session: &row.id,
             view: crate::transcript_page::View::Display,
         };

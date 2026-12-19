@@ -161,7 +161,7 @@ pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
         tr("Idle")
     };
     let mut content = column![
-        text(tr("Local")).size(18).font(medium()),
+        text(tr("Local")).size(18).font(ui::medium()),
         text(state)
             .size(12)
             .color(if app.running { p.accent } else { p.muted }),
@@ -183,7 +183,7 @@ pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
     if let Some(session) = &app.current {
         content = content
             .push(Space::new().height(16))
-            .push(text(&session.title).size(14).font(medium()))
+            .push(text(&session.title).size(14).font(ui::medium()))
             .push(metadata(tr("Session"), session.id.clone(), p))
             .push(metadata(
                 tr("Source"),
@@ -232,7 +232,7 @@ pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
             .unwrap_or_else(|_| approval.call.arguments.clone());
         content = content
             .push(Space::new().height(18))
-            .push(text(tr("Approval required")).size(14).font(medium()))
+            .push(text(tr("Approval required")).size(14).font(ui::medium()))
             .push(text(&approval.call.name).size(12).font(Font::MONOSPACE))
             .push(
                 scrollable(
@@ -317,7 +317,7 @@ fn session_row<'a>(app: &'a Mercury, session: &'a SessionSummary) -> Element<'a,
     }
     let mut open = button(
         column![
-            text(short(&session.title, 100)).size(14).font(medium()),
+            text(short(&session.title, 100)).size(14).font(ui::medium()),
             text(details).size(11).color(p.muted),
             text(&session.id)
                 .size(10)
@@ -465,12 +465,6 @@ fn provider_label(app: &Mercury) -> &'static str {
         tr("Custom endpoint")
     }
 }
-fn medium() -> Font {
-    Font {
-        weight: iced::font::Weight::Medium,
-        ..Font::DEFAULT
-    }
-}
 fn glyph(value: char, size: u16, color: Color) -> iced::widget::Text<'static> {
     text(value.to_string())
         .font(Font::with_name("codicon"))
@@ -504,7 +498,7 @@ fn choice_style(p: ui::Palette, selected: bool, status: button::Status) -> butto
 fn spawn_tree(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let list = &app.subagents;
-    let mut col = column![text(tr("Spawn tree")).size(14).font(medium()), text(tr("Live subagent activity for the current turn.")).size(12).color(p.muted)].spacing(6);
+    let mut col = column![text(tr("Spawn tree")).size(14).font(ui::medium()), text(tr("Live subagent activity for the current turn.")).size(12).color(p.muted)].spacing(6);
     if list.is_empty() {
         return col.push(container(column![ui::icon("hubot", 20, p.muted), text(tr("No live subagents")).size(13), text(tr("When a turn delegates work, child agents stream their progress here.")).size(12).color(p.muted)]
             .spacing(5).align_x(Alignment::Center)).padding(24).center_x(Fill)).into();
@@ -516,7 +510,7 @@ fn spawn_tree(app: &Mercury) -> Element<'_, Message> {
     let groups = list.iter().map(|s| s.delegation_id.as_str()).filter(|id| seen.insert(*id));
     let now = chrono::Utc::now().timestamp();
     for (n, group) in groups.enumerate() {
-        col = col.push(text(crate::tr_format!("DELEGATION {}", "委派 {}", "委派 {}", n + 1)).size(10).font(medium()).color(p.muted));
+        col = col.push(text(crate::tr_format!("DELEGATION {}", "委派 {}", "委派 {}", n + 1)).size(10).font(ui::medium()).color(p.muted));
         for agent in list.iter().filter(|s| s.delegation_id == group) {
             let (glyph, color) = match agent.status.as_str() {
                 "completed" => ("check", Color::from_rgb8(0x1f, 0x8a, 0x65)),

@@ -201,7 +201,7 @@ pub(super) fn update(a: &mut Artifacts, message: Msg) -> (Task<Outer>, Option<Ef
                     _ => Effect::Notice(tr("Open failed: invalid web address.").into(), true),
                 }
             } else {
-                match model::local_path(item) {
+                match model::readable_path(item) {
                     Ok(path) => Effect::OpenFile(path),
                     Err(error) => Effect::Notice(crate::tr_format!("Open failed: {error}", "无法打开：{error}", "無法開啟：{error}"), true),
                 }
@@ -295,7 +295,7 @@ fn image_bytes(item: &Artifact) -> Result<Vec<u8>, String> {
         if payload.len() as u64 > IMAGE_PREVIEW_BYTES * 4 / 3 + 4 { return Err(tr(LIMIT).into()); }
         return base64::engine::general_purpose::STANDARD.decode(payload).map_err(|_| tr("Invalid image data").into());
     }
-    let path = model::local_path(item)?;
+    let path = model::readable_path(item)?;
     let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
     if !metadata.is_file() { return Err(tr("Only regular files can be previewed").into()); }
     if metadata.len() > IMAGE_PREVIEW_BYTES { return Err(tr(LIMIT).into()); }
@@ -324,7 +324,7 @@ fn save_with(
     choose: impl FnOnce(&str, &str) -> Result<Option<PathBuf>, String>,
 ) -> Result<Option<PathBuf>, String> {
     let source = (!item.value.starts_with("data:"))
-        .then(|| model::local_path(item))
+        .then(|| model::readable_path(item))
         .transpose()?;
     let name = match &source {
         Some(path) => path

@@ -65,6 +65,8 @@ impl std::fmt::Debug for Action {
         f.write_str("VoiceAction")
     }
 }
+/// The input level indicator's highest step.
+pub(super) const LEVEL_STEPS: u8 = 8;
 #[derive(Debug, Clone)]
 pub(super) enum Signal {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -72,6 +74,12 @@ pub(super) enum Signal {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     MicrophonePermission(bool),
     Transcript(String, bool),
+    /// How loud the local recorder's input is, in steps.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Level(u8),
+    /// Provisional words for the recording in progress. Never a transcript.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Preview(String),
     /// The words of a manual take and why its microphone stopped before the user did.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     Interrupted(String, String),
@@ -192,6 +200,9 @@ pub(super) struct State {
     pub authorizing: bool,
     pub finishing: bool,
     pub transcript: String,
+    /// Shown only while this recording captures: the input level and the words heard so far.
+    pub level: Option<u8>,
+    pub preview: String,
     pub error: Option<String>,
     pub speaking: Option<String>,
     /// Read-aloud waits for the current recording's final words to reach its draft.
@@ -233,6 +244,8 @@ impl Default for State {
             authorizing: false,
             finishing: false,
             transcript: String::new(),
+            level: None,
+            preview: String::new(),
             error: None,
             speaking: None,
             pending_speech: None,
@@ -311,6 +324,25 @@ impl State {
             || self.wake_retry_after.is_some_and(|retry| now < retry)
     }
 
+    /// Show feedback from the recording that is capturing now. Anything from
+    /// an earlier, stopping or wake recording is dropped.
+    fn show_feedback(&mut self, epoch: u64, signal: Signal) {
+        if epoch != self.epoch || !self.recording || self.wake_listening {
+            return;
+        }
+        match signal {
+            Signal::Level(step) => self.level = Some(step),
+            Signal::Preview(text) => self.preview = text,
+            _ => {}
+        }
+    }
+
+    /// Temporary feedback ends with the capture it described.
+    pub(crate) fn clear_feedback(&mut self) {
+        self.level = None;
+        self.preview.clear();
+    }
+
     fn has_active_input(&self) -> bool {
         self.recording || self.authorizing
     }
@@ -379,6 +411,10 @@ impl Mercury {
                     self.voice.cancel_input();
                 }
                 self.voice_update_record()
+            }
+            Action::Signal(epoch, signal @ (Signal::Level(_) | Signal::Preview(_))) => {
+                self.voice.show_feedback(epoch, signal);
+                Task::none()
             }
             // A device failure that keeps the words heard so far. They go to the draft with
             // the failure shown, and are never sent.
@@ -614,6 +650,7 @@ impl Mercury {
             Action::StopRecord if self.voice.recording => {
                 self.voice.recording = false;
                 self.voice.finishing = true;
+                self.voice.clear_feedback();
                 if let Some(input) = &mut self.voice.input {
                     input.finish();
                 }
@@ -747,6 +784,7 @@ impl Mercury {
     fn finish_dictation(&mut self) {
         self.voice.devices.active_input = None;
         let text = std::mem::take(&mut self.voice.transcript);
+        self.voice.clear_feedback();
         self.voice.epoch = self.voice.epoch.wrapping_add(1);
         self.voice.recording = false;
         self.voice.authorizing = false;

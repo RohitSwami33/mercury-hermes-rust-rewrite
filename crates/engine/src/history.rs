@@ -132,6 +132,23 @@ impl History {
         self.summary.as_ref().filter(|summary| summary.through <= self.turns.len())
     }
 
+    /// How many leading turns end at a finished reply: through the newest turn past the summary
+    /// whose last entry is a reply with no tool call outstanding. Later turns are a tail the
+    /// model has not answered (tool results without a reply, or a message alone). `None` when
+    /// no turn past the summary is settled.
+    pub(crate) fn settled_turns(&self) -> Option<usize> {
+        let start = self.active_summary().map_or(0, |summary| summary.through);
+        let settled = |turn: &Turn| matches!(turn.entries.last(), Some(Entry::Assistant { calls, .. }) if calls.is_empty());
+        self.turns[start..].iter().rposition(settled).map(|last| start + last + 1)
+    }
+
+    /// The conversation through its newest finished reply, without the unanswered tail.
+    pub(crate) fn settled_prefix(&self) -> Option<Self> {
+        let mut prefix = self.clone();
+        prefix.turns.truncate(self.settled_turns()?);
+        Some(prefix)
+    }
+
     /// Keep the first `turns` turns and discard private reasoning when history changes.
     /// A summary of removed turns goes with them so it cannot apply when the chat grows again.
     pub fn rewind(&mut self, turns: usize) {
@@ -158,6 +175,18 @@ pub(crate) struct PromptSnapshot {
     pub(crate) tools: Vec<Value>,
     #[serde(default)]
     pub(crate) owners: BTreeMap<String, String>,
+}
+
+impl PromptSnapshot {
+    /// `base` followed by what the plugins pinned for this conversation, when they pinned any.
+    pub(crate) fn with_plugin_prompt(&self, base: &str) -> String {
+        let mut system = base.to_owned();
+        if !self.plugin_prompt.is_empty() {
+            system.push_str("\n\n");
+            system.push_str(&self.plugin_prompt);
+        }
+        system
+    }
 }
 
 /// Where chats were kept before `mercury.db`. Read until the chat is next opened by its owner.
@@ -785,6 +814,14 @@ mod storage_tests {
         let mut schedules = Store::session_loop_deadlines(root.path()).unwrap();
         schedules.sort();
         assert_eq!(schedules, vec![("armed".into(), Some(1000)), ("pending".into(), None)]);
+    }
+
+    #[test]
+    fn a_pinned_plugin_prompt_follows_the_system_prompt_only_when_there_is_one() {
+        let mut snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, plugin_prompt: String::new(), plugin_references: vec![], tools: vec![], owners: BTreeMap::new() };
+        assert_eq!(snapshot.with_plugin_prompt("base"), "base");
+        snapshot.plugin_prompt = "plugins".into();
+        assert_eq!(snapshot.with_plugin_prompt("base"), "base\n\nplugins");
     }
 
     #[test]

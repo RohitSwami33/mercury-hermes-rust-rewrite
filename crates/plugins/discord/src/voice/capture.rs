@@ -345,14 +345,21 @@ pub(crate) struct FixtureCall {
 
 #[cfg(test)]
 impl FixtureCall {
+    fn new_link() -> Arc<AudioLink> {
+        // Songbird's shared scheduler stops when the first test's Tokio runtime exits.
+        let config = Config::default().scheduler(songbird::driver::Scheduler::default());
+        let link = Arc::new(AudioLink::new(Driver::new(config)));
+        link.refresh(true);
+        link
+    }
+
     pub(crate) fn attach(
         voice: &Voice,
         ingress: &Ingress,
         guild: u64,
     ) -> Option<Self> {
         let (signals, receiver) = mpsc::channel(96);
-        let link = Arc::new(AudioLink::new(Driver::new(Config::default())));
-        link.refresh(true);
+        let link = Self::new_link();
         let binding = {
             let mut state = crate::lock(&voice.state);
             let call = state

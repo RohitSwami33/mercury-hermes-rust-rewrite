@@ -658,7 +658,7 @@ async fn check_native_ego_request(persistent_agent: bool) {
         "memory_persistent_agent":persistent_agent,
         "mcp_tools":false,"clock_tools":false,"terminal_tools":false,"file_tools":false,"skill_tools":false,
     });
-    ProfileSettings::update(&home, options.as_object().unwrap()).unwrap();
+    ProfileSettings::update(&library, options.as_object().unwrap()).unwrap();
     fs::write(home.join("SOUL.md"), "Mercury fallback persona.").unwrap();
     let notes = home.join("memories");
     fs::create_dir_all(&notes).unwrap();
@@ -670,7 +670,7 @@ async fn check_native_ego_request(persistent_agent: bool) {
     if persistent_agent {
         // The durable topology remains an agent even if the current toggle is off.
         ProfileSettings::update(
-            &home,
+            &library,
             json!({"memory_persistent_agent":false}).as_object().unwrap(),
         )
         .unwrap();

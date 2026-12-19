@@ -47,6 +47,16 @@ pub(super) fn protected_file(path: &Path) -> io::Result<Option<ProtectedFile>> {
     Ok(Some(ProtectedFile { identity: unix_identity(&metadata) }))
 }
 
+pub(crate) fn open_backup_directory(root: &Path) -> io::Result<(File, String)> {
+    let file = File::open(root)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "not a backup directory"));
+    }
+    let (device, inode) = unix_identity(&metadata);
+    Ok((file, format!("{device}-{inode}")))
+}
+
 fn unix_identity(metadata: &fs::Metadata) -> FileIdentity {
     (metadata.dev(), metadata.ino())
 }
