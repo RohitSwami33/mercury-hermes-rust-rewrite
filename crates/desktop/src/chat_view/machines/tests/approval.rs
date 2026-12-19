@@ -15,7 +15,7 @@ fn select(app: &mut Mercury, conn: &Arc<remote::Connection>, sid: &str, value: V
     app.chat.connection = Some(conn.clone());
     app.chat.sid = Some(sid.to_owned());
     app.chat.ready = true;
-    let _ = app.gateway_update(remote::Update::Snapshot(json!({
+    let _ = app.gateway_update(remote::Update::snapshot(json!({
         "messages":[], "session_id":sid, "stored_session_id":sid, "running":false, "info":value,
     })));
     assert!(app.chat.ready && conn.is_open());
@@ -193,7 +193,7 @@ async fn neither_a_late_read_nor_a_write_can_cross_session_or_connection_changes
     reply.send(info("sibling", "off", true)).unwrap();
     let queued = read.await.unwrap();
     let _ = app.gateway_update(remote::Update::Offline("Disconnected".into()));
-    let _ = app.gateway_update(remote::Update::Snapshot(json!({
+    let _ = app.gateway_update(remote::Update::snapshot(json!({
         "messages":[], "running":false, "stored_session_id":"sibling",
         "info":info("sibling","manual",false)
     })));

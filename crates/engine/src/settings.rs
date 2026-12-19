@@ -435,8 +435,16 @@ impl ProfileSettings {
     /// and the save. The save (validate, sync, atomic persist) is the
     /// existing `update_locked` path; a no-change result writes nothing.
     pub fn transact(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), modify: impl FnOnce(&Self) -> Result<Self>) -> Result<Self> {
+        Self::transact_at(profile, |_, settings| modify(settings))
+    }
+
+    /// Pass only the home whose registry and settings are locked to the operation.
+    pub(crate) fn transact_at(
+        profile: &(impl crate::profile_home::ProfileTarget + ?Sized),
+        modify: impl FnOnce(&Path, &Self) -> Result<Self>,
+    ) -> Result<Self> {
         let write = profile.lock_for_write()?;
-        Self::update_locked(write.root, modify)
+        Self::update_locked(write.root, |settings| modify(write.root, settings))
     }
 
     fn advance_memory_provider_revision(&mut self) -> Result<()> {

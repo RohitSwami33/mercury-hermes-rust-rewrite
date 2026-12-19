@@ -13,10 +13,11 @@ use std::sync::OnceLock;
 /// for every credential, so the turn belongs on another route rather than in a retry loop.
 const PHRASES: &[&str] = &[
     "is not a valid model",
-    "invalid model",
+    "invalid model id",
+    "invalid model name",
     "model not found",
     "model_not_found",
-    "does not exist",
+    "model does not exist",
     "no such model",
     "unknown model",
     "unsupported model",
@@ -30,7 +31,7 @@ const PHRASES: &[&str] = &[
 fn quoted() -> &'static Regex {
     static QUOTED: OnceLock<Regex> = OnceLock::new();
     QUOTED.get_or_init(|| {
-        Regex::new(r#"\bmodel\s+['"`][^'"`]+['"`]\s+(?:was\s+)?not\s+found"#).expect("missing-model pattern")
+        Regex::new(r#"\bmodel\s+['"`][^'"`]+['"`]\s+(?:(?:is|was)\s+)?(?:not\s+found|does\s+not\s+exist|unavailable)"#).expect("missing-model pattern")
     })
 }
 
@@ -46,6 +47,25 @@ mod tests {
     use crate::provider::{FailureKind, ProviderFailure, classify_failure, can_fallback};
     use reqwest::StatusCode;
     use serde_json::json;
+
+    #[test]
+    fn structured_model_errors_and_request_shape_errors_take_distinct_routes() {
+        use crate::provider::provider_error;
+        for (status, code, message, expected, fallback) in [
+            (400, "invalid_request_error", "Tool 'x' does not exist", FailureKind::Rejection, false),
+            (400, "unsupported_parameter", "Invalid model parameter: temperature", FailureKind::Rejection, false),
+            (404, "model_not_found", "This deployment is unavailable", FailureKind::ModelNotFound, true),
+            (400, "authentication_error", "Invalid access token: model 'retired' does not exist", FailureKind::Authentication, true),
+        ] {
+            let error = provider_error(&json!({"status":status,"error":{"code":code,"message":message}}));
+            assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, expected, "{message}");
+            assert_eq!(can_fallback(&error), fallback, "{message}");
+        }
+        assert!(names_missing_model("Model 'retired' does not exist"));
+        assert!(names_missing_model("Model 'retired' is unavailable"));
+        assert!(names_missing_model("Invalid model name: retired"));
+        assert_eq!(kind(StatusCode::BAD_REQUEST, "invalid api key: the provided key does not exist"), FailureKind::Authentication);
+    }
 
     fn kind(status: StatusCode, message: &str) -> FailureKind {
         classify_failure(Some(status), &json!({"error": {"message": message}}), message, true)

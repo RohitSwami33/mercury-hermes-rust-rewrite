@@ -1164,12 +1164,6 @@ impl ProviderFailure {
             committed: false,
         }
     }
-
-    fn set_retry_after(&mut self, retry_after: Option<Instant>) {
-        if matches!(self.kind, FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient) {
-            self.retry_until = retry_after;
-        }
-    }
 }
 
 impl std::fmt::Display for ProviderFailure {
@@ -1217,6 +1211,7 @@ fn provider_error(event: &Value) -> anyhow::Error {
     let detail = upstream_detail(Some(event), named).unwrap_or_else(|| message.to_owned());
     let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {detail}"));
     failure.status = status;
+    failure.set_retry_after(retry::Hints::default().with_body(event));
     failure.into()
 }
 
@@ -1245,17 +1240,18 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
         return RateLimit;
     }
     let normalized = message.to_ascii_lowercase();
-    // A missing model is actionable: the turn belongs on another route, not a retry. Only the
-    // statuses whose tail carries model-not-found wording reach this rule.
-    if matches!(status, None | Some(400 | 404)) && missing_model::names_missing_model(&normalized) {
-        return ModelNotFound;
-    }
     if authenticated && matches!(status, None | Some(400 | 403))
         && (has_code(&["authentication_error", "invalid_token", "invalid_api_key", "expired_token", "token_expired",
             "invalid_access_token", "expired_access_token", "token_revoked"])
             || ["invalid_token", "invalid token", "expired token", "token has expired", "invalid api key",
                 "invalid access token", "access token expired"].iter().any(|text| normalized.contains(text))) {
         return Authentication;
+    }
+    // Authentication takes precedence when a rejected key and missing model
+    // share an error. Otherwise a missing model can move to another route.
+    if matches!(status, None | Some(400 | 404))
+        && (has_code(&["model_not_found"]) || missing_model::names_missing_model(&normalized)) {
+        return ModelNotFound;
     }
     // A body larger than the provider accepts is an overflow, so compaction can trigger.
     if status == Some(413)
@@ -3070,6 +3066,7 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         }
     }
     let value = serde_json::from_slice::<Value>(&data).ok();
+    let retry_after = retry_after.with_body(value.as_ref().unwrap_or(&Value::Null));
     let reason = value.as_ref().and_then(|value| {
         value
             .pointer("/error/message")
@@ -3267,21 +3264,10 @@ fn opencode_go_entitlement_error(
     Some(anyhow!("Provider HTTP {status} — {code}{detail}"))
 }
 
-fn retry_after(response: &Response) -> Option<Instant> {
-    parse_retry_after(response.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?)
-}
+mod retry;
 
-fn parse_retry_after(value: &str) -> Option<Instant> {
-    let value = value.trim();
-    let wait = if let Ok(seconds) = value.parse() {
-        Duration::from_secs(seconds)
-    } else if let Ok(seconds) = value.parse() {
-        Duration::try_from_secs_f64(seconds).ok()?
-    } else {
-        let time = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-        (time.to_utc() - chrono::Utc::now()).to_std().unwrap_or_default()
-    };
-    Instant::now().checked_add(wait)
+fn retry_after(response: &Response) -> retry::Hints {
+    retry::Hints::from_headers(response.headers())
 }
 
 #[cfg(test)]

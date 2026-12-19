@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(default, deny_unknown_fields)]
 pub struct DelegationSettings {
     pub default_role: String,
+    /// Resume eligible background children on their next attended parent turn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_resume: bool,
     pub roles: BTreeMap<String, DelegationRole>,
     pub routes: BTreeMap<String, FallbackProvider>,
 }
@@ -15,6 +18,7 @@ impl Default for DelegationSettings {
     fn default() -> Self {
         Self {
             default_role: "default".into(),
+            auto_resume: false,
             roles: BTreeMap::new(),
             routes: BTreeMap::new(),
         }

@@ -47,6 +47,14 @@ cargo test --locked -p mercury-python-host --test plugin
 
 The [process tests](tests/plugin.rs) launch the real executable with fixtures for initialization, stdout framing, registration, cancellation, and shutdown. The [Rust wire](src/wire.rs) owns framing and transport diagnostics. [The Python dispatcher](src/host.py) handles initialization and callback dispatch.
 
+## Legacy plugin imports
+
+The [compatibility module](src/compat.py) provides a small set of helpers for plugins loaded with a profile. These imports use the existing registration contract.
+
+- `tools.registry.tool_result` encodes a JSON result. `tool_error` keeps up to 2,048 characters of the message and marks longer messages as truncated. An installed `tools` package takes precedence.
+- `agent.memory_provider.is_trivial_prompt` recognizes empty input, slash commands, greetings and short acknowledgments. The plugin decides whether to skip recall.
+- `agent.context_references` exports `ContextReferenceProvider` and `ContextCompletionItem`. Register the provider with `ctx.register_context_reference`. The host calls `expand` for references. Completion items are available to the plugin locally.
+
 ## Capability contract
 
 The host publishes one versioned contract, `hermes.plugin.sdk` version 1, so an extension author can check what this build takes before writing a registration. The canonical table is one asset, [plugin-sdk-contract.json](../engine/assets/plugin-sdk-contract.json), which the engine parses for the `plugins.list` `contract` field; the host publishes the same rows from its `initialize` reply. `register` reads them as `ctx.contract`, including the collector `memory.open` hands to `register`; each registration gets its own snapshot, so a plugin editing its copy changes neither the published rows nor another registration's view. [The host test](tests/plugin.rs) compares the two payloads. A row changes only with a version bump.
