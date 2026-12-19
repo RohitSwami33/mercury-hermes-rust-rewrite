@@ -311,8 +311,20 @@ pub(crate) fn merge(root:&Path,name:&str,args:&Value,local:Result<Value>)->Resul
             let parts:Vec<_>=id.split('/').collect();let slug=*parts.last().unwrap_or(&"");
             let category=parts.iter().rev().nth(1).unwrap_or(&"general");
             if args["category"].as_str().is_some_and(|c|!c.eq_ignore_ascii_case(category)){continue;}
-            let doc=workspace::document(&s,id);let description=doc.and_then(|d|d.lines().take(18).find_map(|l|l.strip_prefix("description:"))).map(|v|v.trim().trim_matches('"')).unwrap_or("");
-            rows.push(json!({"id":format!("catalog:{id}"),"name":slug,"category":category,"description":description}));
+            let doc = workspace::document(&s, id).context("Missing installed document")?;
+            let description = crate::skill_description::from_header(doc).unwrap_or_else(|| {
+                doc.lines().take(18).find_map(|line| line.strip_prefix("description:"))
+                    .unwrap_or_default().trim().trim_matches('"').to_owned()
+            });
+            let mut row = json!({
+                "id":format!("catalog:{id}"), "name":slug, "category":category,
+                "description":description, "source":"catalog", "revision":fingerprint(doc.as_bytes()),
+            });
+            if let Some((owner, _)) = id.strip_prefix("plugin/").and_then(|rest| rest.split_once('/')) {
+                row["source"] = json!("plugin");
+                row["owner"] = json!(owner);
+            }
+            rows.push(row);
         }
         return Ok(result)
     }

@@ -475,6 +475,26 @@ fn native_endpoint(endpoint: &Value) -> bool {
     matches!(endpoint["implementation"].as_str(), Some("mercury" | "hermes-rust"))
 }
 
+/// Connect a private skill reader to one existing local owner, without
+/// starting a profile, changing its provider or accepting a remote URL.
+pub async fn connect_skill_client(root: Option<PathBuf>) -> Result<GatewayClient> {
+    let root = match root {
+        Some(root) => root,
+        None => migration::existing_dir()?,
+    };
+    let root = fs::canonicalize(root).context("Could not open the profile data directory")?;
+    let owner = discover(&root)
+        .await?
+        .context("Start the local profile gateway first")?;
+    ensure!(
+        owner.is_native(),
+        "This command requires the native profile gateway"
+    );
+    let client = GatewayClient::new(crate::client::ClientOptions::default());
+    owner.connect(&client).await?;
+    Ok(client)
+}
+
 pub async fn discover(root: &Path) -> Result<Option<OwnerConnection>> {
     discover_until(root, Instant::now() + STARTUP_TIMEOUT).await
 }

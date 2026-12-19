@@ -1,24 +1,18 @@
 //! Durable admission and ordered execution for a gateway-owned session.
 use super::*;
+mod group;
 mod background;
 mod batch;
 pub(crate) use background::Submitter;
 pub(super) use batch::Claim;
 mod recovery;
+use group::GroupMember;
 use crate::peer_routes::{
     PeerAdmission, PeerIdentity, PeerRouteGrant, RouteHandoff, SessionRoute,
     initial_route_generation, is_initial_route_generation,
 };
 use super::session_loop::{LoopMutation, LoopOccurrence, LoopState};
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct GroupMember {
-    pub(super) round: String,
-    pub(super) name: String,
-    pub(super) display: String,
-    pub(super) title: String,
-    pub(super) first: bool,
-}
 
 enum QueueClaimSource {
     Connector,
@@ -129,7 +123,7 @@ impl Receipt {
         })
     }
 
-    fn group_round_outcome(&self, running: bool) -> GroupRoundOutcome<'_> {
+    pub(super) fn group_round_outcome(&self, running: bool) -> GroupRoundOutcome<'_> {
         let status = match self.status.as_str() {
             "queued" => "pending",
             "started" if running => "pending",
@@ -220,7 +214,7 @@ impl Receipt {
             result["loop_occurrence"] = json!(occurrence);
         }
         if let Some(group) = &self.group {
-            result["group_round_id"] = json!(group.round);
+            group.attribute(&mut result);
         }
         if include_result {
             result["result"] = json!(self.result);
@@ -447,11 +441,17 @@ impl Authority {
         receipt.group.as_ref().map(|group| group.round.as_str())
     }
 
-    pub(super) fn group_round(&self, round: &str, running: bool) -> Option<GroupRoundOutcome<'_>> {
-        let mut members = self.receipts.iter()
-            .skip_while(|receipt| receipt.id != round)
-            .take_while(|receipt| receipt.group.as_ref().is_some_and(|group| group.round == round))
-            .peekable();
+    /// Both the round outcome and the reconnect roster cover the contiguous
+    /// admissions starting at the root. A child ID never selects a partial round.
+    pub(super) fn round_receipts<'a>(&'a self, round: &'a str) -> impl Iterator<Item = &'a Receipt> {
+        self.receipts.iter()
+            .skip_while(move |receipt| receipt.id != round)
+            .take_while(move |receipt| receipt.group.as_ref()
+                .is_some_and(|group| group.round == round))
+    }
+
+    pub(super) fn group_round<'a>(&'a self, round: &'a str, running: bool) -> Option<GroupRoundOutcome<'a>> {
+        let mut members = self.round_receipts(round).peekable();
         members.peek()?;
         // Use the first unfinished or unsuccessful member, not the last receipt:
         // a failure can cancel several later members in the same commit.
@@ -1337,13 +1337,9 @@ impl Shared {
                 let group = self.library.groups().map_err(RpcError::internal)?.into_iter().find(|group| group.id == id)
                     .ok_or_else(|| RpcError::new(4004, "not_found", "Group no longer exists"))?;
                 if group.members.is_empty() { return Err(RpcError::invalid("Group has no members")); }
-                let bots = self.library.bots().map_err(RpcError::internal)?;
-                let mut members = Vec::new();
-                for name in group.members {
-                    let bot = bots.iter().find(|bot| bot.name == name).ok_or_else(|| RpcError::invalid("Group member no longer exists"))?;
-                    members.push((name, bot.display_name.clone()));
-                }
-                members
+                let bots = self.library.registered_bots().map_err(RpcError::internal)?;
+                GroupMember::capture(&group, &bots, &candidate.id, &summary.title)
+                    .ok_or_else(|| RpcError::invalid("Group member no longer exists"))?
             } else { Vec::new() };
             if pending + members.len().max(1) > 51 {
                 return Err(RpcError::new(4001, "queue_full", "Session queue is full"));
@@ -1367,11 +1363,10 @@ impl Shared {
                 next.session_loop.as_mut().expect("validated due loop").reserve(occurrence);
             }
             candidate.sequence = next.receipts.len() as u64 + 1;
-            if let Some((name, display)) = members.first() {
-                candidate.group = Some(GroupMember { round: candidate.id.clone(), name: name.clone(), display: display.clone(), title: summary.title.clone(), first: true });
-            }
+            candidate.group = members.first().cloned();
             next.receipts.push_back(candidate.clone());
-            for (name, display) in members.into_iter().skip(1) {
+            for member in members.into_iter().skip(1) {
+                let display = &member.display;
                 let mut child = candidate.clone();
                 child.id = new_id();
                 if child.peer_admission.is_none() {
@@ -1382,7 +1377,7 @@ impl Shared {
                 child.rewound_attachments_digest = None;
                 child.attachments.clear();
                 child.sequence = next.receipts.len() as u64 + 1;
-                child.group = Some(GroupMember { round: candidate.id.clone(), name, display, title: summary.title.clone(), first: false });
+                child.group = Some(member);
                 next.receipts.push_back(child);
             }
             // A scheduled loop submission already holds the catalog fence. A
@@ -1617,6 +1612,10 @@ impl Shared {
         {
             root.verified_login = Some(login.clone());
         }
+        if let Some(member) = &root.group {
+            member.check_owner(&self.library, summary.bot.as_deref())
+                .map_err(|_| RpcError::invalid("The original group member is unavailable. The prompt remains parked"))?;
+        }
         root.status = "queued".into();
         if root.model.is_empty() { root.model = self.provider().model.clone(); }
         let mut children = Vec::new();
@@ -1625,20 +1624,17 @@ impl Shared {
             let group = self.library.groups().map_err(RpcError::internal)?.into_iter().find(|group| group.id == group_id)
                 .ok_or_else(|| RpcError::new(4004, "not_found", "Group no longer exists; the prompt remains parked"))?;
             if group.members.is_empty() { return Err(RpcError::invalid("Group has no members; the prompt remains parked")); }
-            let bots = self.library.bots().map_err(RpcError::internal)?;
-            let mut members = Vec::new();
-            for name in group.members {
-                let bot = bots.iter().find(|bot| bot.name == name).ok_or_else(|| RpcError::invalid("Group member no longer exists; the prompt remains parked"))?;
-                members.push((name, bot.display_name.clone()));
-            }
+            let bots = self.library.registered_bots().map_err(RpcError::internal)?;
+            let members = GroupMember::capture(&group, &bots, &root.id, &summary.title)
+                .ok_or_else(|| RpcError::invalid("Group member no longer exists; the prompt remains parked"))?;
             let pending = next.receipts.iter().filter(|receipt| receipt.status != "terminal").count();
             if pending + members.len() - 1 > 51 { return Err(RpcError::new(4001, "queue_full", "Group round exceeds the queue limit; the prompt remains parked")); }
             if next.receipts.iter().skip(index + 1).any(|receipt| receipt.status == "terminal") {
                 return Err(RpcError::unsupported("Cannot expand this legacy group prompt without changing completed receipts; the prompt remains parked"));
             }
-            let (name, display) = members.remove(0);
-            root.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: true });
-            for (offset, (name, display)) in members.into_iter().enumerate() {
+            root.group = members.first().cloned();
+            for (offset, member) in members.into_iter().skip(1).enumerate() {
+                let display = &member.display;
                 let mut child = root.clone();
                 child.id = new_id();
                 child.input_id = Some(format!("group-child:{}:legacy-{}", root.id, offset + 1));
@@ -1646,7 +1642,7 @@ impl Shared {
                 child.original_text_digest = None;
                 child.rewound_attachments_digest = None;
                 child.attachments.clear();
-                child.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: false });
+                child.group = Some(member);
                 children.push(child);
             }
         }
