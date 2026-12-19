@@ -754,7 +754,6 @@ pub(super) mod archive_undo {
         root: PathBuf,
         route: remote::Route,
         native: bool,
-        pending: bool,
     }
 
     impl Archived {
@@ -765,7 +764,8 @@ pub(super) mod archive_undo {
     }
 
     pub(crate) fn available(app: &Mercury) -> Option<&Archived> {
-        app.banner.as_ref()?.undo.as_ref().filter(|undo| !undo.pending && undo.belongs_to(app))
+        if app.archive_restore.is_some() { return None; }
+        app.banner.as_ref()?.undo.as_ref().filter(|undo| undo.belongs_to(app))
     }
 
     pub(crate) fn record(app: &mut Mercury, id: String, archived: bool, native: bool) {
@@ -781,7 +781,7 @@ pub(super) mod archive_undo {
         app.banner = Some(Banner {
             text: tr("Chat archived.").into(),
             error: false,
-            undo: Some(Archived { token: uuid::Uuid::new_v4().to_string(), id, root, route, native, pending: false }),
+            undo: Some(Archived { token: uuid::Uuid::new_v4().to_string(), id, root, route, native }),
         });
     }
 
@@ -794,14 +794,12 @@ pub(super) mod archive_undo {
         let Some(undo) = available(app).filter(|undo| undo.token == token).cloned() else {
             return Task::none();
         };
+        app.archive_restore = Some(undo.clone());
         if undo.native {
             let connection = match app.chat_connection() {
                 Ok(connection) => connection,
                 Err(error) => { finished(app, token, Err(error)); return Task::none() }
             };
-            if let Some(banner) = &mut app.banner && let Some(undo) = &mut banner.undo {
-                undo.pending = true;
-            }
             let token = token.to_owned();
             return Task::perform(async move {
                 connection.request("catalog.session.set", serde_json::json!({"session_id":undo.id,"archived":false})).await
@@ -814,20 +812,23 @@ pub(super) mod archive_undo {
     }
 
     pub(crate) fn finished(app: &mut Mercury, token: &str, result: Result<serde_json::Value, String>) {
-        let Some(undo) = app.banner.as_ref().and_then(|banner| banner.undo.as_ref())
-            .filter(|undo| undo.token == token && undo.belongs_to(app)).cloned() else { return };
+        let Some(undo) = app.archive_restore.as_ref().filter(|undo| undo.token == token).cloned() else { return };
+        app.archive_restore = None;
+        if !undo.belongs_to(app) { return; }
+        let notice_matches = app.banner.as_ref().and_then(|banner| banner.undo.as_ref())
+            .is_some_and(|notice| notice.token == token);
         match result {
             Ok(_) => {
                 if let Some(current) = &mut app.current && current.id == undo.id { current.archived = false; }
                 app.refresh_sessions();
-                app.note(tr("Chat restored."));
+                if notice_matches { app.note(tr("Chat restored.")); }
             }
-            Err(error) => {
+            Err(error) if notice_matches => {
                 let banner = app.banner.as_mut().unwrap();
                 banner.text = crate::tr_format!("Could not restore this chat ({error}).", "无法恢复聊天：{error}", "無法還原聊天：{error}");
                 banner.error = true;
-                banner.undo.as_mut().unwrap().pending = false;
             }
+            Err(_) => {},
         }
     }
 
@@ -889,12 +890,37 @@ pub(super) mod archive_undo {
             let _ = undo(&mut app, &token);
             assert!(library.session(&chat.id).unwrap().archived);
             app.connections.config = selected;
+            app.archive_restore = app.banner.as_ref().and_then(|banner| banner.undo.clone());
             finished(&mut app, &token, Err("Store unavailable".into()));
             assert!(app.banner.as_ref().unwrap().error);
             assert_eq!(available(&app).unwrap().token, token);
             let _ = undo(&mut app, &token);
             assert!(!library.session(&chat.id).unwrap().archived);
             assert!(available(&app).is_none());
+        }
+
+        #[test]
+        fn a_pending_completion_cannot_refresh_a_different_profile_or_route() {
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let chat = library.create_session(None, Some("Archived")).unwrap();
+            record(&mut app, chat.id.clone(), true, false);
+            let operation = available(&app).unwrap().clone();
+            let other = tempfile::tempdir().unwrap();
+            app.library = Some(Library::open(other.path()).unwrap());
+            app.archive_restore = Some(operation.clone());
+            app.note("Other profile notice");
+            finished(&mut app, &operation.token, Ok(serde_json::Value::Null));
+            assert_eq!(app.banner.as_ref().unwrap().text, "Other profile notice");
+            assert!(app.archive_restore.is_none());
+            app.library = Some(library);
+            app.archive_restore = Some(operation.clone());
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = "https://another-gateway.example".into();
+            finished(&mut app, &operation.token, Ok(serde_json::Value::Null));
+            assert_eq!(app.banner.as_ref().unwrap().text, "Other profile notice");
+            assert!(app.archive_restore.is_none());
         }
 
         #[test]
