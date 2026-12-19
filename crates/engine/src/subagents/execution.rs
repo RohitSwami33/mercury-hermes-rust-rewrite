@@ -421,6 +421,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn automatic_resume_is_silent_when_disabled_or_paused() {
+        let profile = tempfile::tempdir().unwrap();
+        let first = parent(profile.path(), Default::default());
+        let cancel = CancellationToken::new();
+        let pending = Progress {
+            id: "pending".into(),
+            status: "queued".into(),
+            background: true,
+            role: "default".into(),
+            route: "parent".into(),
+            session_dir: profile.path().join("sessions").join("missing"),
+            recovery: Some(crate::subagents::Recovery::new([17; 32])),
+            ..Default::default()
+        };
+        first.controls.enqueue(&[pending], &cancel).unwrap();
+        drop(first);
+
+        let mut reopened = parent(profile.path(), Default::default());
+        let (events, rx) = async_channel::unbounded();
+        let before = reopened.controls.candidates();
+        assert_eq!(before.len(), 1);
+        for (enabled, paused) in [(false, false), (true, true), (false, true)] {
+            reopened.settings.delegation.auto_resume = enabled;
+            reopened.controls.set_paused(paused);
+            resume_automatically(reopened.clone(), &cancel, &events);
+            assert!(rx.is_empty(), "unexpected attempt with enabled={enabled}, paused={paused}");
+            assert_eq!(reopened.controls.candidates(), before);
+        }
+
+        // Only an enabled, unpaused attempt reaches the missing child and reports it.
+        reopened.settings.delegation.auto_resume = true;
+        reopened.controls.set_paused(false);
+        resume_automatically(reopened.clone(), &cancel, &events);
+        assert!(matches!(rx.try_recv(), Ok(Event::Warning(message)) if message.contains("pending")));
+        assert_eq!(outcome(&reopened.controls.list(None)[0])["resume_attempts"], 1);
+    }
+
+    #[tokio::test]
     async fn tool_cancellation_requires_an_id_and_leaves_other_children_queued() {
         let profile = tempfile::tempdir().unwrap();
         let parent = parent(profile.path(), Default::default());
