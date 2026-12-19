@@ -1,4 +1,3 @@
-mod rate_limits;
 use super::*;
 use axum::{
     Json, Router,
@@ -1558,6 +1557,8 @@ async fn an_exhausted_balance_is_a_quota_failure_that_shows_the_upstream_code() 
         FailureKind::Transient
     );
 }
+
+mod rate_limits;
 
 #[tokio::test]
 async fn rate_limit_and_long_service_retry_after_preserve_the_route_cooldown() {
