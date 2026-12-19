@@ -155,6 +155,8 @@ A filtered tool is left out of the next turn's tool list, and a call to it fails
 
 MCP OAuth discovery, registration, token exchange, and refresh connect directly to public HTTPS endpoints. They do not use HTTP proxies or follow redirects. For local development, configure a loopback MCP URL to use loopback OAuth endpoints. A public grant cannot refresh through loopback.
 
+Stored grants belong to their server URL. Older grants migrate only when their recorded OAuth resource matches the configured URL, including equivalent host case, default ports and trailing slashes. A changed URL or missing, invalid or unreadable grant requires sign-in again.
+
 ### MCP resources and prompts
 
 Mercury offers `list_resources` and `read_resource` on servers that advertise resources. Servers that advertise prompts get `list_prompts` and `get_prompt`. A server can offer either without a tools service. Use the returned `nextCursor` as `cursor` to request another page.
