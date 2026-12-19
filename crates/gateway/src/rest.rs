@@ -246,6 +246,8 @@ fn row(shared: &Shared, candidate: &Candidate) -> Value {
         "id":summary.id,"title":summary.title,"source":source,"profile":shared.profile_name,"unavailable":unavailable,
         "project_id":summary.project_id,"is_default_profile":shared.profile_name=="default",
         "started_at":epoch_time(&summary.created_at),"last_active":epoch_time(summary.recency()),
+        // Mobile requires both keys even when the provider reports no price.
+        "actual_cost_usd":null,"estimated_cost_usd":null,
         "ended_at":null,"message_count":message_count(&history),"tool_call_count":tool_call_count,
         "preview":preview,"last_reply_preview":last_reply,"model":settings.model.clone().unwrap_or_else(|| shared.provider().model),
         "cwd":cwd,"is_active":running,"archived":summary.archived,"pinned":summary.pinned
@@ -624,6 +626,9 @@ mod listing_tests {
         assert_eq!(db.execute("UPDATE conversations SET summary='{' WHERE id=?1",[key]).unwrap(),1);
         drop(db);
         let page = get("/api/sessions?limit=1").await;
+        for key in ["actual_cost_usd", "estimated_cost_usd"] {
+            assert_eq!(page["sessions"][0].get(key), Some(&Value::Null));
+        }
         assert_eq!(page["total"],2);
         assert_eq!(page["sessions"][0]["id"],later.id);
         assert_eq!(page["sessions"][0]["unavailable"],true);
@@ -1137,6 +1142,7 @@ pub(super) mod mobile {
                             let entry = entries.get(id.as_str());
                             let name = id.rsplit('/').next().unwrap_or(id);
                             json!({"id":id,"name":name,"enabled":!status.disabled.contains(id),
+                        "provenance":"bundled","usage":0,
                         "description":entry.map_or("",|e|e.description.as_str()),
                         "category":entry.map_or("general",|e|e.category.as_str())})
                         })
@@ -1239,6 +1245,8 @@ pub(super) mod mobile {
                 assert!(rows.is_array(), "{path}");
                 if path == "skills" {
                     assert!(rows[0]["enabled"].is_boolean());
+                    assert_eq!(rows[0]["provenance"], "bundled");
+                    assert_eq!(rows[0]["usage"], 0);
                 }
                 if path == "providers" {
                     assert_eq!(rows[0]["model"], "fixture");
