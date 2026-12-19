@@ -33,6 +33,17 @@ pub struct Capabilities {
     pub editing: bool,
     pub wake: bool,
     pub effects: EffectCapabilities,
+    pub prompt_text: PromptText,
+}
+
+/// How much text one interactive prompt shows whole. The gateway fits an
+/// approval card to it, so the adapter never has to cut the command.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PromptText {
+    /// UTF-16 code units of prompt text the adapter sends without cutting.
+    pub limit: usize,
+    /// The adapter sends `&`, `<` and `>` as HTML entities, which count toward `limit`.
+    pub escaped: bool,
 }
 
 impl Capabilities {
@@ -51,6 +62,10 @@ impl Capabilities {
             submitted: false,
             recipient_subsets: false,
             retransmission: false,
+        },
+        prompt_text: PromptText {
+            limit: 0,
+            escaped: false,
         },
     };
 }
@@ -400,6 +415,9 @@ pub enum Prompt {
         allow_session: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         allow_persistent: bool,
+        /// The command could not be shown whole, so only Deny is offered.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deny_only: bool,
     },
     Clarification {
         question: String,

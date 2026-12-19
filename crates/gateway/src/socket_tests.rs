@@ -102,6 +102,42 @@ async fn a_scoped_controller_cannot_settle_an_operators_tool_approval() {
 }
 
 #[tokio::test]
+async fn only_the_current_parent_generation_can_stop_pending_automatic_recovery() {
+    use super::client::{ClientOptions, GatewayClient};
+    let profile = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(profile.path(), Config::default())).await.unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+    let created = client.request("session.create", json!({"title":"Interrupted owner"})).await.unwrap();
+    let parent = created["session_id"].as_str().unwrap();
+    let params = json!({"session_id":parent});
+    client.request("session.close", params.clone()).await.unwrap();
+    let dir = gateway.shared.library.session_dir(parent).unwrap();
+    let pending = json!({"child":{
+        "id":"child","delegation_id":"batch","status":"running","background":true,
+        "recovery":{"scope":vec![1;32],"attempts":0,"automatic":false,"stopped":false,"recovered":false}
+    }});
+    fs::write(dir.join("delegations.json"), serde_json::to_vec(&pending).unwrap()).unwrap();
+    let resumed = client.request("session.resume", params.clone()).await.unwrap();
+    let generation = resumed["execution_generation"].as_u64().unwrap();
+    let interrupt = |generation| json!({"session_id":parent,"execution_generation":generation});
+    assert!(client.request("session.interrupt", interrupt(generation + 1)).await.is_err());
+    let ready = client.request("delegation.list", params.clone()).await.unwrap();
+    assert_eq!(ready["results"][0]["stopped"], false);
+    assert!(ready["results"][0].get("scope").is_none());
+    client.request("session.interrupt", interrupt(generation)).await.unwrap();
+    client.request("session.close", params.clone()).await.unwrap();
+    client.request("session.resume", params.clone()).await.unwrap();
+    let saved = client.request("delegation.list", params).await.unwrap();
+    assert_eq!(saved["results"][0]["stopped"], true);
+    assert_eq!(saved["results"][0]["status"], "interrupted");
+    assert_eq!(saved["results"][0]["resume_attempts"], 0);
+    client.close();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn reconnect_recovers_delegations_for_the_attached_parent_only() {
     use super::client::{ClientOptions, GatewayClient};
     use super::permissions::{SessionGrant, SessionOperation};
@@ -225,7 +261,6 @@ async fn plugin_inventory_reports_revocation_and_keeps_the_saved_enablement() {
     assert_eq!(row["provenance"]["state"], "revoked");
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn deleting_a_bot_releases_its_embedded_python_file_lock() {
     use super::client::{ClientOptions, GatewayClient};
@@ -275,6 +310,8 @@ def register(ctx):
     assert!(statuses[0].issue.is_none(), "{:?}", statuses[0].issue);
     let held = home.join("plugin-data/hold-file/held.txt");
     assert!(held.is_file());
+    // Unix permits unlinking an open file. Only Windows can assert the sharing violation.
+    #[cfg(windows)]
     assert!(fs::remove_file(&held).is_err(), "the plugin must hold the file open");
 
     let client = GatewayClient::new(ClientOptions::default());

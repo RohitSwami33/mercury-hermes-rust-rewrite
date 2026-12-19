@@ -180,12 +180,12 @@ fn stock_profile_selection_keeps_sibling_connections_until_the_sign_in_changes()
         let new_worker = stock(&format!("{base}/p/worker"), base, "second");
         app.pooled_gateway(root.clone(), new_worker.clone());
         let sibling = "https://another.example";
-        app.pooled_gateway(root, stock(sibling, sibling, "different"));
+        app.pooled_gateway(root.clone(), stock(sibling, sibling, "different"));
         assert!(app.gateway_pool.contains_key(&new_worker));
         assert!(app.gateway_pool.contains_key(&renewed));
 
         let _ = app.update(Message::Connection(connections::Action::GatewaySignedOut(
-            format!("{base}/"), Ok(()),
+            root, format!("{base}/"), Ok(()),
         )));
         assert!(!app.gateway_pool.contains_key(&new_worker));
         assert!(!app.gateway_pool.contains_key(&renewed));

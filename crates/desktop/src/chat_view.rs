@@ -416,7 +416,14 @@ impl Mercury {
             }).cloned().collect();
             for key in stale { if let Some(connection) = self.gateway_pool.remove(&key) { connection.close(); } }
         }
-        if let Some(connection) = self.gateway_pool.get(&route) { return connection.clone(); }
+        // A saved URL and even a binding can be identical in two profile
+        // stores. Reuse requires the owner of the watch tasks to match too.
+        if let Some(connection) = self.gateway_pool.get(&route) {
+            if connection.matches(&root, &route) {
+                return connection.clone();
+            }
+            connection.close();
+        }
         let connection = remote::Connection::new(root, route.clone(), self.config.clone());
         self.chat.tasks.push(connection.clone().watch_policy());
         self.chat.tasks.push(connection.clone().watch_catalog());
@@ -943,12 +950,12 @@ impl Mercury {
                     for file in files {
                         let bytes = file.data(&directory).map_err(|e| crate::tr_format!("Could not stage {}: {e}", "无法暂存 {}：{e}", "無法暫存 {}：{e}", file.name))?;
                         if canonical {
-                            // A canonical gateway stages an uploaded image server-side and takes the
-                            // handout path on the admission; it reads no other file kind from a client.
-                            if canonical_refuses_attachment(&file.media_type) {
-                                return Err(crate::tr_format!("This gateway accepts image attachments only (png, jpeg, gif, webp). Remove {}.", "此网关仅接受图片附件（png、jpeg、gif、webp）。请移除 {}。", "此閘道僅接受圖片附件（png、jpeg、gif、webp）。請移除 {}。", file.name));
-                            }
-                            let upload = conn.request("image.attach_bytes", json!({"session_id":params["session_id"],
+                            // A canonical gateway stages an uploaded image or clip server-side and takes
+                            // the handout path on the admission; it reads no other file kind from a client.
+                            let Some(method) = canonical_upload(&file.media_type) else {
+                                return Err(crate::tr_format!("This gateway accepts image (png, jpeg, gif, webp) and audio (wav, mp3) attachments only. Remove {}.", "此网关仅接受图片（png、jpeg、gif、webp）和音频（wav、mp3）附件。请移除 {}。", "此閘道僅接受圖片（png、jpeg、gif、webp）和音訊（wav、mp3）附件。請移除 {}。", file.name));
+                            };
+                            let upload = conn.request(method, json!({"session_id":params["session_id"],
                                 "content_base64":STANDARD.encode(bytes), "filename":file.name})).await?;
                             let path = staged_image_path(&upload)?;
                             staged.push(json!({"path":path, "mime":upload["mime"].as_str().unwrap_or(&file.media_type)}));
@@ -980,10 +987,10 @@ impl Mercury {
         )
     }
     fn append_streamed_text(&mut self, frames: &[Value]) {
-        let Some(turn) = self.history.turns.last_mut().filter(|turn| turn.status == mercury_engine::Status::Running) else { return };
+        let Some((turn, mut row)) = self.streaming_parts() else { return };
         if !matches!(turn.entries.last(), Some(Entry::Assistant { calls, .. }) if calls.is_empty()) {
             turn.entries.push(Entry::Assistant { continuation: None, text: String::new(), calls: vec![] });
-            if let Some(items) = self.rendered.last_mut() { items.push(Some(markdown::Content::parse(""))); }
+            if let Some(items) = row.as_deref_mut() { items.push(Some(markdown::Content::new())); }
         }
         let Some(Entry::Assistant { text, .. }) = turn.entries.last_mut() else { return };
         let start = text.len();
@@ -998,10 +1005,11 @@ impl Mercury {
         }
         if start != text.len() {
             let suffix = &text[start..];
-            if let Some(Some(content)) = self.rendered.last_mut().and_then(|items| items.last_mut()) {
+            if let Some(Some(content)) = row.and_then(|items| items.last_mut()) {
                 content.push_str(suffix);
             }
-            self.statusbar.streamed(suffix.len());
+            let bytes = suffix.len();
+            self.statusbar.streamed(bytes);
         }
     }
 
@@ -1009,19 +1017,13 @@ impl Mercury {
     /// provider thinks before it writes, so the fold sits above the text that follows.
     fn append_streamed_thinking(&mut self, frame: &Value) {
         let Some(delta) = frame["payload"]["text"].as_str().filter(|delta| !delta.is_empty()) else { return };
-        let index = match self.history.turns.len().checked_sub(1) {
-            Some(index) => index,
-            None => return,
-        };
-        let turn = match self.history.turns.last_mut() {
-            Some(turn) if turn.status == mercury_engine::Status::Running => turn,
-            _ => return,
-        };
+        let Some(index) = self.history.turns.len().checked_sub(1) else { return };
+        let Some((turn, row)) = self.streaming_parts() else { return };
         if !matches!(turn.entries.last(), Some(Entry::Assistant { calls, .. }) if calls.is_empty()) {
             turn.entries.push(Entry::Assistant { continuation: None, text: String::new(), calls: vec![] });
             // The text that follows streams into this slot: an empty slot, not an absent one, or the
             // reply never renders.
-            if let Some(items) = self.rendered.last_mut() { items.push(Some(markdown::Content::parse(""))); }
+            if let Some(items) = row { items.push(Some(markdown::Content::new())); }
         }
         let entry = turn.entries.len() - 1;
         self.chat.thinking.entry((index, entry)).or_default().push_str(delta);
@@ -1235,7 +1237,7 @@ impl Mercury {
                     }
                 }
             }
-            Update::Snapshot(snapshot) => {
+            Update::Snapshot { fields: snapshot, history } => {
                 let was_running = self.running;
                 let was_ready = self.chat.ready;
                 if matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
@@ -1271,8 +1273,8 @@ impl Mercury {
                     self.chat.draft_loaded = true;
                     keep_typed = typed;
                 }
-                let mut history = match remote::history(&snapshot) {
-                    Ok(h) => h,
+                let mut history = match history {
+                    Ok(h) => *h,
                     Err(e) => {
                         self.chat.approval = Default::default();
                         self.error(e);
@@ -1420,11 +1422,9 @@ impl Mercury {
                     // A steer or redirect closes the streamed segment; the engine records it as a user
                     // entry, and the reply that follows restarts its offsets in a new assistant entry.
                     "message.correction" => {
-                        if let Some(turn) = self.history.turns.last_mut()
-                            .filter(|t| t.status == mercury_engine::Status::Running)
-                        {
+                        if let Some((turn, row)) = self.streaming_parts() {
                             turn.entries.push(Entry::User { text: p["text"].as_str().unwrap_or_default().into() });
-                            if let Some(items) = self.rendered.last_mut() {
+                            if let Some(items) = row {
                                 items.push(None);
                             }
                         }
@@ -1538,6 +1538,7 @@ impl Mercury {
                         self.tabs.committed(&current.id);
                     }
                     self.save_tabs();
+                    followup = self.follow_submission();
                 }
             }
         }
@@ -1655,9 +1656,15 @@ fn staged_image_path(upload: &Value) -> Result<&str, String> {
         .ok_or_else(|| tr("The gateway returned no staged image path").to_owned())
 }
 
-/// A canonical gateway stages images only: any other file kind is named in the refusal instead of
-/// being uploaded and dropped.
-fn canonical_refuses_attachment(media_type: &str) -> bool { !media_type.starts_with("image/") }
+/// The method a canonical gateway stages this kind of file with. It stages images and audio clips:
+/// any other file kind is named in the refusal instead of being uploaded and dropped.
+fn canonical_upload(media_type: &str) -> Option<&'static str> {
+    match media_type.split_once('/')?.0 {
+        "image" => Some("image.attach_bytes"),
+        "audio" => Some("media.attach_bytes"),
+        _ => None,
+    }
+}
 
 /// A polling gateway stages an attachment with `file.attach` and keeps the reference in the prompt:
 /// its contract declares no `attachments` array for the rewrite to forward. The gateway's own
@@ -1672,105 +1679,7 @@ fn append_polled_attachment(params: &mut Value, upload: &Value, name: &str) {
 }
 
 #[cfg(test)]
-mod open_and_attach_tests {
-    use super::*;
-    use crate::interaction_tests::isolated_ui_test;
-
-    #[test]
-    fn only_an_upload_that_staged_something_is_attached_to_the_admission() {
-        let mut params = json!({"text":"Summarize"});
-        set_staged_attachments(&mut params, vec![]);
-        assert!(params.get("attachments").is_none(), "a message with no staged image carries no key");
-
-        set_staged_attachments(&mut params, vec![json!({"path":"/tmp/a.png","mime":"image/png"})]);
-        assert_eq!(params["attachments"], json!([{"path":"/tmp/a.png","mime":"image/png"}]));
-    }
-
-    #[test]
-    fn a_staged_image_needs_a_path() {
-        assert_eq!(staged_image_path(&json!({"path":"/tmp/a.png","mime":"image/png"})).unwrap(), "/tmp/a.png");
-        assert!(staged_image_path(&json!({"path":""})).is_err(), "an empty path is no path");
-        assert!(staged_image_path(&json!({"mime":"image/png"})).is_err(), "a missing path is no path");
-    }
-
-    #[test]
-    fn a_canonical_gateway_takes_images_and_names_any_other_file() {
-        for image in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
-            assert!(!canonical_refuses_attachment(image), "{image} is an image");
-        }
-        for other in ["text/plain", "application/pdf", "image", ""] {
-            assert!(canonical_refuses_attachment(other), "{other} is not one this gateway stages");
-        }
-    }
-
-    #[test]
-    fn a_polled_attachment_lands_in_the_prompt_text() {
-        let mut params = json!({"text":"Summarize"});
-        append_polled_attachment(&mut params, &json!({"ref_text":"@file:one.png"}), "one.png");
-        assert_eq!(params["text"], "Summarize\n@file:one.png", "the gateway's own reference is used");
-
-        let mut bare = json!({"text":"Summarize"});
-        append_polled_attachment(&mut bare, &json!({"attached":true}), "two.png");
-        assert_eq!(bare["text"], "Summarize\n@file:two.png",
-            "an upload the gateway only acknowledges still names the file in the prompt");
-
-        let mut empty = json!({"text":"Summarize"});
-        append_polled_attachment(&mut empty, &json!({"ref_text":""}), "three.png");
-        assert_eq!(empty["text"], "Summarize\n@file:three.png", "an empty reference falls back to the name");
-    }
-
-    fn reasoning_frame(text: &str) -> serde_json::Value {
-        json!({"payload": {"text": text}})
-    }
-
-    #[test]
-    fn reasoning_lands_only_on_the_running_reply() {
-        isolated_ui_test(|| {
-            let (mut app, _boot) = Mercury::new();
-            let turn = mercury_engine::Turn {
-                attachments: vec![], message_times: vec![], prompt: "p".into(), context: String::new(),
-                model: "m".into(), entries: vec![], status: mercury_engine::Status::Running,
-            };
-            app.history.turns.push(turn);
-            app.rendered.push(vec![]);
-
-            app.append_streamed_thinking(&reasoning_frame("planning the answer"));
-            assert_eq!(app.chat.thinking.get(&(0, 0)).map(String::as_str), Some("planning the answer"),
-                "a running reply keeps its reasoning");
-            assert_eq!(app.rendered[0].len(), 1, "the reply gets a slot for the text that follows");
-
-            app.history.turns[0].status = mercury_engine::Status::Complete;
-            app.append_streamed_thinking(&reasoning_frame("too late"));
-            assert_eq!(app.chat.thinking.get(&(0, 0)).map(String::as_str), Some("planning the answer"),
-                "a finished turn takes no more reasoning");
-
-            app.history.turns.clear();
-            app.append_streamed_thinking(&reasoning_frame("nowhere to land"));
-            assert!(app.chat.thinking.get(&(0, 0)).map(String::as_str) == Some("planning the answer"),
-                "a frame with no turn changes nothing");
-        });
-    }
-
-    #[test]
-    fn renaming_the_open_chat_keeps_its_thinking() {
-        isolated_ui_test(|| {
-            let (mut app, _boot) = Mercury::new();
-            let chat = app.library.as_ref().unwrap().create_session(None, Some("First")).unwrap();
-            app.open_gateway_chat(chat.clone());
-            app.chat.ready = true;
-            app.chat.thinking.insert((0, 0), "pondering the first turn".into());
-
-            // A rename re-opens the chat already on screen: nothing about it changes.
-            app.open_gateway_chat(chat.clone());
-            assert_eq!(app.chat.thinking.get(&(0, 0)).map(String::as_str), Some("pondering the first turn"),
-                "the open chat's thinking survives a rename");
-
-            let other = app.library.as_ref().unwrap().create_session(None, Some("Second")).unwrap();
-            app.open_gateway_chat(other);
-            assert!(app.chat.thinking.is_empty(), "another chat starts without the last one's thinking");
-        });
-    }
-}
+mod open_and_attach_tests;
 
 #[cfg(test)]
 mod kept_row_tests {

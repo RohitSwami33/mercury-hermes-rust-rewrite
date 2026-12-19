@@ -6,6 +6,7 @@
 //! working copy when anything fails and keeps a switched-off plugin off. A plugin the catalog
 //! withdraws is no longer offered or updated; an installed copy is reported, not removed.
 use super::{CatalogEntry, Installed, PluginSource, dir, installed, valid_name};
+use crate::profile_home::ProfileTarget;
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -190,7 +191,9 @@ pub fn status(root: &Path) -> Status {
     fs::read(status_path(root)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
-pub fn save_status(root: &Path, status: &Status) -> Result<()> {
+pub fn save_status(profile: &(impl ProfileTarget + ?Sized), status: &Status) -> Result<()> {
+    let write = profile.lock_for_write()?;
+    let root = write.root;
     fs::create_dir_all(dir(root))?;
     let staged = tempfile::NamedTempFile::new_in(dir(root))?;
     fs::write(staged.path(), serde_json::to_vec_pretty(status)?)?;
@@ -226,20 +229,20 @@ fn pending<'a, 'b>(list: &'a [Installed], catalog: &'b [Row]) -> impl Iterator<I
 /// routing the daily automatic run uses; callers that apply pins outside
 /// that run (the gateway's `update_all`) go through here instead of
 /// installing catalog entries directly.
-pub fn apply_pending_updates(root: &Path, catalog: &[Row]) -> Result<Vec<Outcome>> {
-    update_all(root, catalog, |root, entry, previous| {
-        super::install_checked(root, entry, Some(previous))
+pub fn apply_pending_updates(profile: &(impl ProfileTarget + ?Sized), catalog: &[Row]) -> Result<Vec<Outcome>> {
+    update_all(profile, catalog, |target, entry, previous| {
+        super::install_checked(target, entry, Some(previous))
     })
 }
 
 /// A failed update leaves its existing installation in place and allows the next one to run.
-fn update_all(
-    root: &Path,
+fn update_all<P: ProfileTarget + ?Sized>(
+    profile: &P,
     catalog: &[Row],
-    install: impl Fn(&Path, &CatalogEntry, &PluginSource) -> Result<Installed>,
+    install: impl Fn(&P, &CatalogEntry, &PluginSource) -> Result<Installed>,
 ) -> Result<Vec<Outcome>> {
-    let list = installed(root)?;
-    Ok(pending(&list, catalog).map(|(previous, entry)| match install(root, entry, previous) {
+    let list = installed(profile.lock_for_write()?.root)?;
+    Ok(pending(&list, catalog).map(|(previous, entry)| match install(profile, entry, previous) {
         Ok(record) => Outcome::Updated { name: entry.name.clone(), from: previous.commit.clone(), to: record.sha },
         Err(error) => Outcome::Failed { name: entry.name.clone(), error: format!("{error:#}") },
     }).collect())
@@ -294,47 +297,53 @@ fn refreshed(root: &Path, fetched: Result<Fetched>, status: &mut Status) -> Resu
     }
 }
 
-fn apply_catalog(root: &Path, fetched: Result<Fetched>) -> Result<Status> {
-    let previous = status(root);
+fn apply_catalog(profile: &(impl ProfileTarget + ?Sized), fetched: Result<Fetched>) -> Result<Status> {
+    let write = profile.lock_for_write()?;
+    let previous = status(write.root);
     let mut status = Status {
         checked_at: Some(chrono::Utc::now().timestamp()), etag: previous.etag, withdrawn: previous.withdrawn,
         ..Status::default()
     };
-    match refreshed(root, fetched, &mut status) {
+    let result = refreshed(write.root, fetched, &mut status);
+    // Installing pins may fetch packages. Never hold the registry across it.
+    drop(write);
+    match result {
         Ok(rows) => {
-            status.outcomes = apply_pending_updates(root, &rows)?;
-            let list = installed(root)?;
+            status.outcomes = apply_pending_updates(profile, &rows)?;
+            let list = installed(profile.lock_for_write()?.root)?;
             status.outcomes.extend(status.withdrawn.iter()
                 .filter(|gone| list.iter().any(|plugin| plugin.name == gone.name))
                 .map(|gone| Outcome::Withdrawn { name: gone.name.clone(), reason: gone.reason.clone() }));
         }
         Err(error) => status.catalog_error = Some(format!("{error:#}")),
     }
-    save_status(root, &status)?;
+    save_status(profile, &status)?;
     Ok(status)
 }
 
 /// Refresh the catalog and move installed plugins to its pins. Without a cached copy the whole
 /// catalog is fetched; otherwise an unchanged catalog costs one conditional request.
-pub async fn run(root: &Path) -> Result<Status> {
-    run_with_fetch(root, async |etag| fetch(etag.as_deref()).await).await
+pub async fn run(profile: impl ProfileTarget + Clone + Send + 'static) -> Result<Status> {
+    run_with_fetch(profile, async |etag| fetch(etag.as_deref()).await).await
 }
 
 async fn run_with_fetch(
-    root: &Path,
+    profile: impl ProfileTarget + Clone + Send + 'static,
     fetch_catalog: impl std::ops::AsyncFnOnce(Option<String>) -> Result<Fetched>,
 ) -> Result<Status> {
     // The desktop and gateway can refresh one profile concurrently. Hold the
     // lease from reading the validator through applying the corresponding pins.
-    let directory = dir(root);
-    let lock = tokio::task::spawn_blocking(move || {
+    let target = profile.clone();
+    let lock = tokio::task::spawn_blocking(move || -> Result<_> {
+        let write = target.lock_for_write()?;
+        let directory = dir(write.root);
         fs::create_dir_all(&directory)?;
-        fs::OpenOptions::new()
+        Ok(fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(directory.join("catalog-refresh.lock"))
+            .open(directory.join("catalog-refresh.lock"))?)
     })
     .await?
     .context("Could not open the plugin catalog refresh lock")?;
@@ -349,13 +358,16 @@ async fn run_with_fetch(
     }
 
     // Without a usable cache an unchanged answer would leave nothing to read, so fetch it whole.
-    let etag = if cached(root).is_some() { status(root).etag } else { None };
+    let target = profile.clone();
+    let etag = tokio::task::spawn_blocking(move || -> Result<_> {
+        let write = target.lock_for_write()?;
+        Ok(if cached(write.root).is_some() { status(write.root).etag } else { None })
+    }).await??;
     let fetched = fetch_catalog(etag).await;
-    let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
         // The lease stays with the writer if its caller cancels during installation.
         let _lock = lock;
-        apply_catalog(&root, fetched)
+        apply_catalog(&profile, fetched)
     })
     .await?
 }
@@ -556,6 +568,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refresh_checks_identity_before_starting_and_after_success_or_failure() {
+        use crate::plugins::profile_tests::NamedProfile;
+
+        for success in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let profile = NamedProfile::open(temp.path());
+            let home = temp.path().join("profiles/work");
+            let result = run_with_fetch(profile.clone(), async |_| {
+                profile.replace();
+                ensure!(success, "offline");
+                let entries = serde_json::json!([{"name":"notes","repo":"https://github.com/a/b","sha":sha('a')}]);
+                Ok(Fetched::Changed { body: live(entries, serde_json::json!([])), etag: None })
+            }).await;
+            assert!(format!("{:#}", result.unwrap_err()).contains("created again"));
+            assert!(!cache(&home).exists());
+            assert!(!status_path(&home).exists());
+
+            // The replacement has no plugin store. Even the refresh lease
+            // must be preceded by an identity check.
+            fs::remove_dir_all(dir(&home)).unwrap();
+            assert!(run(profile.clone()).await.is_err());
+            let result = run_with_fetch(profile, async |_| panic!("stale refresh fetched")).await;
+            assert!(result.is_err());
+            assert!(!dir(&home).exists());
+        }
+    }
+
+    #[tokio::test]
     async fn overlapping_catalog_refreshes_use_the_latest_validator() {
         use std::time::Duration;
         use tokio::sync::oneshot;
@@ -565,7 +605,7 @@ mod tests {
         let (started, first_is_fetching) = oneshot::channel();
         let (release, wait_for_release) = oneshot::channel();
         let first = tokio::spawn(async move {
-            run_with_fetch(&root, async move |etag| {
+            run_with_fetch(root, async move |etag| {
                 assert_eq!(etag, None);
                 started.send(()).unwrap();
                 wait_for_release.await.unwrap();
@@ -581,7 +621,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), first_is_fetching)
             .await.unwrap().unwrap();
 
-        let mut second = Box::pin(run_with_fetch(home.path(), async |etag| {
+        let mut second = Box::pin(run_with_fetch(home.path().to_owned(), async |etag| {
             assert_eq!(etag.as_deref(), Some("\"v1\""));
             let body = live(
                 serde_json::json!([{"name":"notes","repo":"https://github.com/a/b","sha":sha('b')}]),
@@ -697,7 +737,7 @@ mod tests {
         assert_eq!(catalog(home.path()), offered_here(), "the bundled catalog stands in");
 
         let body = live(serde_json::json!([{"name": "notes", "repo": "https://github.com/a/b", "sha": sha('a')}]), serde_json::json!([]));
-        let status = run_with_fetch(home.path(), async move |etag| {
+        let status = run_with_fetch(home.path().to_owned(), async move |etag| {
             assert_eq!(etag, None, "an unusable cache never asks for an unchanged answer");
             Ok(Fetched::Changed { body, etag: Some("\"new\"".into()) })
         }).await.unwrap();

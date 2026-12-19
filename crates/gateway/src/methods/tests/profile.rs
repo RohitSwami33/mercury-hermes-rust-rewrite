@@ -1,5 +1,7 @@
 use super::*;
 
+mod notes;
+
 #[tokio::test]
 async fn profile_project_and_usage_responses_match_the_stored_state() {
     let dir = tempfile::tempdir().unwrap();
@@ -116,7 +118,7 @@ async fn verification_status_reports_recorded_evidence_and_stale_edits() {
 
     // A recorded edit after that run makes the evidence stale.
     let edits = json!({"checkpoints_enabled":true});
-    ProfileSettings::update(&profile, edits.as_object().unwrap()).unwrap();
+    ProfileSettings::update(&shared.library, edits.as_object().unwrap()).unwrap();
     let edited = folder.join("src.rs");
     let later = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let index = json!({"records":[{
@@ -773,8 +775,8 @@ async fn tools_show_lists_registered_tools_with_their_settings_state() {
     let local = peer(true);
     let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
     let shown = call("tools.show", json!({})).await.unwrap();
-    assert_eq!(shown["total"], 13);
-    for advertised in ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment"] {
+    assert_eq!(shown["total"], 14);
+    for advertised in ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment", "patch"] {
         assert!(shown["sections"].as_array().unwrap().iter()
             .flat_map(|s| s["tools"].as_array().into_iter().flatten())
             .any(|t| t["name"] == advertised), "{advertised} missing from tools.show listing");
@@ -825,6 +827,14 @@ async fn tools_configure_persists_toolset_changes_tools_show_reflects() {
     let file = listed["toolsets"].as_array().unwrap().iter().find(|ts| ts["name"] == "file").unwrap();
     assert_eq!(file["enabled"], false);
 
+    let patch = call("tools.show", json!({"name":"patch"})).await.unwrap();
+    assert_eq!(patch["sections"][0]["name"], "file");
+    assert_eq!(patch["sections"][0]["tools"][0]["enabled"], false);
+    let patch = call("tools.configure", json!({"action":"enable","names":["patch"]})).await.unwrap();
+    assert_eq!(patch["changed"], json!(["patch"]));
+    assert!(ProfileSettings::load(shared.library.root()).unwrap().file_tools);
+    call("tools.configure", json!({"action":"disable","names":["patch"]})).await.unwrap();
+
     // Enabling by tool name re-enables its toolset.
     let configured = call("tools.configure", json!({"action":"enable","names":["read_file"]})).await.unwrap();
     assert_eq!(configured["changed"], json!(["read_file"]));
@@ -869,7 +879,7 @@ async fn streamed_snapshot_and_replay_cover_every_delta_once() {
     let session = shared.session(&id).await.unwrap();
     let client = peer(true);
     let mut stream = TurnStream {
-        first_tool_feedback: None, unattended: false, approval_context: None, id: "turn".into(),
+        first_tool_feedback: None, unattended: false, silence_eligible: false, hold: crate::reply_hold::ReplyHold::for_turn(false), approval_context: None, id: "turn".into(),
         actor: EffectActor::operator(None), workspace: None,
         segment: 0, offset: 0, sealed: Default::default(), tools: Default::default(), results: Default::default(),
     };
@@ -1530,5 +1540,27 @@ async fn projects_create_blank_primary_path_falls_back_to_first_folder() {
             .is_err()
     );
     assert_eq!(shared.library.projects().unwrap().len(), 1);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mobile_token_can_read_project_tree_but_cannot_change_profile_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), Config::from_env())).await.unwrap();
+    let mut principal = crate::permissions::Principal::full(gateway.shared.profile_id.clone(), "owner".into());
+    principal.stock_profile_ticket = true;
+    let mobile = Peer { canonical: false, provider_admin: true, principal: Some(principal), ..peer(false) };
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &mobile).await;
+    let session = gateway.shared.library.create_session(None, Some("Mobile fixture")).unwrap();
+    assert_eq!(call("session.most_recent", json!({})).await.unwrap()["session_id"], session.id);
+    let tree = call("projects.tree", json!({})).await.unwrap();
+    assert!(tree["projects"].is_array());
+    for method in ["plugins.manage", "cron.manage"] {
+        assert!(call(method, json!({"action":"list"})).await.is_ok(), "{method}");
+        assert!(call(method, json!({"action":"remove"})).await.is_err());
+    }
+    assert!(call("projects.create", json!({"name":"No"})).await.is_err());
+    let restricted = Peer { canonical:false, ..peer(false) };
+    assert!(gateway.shared.dispatch("projects.tree", &json!({}), &restricted).await.is_err());
     gateway.shutdown().await.unwrap();
 }

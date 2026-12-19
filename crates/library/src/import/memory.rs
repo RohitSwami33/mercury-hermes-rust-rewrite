@@ -17,6 +17,7 @@ const TEXT_LIMIT: u64 = 8 * 1024 * 1024;
 /// Return only fixed portable names. Even the names of provider-owned files
 /// can contain private data, so report their presence as a single category.
 pub(super) fn profile_files(root: &Path) -> Result<(Vec<&'static str>, bool)> {
+    check_root(root)?;
     let mut files = Vec::new();
     if metadata(&root.join(PERSONA))?.is_some() {
         files.push(PERSONA);
@@ -47,7 +48,13 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
+fn check_root(root: &Path) -> Result<()> {
+    ensure!(fs::metadata(root)?.is_dir(), "Select a profile directory");
+    Ok(())
+}
+
 pub(super) fn config_bytes(root: &Path) -> Result<Option<Vec<u8>>> {
+    check_root(root)?;
     if metadata(&root.join("config.yaml"))?.is_none() {
         return Ok(None);
     }
@@ -213,7 +220,7 @@ pub(super) fn copy_reviewed(
         _ => anyhow::bail!("The preview holds an unsupported profile file"),
     };
     let bytes = reviewed_bytes(root, name, preview)?;
-    let _guard = library.lock_profile_mutations()?;
+    let _guard = library.lock_profiles()?;
     let home = library.root();
     Library::refuse_incomplete_deletion(home)?;
     mercury_engine::profile_home::ensure_live(home, library.identity())?;

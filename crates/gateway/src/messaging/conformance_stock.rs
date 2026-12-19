@@ -1031,3 +1031,100 @@ async fn a_muted_chat_drops_messages_until_mute_is_sent_again_or_it_expires() {
     assert_eq!(reply(&driver.sent().await.attempt), "answer later");
     gateway.shutdown().await.unwrap();
 }
+
+// The model's approval request: `get_current_time({})` fenced takes 28 units.
+const CARD_COMMAND: &str = "get_current_time({})";
+const CARD_WHOLE: usize = 28;
+
+fn approval_policy() -> AccessPolicy {
+    let mut policy = policy();
+    policy.direct_tools = true;
+    policy.scope.direct.turn.approval = Some(ApprovalPolicy::Manual);
+    policy.scope.direct.turn.approval_reuse = Some(ApprovalReuse::Persistent);
+    policy
+}
+
+async fn start_card_turn(
+    model: &Model, root: &Path, account: &str, limit: usize,
+) -> (Driver, RunningGateway) {
+    let mut driver = Driver::new(Transport::Push, account, true);
+    driver.fixture.capabilities.prompt_text.limit = limit;
+    let gateway = model.gateway(root, vec![driver.config(approval_policy())]).await;
+    driver.ready().await;
+    driver.push(dm("first", "one", "approval")).await;
+    (driver, gateway)
+}
+
+fn approval_card(attempt: &SendAttempt) -> (&str, bool, bool, bool) {
+    let DeliveryBody::Prompt {
+        prompt: Prompt::Approval { text, allow_session, allow_persistent, deny_only },
+        ..
+    } = &attempt.payload.body
+    else {
+        panic!("not an approval card")
+    };
+    (text, *allow_session, *allow_persistent, *deny_only)
+}
+
+async fn answer_card(
+    driver: &Driver, gateway: &RunningGateway, id: &str, action: &str, response: Response, outcome: &str,
+) {
+    driver
+        .push(control(id, "one", Control::Respond { action_id: action.into(), response }))
+        .await;
+    applied(gateway, id, outcome).await;
+}
+
+#[tokio::test]
+async fn a_command_that_fits_the_card_is_shown_whole_and_approved() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let (driver, gateway) = start_card_turn(&model, root.path(), "approval-whole", CARD_WHOLE).await;
+    let card = driver.sent().await;
+    let action = prompt_id(&card.attempt).to_owned();
+    assert_eq!(approval_card(&card.attempt), (format!("```\n{CARD_COMMAND}\n```").as_str(), true, true, false));
+    card.finish(confirmed("card"));
+    answer_card(&driver, &gateway, "approve", &action, Response::ApprovePersistently, "applied").await;
+    driver.sent().await.finish(confirmed("reply"));
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_shortened_card_follows_the_whole_command_and_can_then_be_approved() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let (driver, gateway) = start_card_turn(&model, root.path(), "approval-above", CARD_WHOLE - 1).await;
+    let command = driver.sent().await;
+    assert_eq!(reply(&command.attempt), format!("```\n{CARD_COMMAND}\n```"));
+    command.finish(confirmed("command"));
+    let card = driver.sent().await;
+    let action = prompt_id(&card.attempt).to_owned();
+    let (text, allow_session, allow_persistent, deny_only) = approval_card(&card.attempt);
+    assert!(text.ends_with("the full command (20 characters) is in the message above."));
+    assert_eq!((allow_session, allow_persistent, deny_only), (true, true, false));
+    card.finish(confirmed("card"));
+    answer_card(&driver, &gateway, "approve", &action, Response::ApproveForSession, "applied").await;
+    driver.sent().await.finish(confirmed("reply"));
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_card_whose_command_was_not_delivered_whole_can_only_be_denied() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let (driver, gateway) = start_card_turn(&model, root.path(), "approval-denied", CARD_WHOLE - 1).await;
+    let command = driver.sent().await;
+    assert!(matches!(command.attempt.payload.body, DeliveryBody::Reply(_)));
+    command.finish(DeliveryResult::Rejected);
+    let card = driver.sent().await;
+    let action = prompt_id(&card.attempt).to_owned();
+    let (text, allow_session, allow_persistent, deny_only) = approval_card(&card.attempt);
+    assert!(text.ends_with("so only Deny is offered. Review it in the CLI or Desktop app."));
+    assert_eq!((allow_session, allow_persistent, deny_only), (false, false, true));
+    card.finish(confirmed("card"));
+    answer_card(&driver, &gateway, "approve", &action, Response::Approve, "forbidden").await;
+    answer_card(&driver, &gateway, "session", &action, Response::ApproveForSession, "forbidden").await;
+    answer_card(&driver, &gateway, "deny", &action, Response::Deny, "applied").await;
+    driver.sent().await.finish(confirmed("reply"));
+    gateway.shutdown().await.unwrap();
+}

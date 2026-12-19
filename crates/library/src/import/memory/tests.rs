@@ -334,7 +334,10 @@ fn a_failed_file_inspection_is_distinct_from_an_absent_file() -> Result<()> {
     assert!(config_bytes(dir.path())?.is_none());
     assert_eq!(profile_files(dir.path())?, (vec![], false));
     fs::write(&ordinary, "data")?;
-    assert!(metadata(&ordinary.join("child")).is_err());
+    let invalid = Path::new("invalid\0path");
+    assert!(metadata(invalid).is_err());
+    assert!(profile_files(invalid).is_err());
+    assert!(config_bytes(invalid).is_err());
     assert!(profile_files(&ordinary).is_err());
     assert!(config_bytes(&ordinary).is_err());
     assert!(config_bytes(dir.path())?.is_none());

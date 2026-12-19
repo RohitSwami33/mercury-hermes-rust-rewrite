@@ -1,3 +1,5 @@
+#[path = "cli_admin/notes.rs"]
+mod notes;
 mod support;
 
 use axum::{Router, http::header, routing::post};

@@ -5,6 +5,8 @@
 //! WebSockets, concurrent request IDs/deadlines, request cancellation, heartbeat,
 //! open-request redelivery and per-session history barriers. No UI is invented.
 
+pub mod bot_delivery;
+
 use crate::replay::{BarrierState, REPLAY_REQUEST_TIMEOUT_MS, ReplayAction, ReplayMachine};
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::pem::PemObject;
@@ -1055,6 +1057,83 @@ mod tests {
         });
         client.inner.set_state(ConnectionState::Open);
         (client, rx)
+    }
+
+    fn delivery(deadline_ms: i64) -> bot_delivery::PendingBotTurn {
+        bot_delivery::PendingBotTurn::new("target", "session", 7, crate::PeerIdentity {
+            agent: "worker".into(), tenant: "team".into(), actor: "sender".into(), context_id: "room".into(),
+        }, "question", deadline_ms).unwrap()
+    }
+
+    #[tokio::test]
+    async fn bot_delivery_never_pushes_to_an_unsupported_peer_or_replays_an_unknown_effect() {
+        let mut turn = delivery(chrono::Utc::now().timestamp_millis() + 30_000);
+        for case in ["wrong-profile", "no-lookup", "no-submit", "wrong-room", "unknown", "missing", "changed"] {
+            let (mut client, mut wire) = synthetic_connection();
+            let inner = client.inner.clone();
+            let request_id = turn.request_id().to_owned();
+            let response = tokio::spawn(async move {
+                while let Some(request) = wire.recv().await {
+                    let mut reply = json!({"id":request["id"]});
+                    reply["result"] = match request["method"].as_str().unwrap() {
+                        "runtime.describe" => json!({"profile_id":if case == "wrong-profile" { "other" } else { "target" }}),
+                        "rpc.discover" => match case {
+                            "no-lookup" => json!({"methods":["peer.submit"]}),
+                            "no-submit" => json!({"methods":["peer.result"]}),
+                            _ => json!({"methods":["peer.result","peer.submit"]}),
+                        },
+                        "peer.result" if case == "missing" => {
+                            reply["error"] = json!({"code":4004,"data":{"reason":"not_found"}});
+                            Value::Null
+                        }
+                        "peer.result" => json!({
+                            "ref":{"profile_id":"target","session_id":"session"},
+                            "request_id":request_id, "route_generation":7, "status":"unknown",
+                            "admission_id":if case == "changed" {"second"} else {"first"},
+                            "peer":{"tenant":"team","actor":"sender","agent":"worker",
+                                "context_id":if case == "wrong-room" {"other"} else {"room"}},
+                        }),
+                        unexpected => panic!("unexpected request {unexpected} for {case}"),
+                    };
+                    let end = match case {
+                        "wrong-profile" => true,
+                        "no-lookup" | "no-submit" => request["method"] == "rpc.discover",
+                        _ => request["method"] == "peer.result",
+                    };
+                    inner.frame(1, reply);
+                    if end { return wire; }
+                }
+                panic!("lost connection");
+            });
+            let cancel = CancellationToken::new();
+            let result = tokio::time::timeout(Duration::from_secs(2),
+                turn.deliver(&mut client, "question", &cancel)).await.unwrap();
+            if case == "unknown" {
+                assert_eq!(result.unwrap()["status"], "unknown");
+            } else {
+                assert!(result.is_err(), "{case}");
+            }
+            assert!(response.await.unwrap().try_recv().is_err(), "{case} must not send another request");
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_delivery_keeps_the_original_deadline_and_cancels_without_sending() {
+        let (mut client, mut wire) = synthetic_connection();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut turn = delivery(now + 30_000);
+        assert!(matches!(turn.deliver(&mut client, "question", &cancel).await, Err(ClientError::Cancelled)));
+        let saved = serde_json::to_value(delivery(now - 1)).unwrap();
+        let mut expired: bot_delivery::PendingBotTurn = serde_json::from_value(saved).unwrap();
+        let live = CancellationToken::new();
+        assert!(matches!(expired.deliver(&mut client, "question", &live).await, Err(ClientError::Timeout)));
+        assert!(wire.try_recv().is_err());
+        let mut short = delivery(chrono::Utc::now().timestamp_millis() + 100);
+        let result = timeout(Duration::from_secs(2), short.deliver(&mut client, "question", &live)).await.unwrap();
+        assert!(matches!(result, Err(ClientError::Timeout)));
+        assert!(lock(&client.inner.pending).is_empty());
     }
 
     #[test]

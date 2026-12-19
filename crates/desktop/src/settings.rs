@@ -482,58 +482,113 @@ fn api_keys(app: &Mercury) -> Element<'_, Message> {
     settings_content(content.into())
 }
 
-fn endpoint_heading(kind: mercury_engine::ProviderKind) -> &'static str {
+/// What is specific to a vendor's endpoint, shown beside the form only while that vendor's
+/// endpoint is the one being edited. A plain custom endpoint has no such note.
+fn endpoint_note(kind: mercury_engine::ProviderKind) -> Option<&'static str> {
     if kind == mercury_engine::ProviderKind::CliProxyApi {
-        tr("CLIProxyAPI endpoint")
+        Some(tr("Enter the proxy URL and its client API key, then discover its models."))
     } else if kind == mercury_engine::ProviderKind::OpenCodeGo {
-        tr("OpenCode Go endpoint")
+        Some(tr("OpenCode Go uses Bearer auth and a stable session header. Paste your key, then discover models."))
     } else if kind.is_commandcode() {
-        tr("Command Code endpoint")
+        Some(tr("Paste your Command Code API key, then discover models. Zero Data Retention is on by default; billing is in Command Code Studio."))
     } else {
-        tr("Local / custom endpoint")
+        None
     }
 }
 
-fn endpoint_description(kind: mercury_engine::ProviderKind) -> &'static str {
-    if kind == mercury_engine::ProviderKind::CliProxyApi {
-        tr("Enter the proxy URL and its client API key, then discover its models.")
-    } else if kind == mercury_engine::ProviderKind::OpenCodeGo {
-        tr("OpenCode Go uses Bearer auth and a stable session header. Paste your key, then discover models.")
-    } else if kind.is_commandcode() {
-        tr("Paste your Command Code API key, then discover models. Zero Data Retention is on by default; billing is in Command Code Studio.")
-    } else {
-        tr("Point Mercury at an OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama) or a native Anthropic Messages endpoint.")
+/// Whether an endpoint at this address is normally used without a key: a server on this computer
+/// or on the local network. A vendor's endpoint and any other host expect one.
+fn key_is_optional(config: &mercury_engine::Config) -> bool {
+    use url::Host;
+    if config.kind != mercury_engine::ProviderKind::Auto {
+        return false;
+    }
+    let Ok(address) = url::Url::parse(config.base_url.trim()) else { return false };
+    match address.host() {
+        // A name without a dot, `localhost` included, is a machine on this network.
+        Some(Host::Domain(name)) => name.ends_with(".localhost") || name.ends_with(".local") || !name.contains('.'),
+        Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        None => false,
     }
 }
 
+/// What to type as the address. A vendor's endpoint comes with its own.
+fn address_hint(kind: mercury_engine::ProviderKind) -> Option<&'static str> {
+    (kind == mercury_engine::ProviderKind::Auto)
+        .then(|| tr("The address the API is served from. Most servers expect it to end in /v1."))
+}
+
+/// The warning under an empty key for a plain endpoint that is not a local server.
+fn missing_key_hint(config: &mercury_engine::Config) -> Option<&'static str> {
+    (config.kind == mercury_engine::ProviderKind::Auto && !key_is_optional(config) && config.api_key.trim().is_empty())
+        .then(|| tr("Hosted endpoints reject requests without a key. Leave this empty only if your server accepts them."))
+}
+
+/// What testing the address in the form found, once it has answered.
+fn connection_result(listed: Option<usize>) -> Option<String> {
+    Some(match listed? {
+        0 => tr("Connected, but this endpoint lists no models. Type the model ID it serves.").to_owned(),
+        count => crate::tr_format!(
+            "Connected. This endpoint lists {} models: choose one, then save.",
+            "已连接。此端点列出了 {} 个模型：请选择一个，然后保存。",
+            "已連線。此端點列出了 {} 個模型：請選擇一個，然後儲存。",
+            count
+        ),
+    })
+}
+
+/// The form and its buttons hold still while a turn is running.
 fn endpoint_inputs_editable(running: bool) -> bool { !running }
+
+/// One connection test at a time, and none while a turn is running.
+fn connection_testable(running: bool, loading: bool) -> bool { !running && !loading }
 
 fn endpoints(app: &Mercury) -> Element<'_, Message> {
     use super::models::{Action,Preset};
     let p=ui::palette(app.dark);
+    let optional_key=key_is_optional(&app.config);
     let mut endpoint=text_input("https://example.com/v1",&app.config.base_url).id(PROVIDER_BASE_URL_INPUT).padding(9).size(13);
-    let mut model=text_input(tr("Model ID"),&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
-    let mut key=text_input(tr("API key (optional)"),&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
+    let mut model=text_input(tr("Model ID, or choose one after testing"),&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
+    let mut key=text_input(if optional_key {tr("API key (optional for a local server)")} else {tr("API key")},&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
     let mut name=text_input(tr("Endpoint name"),&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
-    if endpoint_inputs_editable(app.running) {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
-    let heading = endpoint_heading(app.config.kind);
-    let description = endpoint_description(app.config.kind);
-    let mut content=column![section_heading("globe",heading,app.dark),
-        text(description).size(12).color(p.muted),
+    let editable=endpoint_inputs_editable(app.running);
+    if editable {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
+    let preset=|preset:Preset,label:&'static str| button(text(label).size(12)).on_press_maybe(editable.then_some(Message::Models(Action::Preset(preset)))).padding([6,10]).style(button::secondary);
+    let mut content=column![section_heading("globe",tr("Custom endpoints"),app.dark),
+        text(tr("Connect Mercury to an OpenAI-compatible server, a native Anthropic Messages endpoint or a CLIProxyAPI proxy. Choose a saved endpoint to edit it, or add one.")).size(12).color(p.muted),
         super::models::endpoint_rows(app),
+        text(tr("Add an endpoint")).size(12),
         row![
-            button(text(tr("Add local endpoint")).size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(Preset::Local)))).padding([6,10]).style(button::secondary),
-            button(text(tr("Add CLIProxyAPI endpoint")).size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(Preset::CliProxyApi)))).padding([6,10]).style(button::secondary),
-        ].spacing(8),
-        Space::new().height(8),text(tr("Name")).size(12),name,text(tr("Base URL")).size(12),endpoint,text(tr("Model")).size(12),model,text(tr("API key")).size(12),key,
-        row![button(text(tr("Discover models")).size(12)).on_press_maybe((!app.running && !app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7,10]).style(button::secondary),
-            button(text(tr("Choose model")).size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
-            button(text(tr("Save")).size(13)).on_press_maybe((!app.running).then_some(Message::Models(Action::SaveEndpoint))).padding([7,14])].spacing(8),
+            preset(Preset::Custom,tr("Empty form")),
+            preset(Preset::Ollama,Preset::Ollama.name()),
+            preset(Preset::LmStudio,Preset::LmStudio.name()),
+            preset(Preset::LlamaCpp,Preset::LlamaCpp.name()),
+            preset(Preset::Vllm,Preset::Vllm.name()),
+            preset(Preset::CliProxyApi,Preset::CliProxyApi.name()),
+        ].spacing(8).wrap(),
+        Space::new().height(8),
+        text(if app.models.selected_endpoint.is_some() {tr("Edit endpoint")} else {tr("New endpoint")}).size(14).font(semibold()),
     ].spacing(12);
+    if let Some(note)=endpoint_note(app.config.kind) {content=content.push(text(note).size(12).color(p.muted));}
+    content=content.push(text(tr("Name")).size(12)).push(name).push(text(tr("Base URL")).size(12)).push(endpoint);
+    if let Some(hint)=address_hint(app.config.kind) {content=content.push(text(hint).size(12).color(p.muted));}
+    content=content.push(text(tr("API key")).size(12)).push(key);
+    if let Some(hint)=missing_key_hint(&app.config) {content=content.push(text(hint).size(12).color(p.muted));}
+    content=content.push(text(tr("Model")).size(12)).push(model)
+        .push(row![button(text(tr("Test connection")).size(12)).on_press_maybe(connection_testable(app.running,app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7,10]).style(button::secondary),
+            button(text(tr("Choose model")).size(12)).on_press_maybe(editable.then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
+            button(text(tr("Save")).size(13)).on_press_maybe(editable.then_some(Message::Models(Action::SaveEndpoint))).padding([7,14])].spacing(8));
+    if app.models.loading {
+        content=content.push(text(tr("Testing the connection…")).size(12).color(p.muted));
+    } else if let Some(error)=&app.models.error {
+        content=content.push(text(error).size(12).color(p.muted));
+    } else if let Some(result)=connection_result(app.models.listed_models(&app.config)) {
+        content=content.push(text(result).size(12).color(p.muted));
+    }
     if app.config.kind == mercury_engine::ProviderKind::CliProxyApi {
         content = content.push(super::models::cliproxyapi::view(app));
     }
-    if let Some(error)=&app.models.error {content=content.push(text(error).size(12).color(p.muted));}
     settings_content(content.into())
 }
 
@@ -799,18 +854,56 @@ mod endpoint_text_tests {
     fn endpoint_inputs_are_editable_only_when_no_turn_is_running() {
         assert!(endpoint_inputs_editable(false));
         assert!(!endpoint_inputs_editable(true));
+        for (running, loading, testable) in [(false, false, true), (true, false, false), (false, true, false), (true, true, false)] {
+            assert_eq!(connection_testable(running, loading), testable, "running {running}, loading {loading}");
+        }
     }
 
     #[test]
-    fn endpoint_headings_and_descriptions_name_each_provider() {
+    fn only_a_vendors_endpoint_carries_that_vendors_note() {
         use mercury_engine::ProviderKind;
-        assert_eq!(endpoint_heading(ProviderKind::CliProxyApi), "CLIProxyAPI endpoint");
-        assert_eq!(endpoint_heading(ProviderKind::OpenCodeGo), "OpenCode Go endpoint");
-        assert_eq!(endpoint_heading(ProviderKind::CommandCode), "Command Code endpoint");
-        assert_eq!(endpoint_heading(ProviderKind::Auto), "Local / custom endpoint");
-        assert_eq!(endpoint_description(ProviderKind::CliProxyApi), "Enter the proxy URL and its client API key, then discover its models.");
-        assert!(endpoint_description(ProviderKind::OpenCodeGo).contains("Bearer auth"));
-        assert!(endpoint_description(ProviderKind::CommandCode).contains("Zero Data Retention"));
-        assert!(endpoint_description(ProviderKind::Auto).contains("OpenAI-compatible endpoint"));
+        assert_eq!(endpoint_note(ProviderKind::CliProxyApi), Some("Enter the proxy URL and its client API key, then discover its models."));
+        assert!(endpoint_note(ProviderKind::OpenCodeGo).unwrap().contains("Bearer auth"));
+        assert!(endpoint_note(ProviderKind::CommandCode).unwrap().contains("Zero Data Retention"));
+        assert_eq!(endpoint_note(ProviderKind::Auto), None, "a custom endpoint is not described as a vendor's");
+    }
+
+    #[test]
+    fn a_key_is_optional_only_for_a_plain_endpoint_on_this_computer_or_network() {
+        use mercury_engine::{Config, ProviderKind};
+        let at = |kind, base: &str| Config { kind, base_url: base.into(), ..Default::default() };
+        for local in ["http://localhost:11434/v1", "http://127.0.0.1:8317/", "http://[::1]:8080/v1", "http://192.168.1.20:8000/v1", "http://10.0.0.5/v1", "http://workstation:1234/v1", "http://nas.local/v1", " http://localhost:1234/v1 ", "http://app.localhost/v1", "http://169.254.10.2/v1", "http://[fd00::1]:8080/v1", "http://[fe80::1]:8080/v1"] {
+            assert!(key_is_optional(&at(ProviderKind::Auto, local)), "{local}");
+        }
+        for hosted in ["https://api.deepseek.com/v1", "https://llm.example.com/v1", "http://8.8.8.8/v1", "http://[2001:4860:4860::8888]/v1", "", "not a url", "localhost:11434"] {
+            assert!(!key_is_optional(&at(ProviderKind::Auto, hosted)), "{hosted}");
+        }
+        // A vendor's route decides for itself, wherever it is served from.
+        for kind in [ProviderKind::CliProxyApi, ProviderKind::OpenCodeGo, ProviderKind::CommandCode] {
+            assert!(!key_is_optional(&at(kind, "http://127.0.0.1:8317/")), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_form_explains_the_address_and_a_missing_key_only_for_a_plain_endpoint() {
+        use mercury_engine::{Config, ProviderKind};
+        assert!(address_hint(ProviderKind::Auto).unwrap().contains("/v1"));
+        let at = |kind, base: &str, key: &str| Config { kind, base_url: base.into(), api_key: key.into(), ..Default::default() };
+        let hosted = "https://llm.example.com/v1";
+        assert!(missing_key_hint(&at(ProviderKind::Auto, hosted, "")).unwrap().contains("reject requests without a key"));
+        assert!(missing_key_hint(&at(ProviderKind::Auto, hosted, "  ")).is_some(), "spaces are not a key");
+        assert_eq!(missing_key_hint(&at(ProviderKind::Auto, hosted, "sk-fixture")), None);
+        assert_eq!(missing_key_hint(&at(ProviderKind::Auto, "http://localhost:11434/v1", "")), None, "a local server needs none");
+        for kind in [ProviderKind::CliProxyApi, ProviderKind::OpenCodeGo, ProviderKind::CommandCode] {
+            assert_eq!(address_hint(kind), None, "{kind:?}");
+            assert_eq!(missing_key_hint(&at(kind, hosted, "")), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_tested_connection_says_what_the_endpoint_listed() {
+        assert_eq!(connection_result(None), None, "nothing is claimed before the address answers");
+        assert!(connection_result(Some(0)).unwrap().contains("lists no models"));
+        assert_eq!(connection_result(Some(12)).unwrap(), "Connected. This endpoint lists 12 models: choose one, then save.");
     }
 }
