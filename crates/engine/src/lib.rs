@@ -40,6 +40,7 @@ mod plugin_hooks;
 pub mod connector;
 pub mod mcp_store;
 pub mod skill_catalog;
+mod skill_description;
 pub mod managed_skills;
 mod managed_skill_tool;
 mod skill_page;
@@ -265,11 +266,17 @@ impl Session {
     /// launches) to a new workspace root. History, memory and checkpoint
     /// stores are unaffected, so an idle session keeps its conversation.
     pub fn set_workspace_root(&mut self, workspace: &Path) -> Result<()> {
-        self.tools.set_workspace_root(workspace)?;
+        self.adopt_workspace(&tools::Context::new(workspace)?);
+        Ok(())
+    }
+
+    /// Publish a pre-opened workspace to this session without another fallible
+    /// filesystem lookup. The gateway can switch a chat and its members together.
+    pub fn adopt_workspace(&mut self, opened: &tools::Context) {
+        self.tools.adopt_workspace(opened);
         if let Some(registry) = self.processes.as_mut() {
             registry.set_cwd(self.tools.workspace_root());
         }
-        Ok(())
     }
     fn delegates(&self) -> bool {
         self.input == SessionInput::Native
@@ -850,6 +857,7 @@ impl Session {
             }
         }
         let interactive_native = input == SessionInput::Native && !self.child && !self.scheduled && !controls.unattended;
+        self.resume_children(interactive_native, &provider, controls, runtime.as_ref(), cancel, events);
         #[cfg(feature = "warlock")]
         let warlock = native_warlock::Turn::open(
             &mut self.warlock, &self.tools, &self.profile_root, &self.settings,
@@ -1006,6 +1014,9 @@ impl Session {
         #[cfg(feature = "warlock")]
         let snapshot = native_warlock::refresh_catalog(snapshot, &live, &provider.failed_credentials());
         let snapshot = refresh_pinned_terminal(snapshot, &live);
+        let snapshot = prompt_snapshot::refresh_skill_access(
+            snapshot, &live, memory_spec.as_ref(), &provider.failed_credentials(),
+        );
         let system = snapshot.with_plugin_prompt(&snapshot.system);
         let advertised = &snapshot.tools;
         let mut pending = Vec::new();
@@ -1495,22 +1506,9 @@ impl Session {
                     // still take back without compressing on the next request.
                     let used = context::conversation_size(&self.history, advertised)
                         .saturating_add(system.len().div_ceil(4));
-                    let parent = subagents::Parent {
-                        config: provider.turn_config(),
-                        options: provider.options().clone(),
-                        wire: active_provider_route(&provider).wire,
-                        profile: self.profile_root.clone(),
-                        workspace: self.tools.workspace_root().to_owned(),
-                        native_enrolled: self.native_enrolled,
-                        processes: self.processes.as_ref().map(processes::Registry::terminals),
-                        runtime: runtime.as_ref().expect("tool execution has a plugin runtime").clone(),
-                        controls: self.delegation.clone(),
-                        writer: self.writer(),
-                        settings: self.settings.clone(),
-                        grant: self.delegation_grant.clone(),
-                        unattended: controls.unattended || self.scheduled,
-                        headroom_tokens: context::headroom(&provider, used),
-                    };
+                    let parent = self.delegating_parent(&provider, controls,
+                        runtime.as_ref().expect("tool execution has a plugin runtime"),
+                        context::headroom(&provider, used));
                     let value = subagents::delegate(args, parent, events.clone(), cancel.clone()).await;
                     (true, value.to_string())
                 } else if call.name == "message_agent" {
@@ -1831,30 +1829,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     Ok((true, value))
 }
 
-/// Combine bounded workspace discovery, the existing catalog, and profile-owned
-/// managed skills at the one service boundary used by every engine caller.
-fn merge_skills(profile: &Path, name: &str, args: &Value, local: Result<Value>) -> Result<Value> {
-    if name == "skill_view" && args["name"].as_str().is_some_and(|id| id.starts_with("managed:")) {
-        return managed_skill_tool::read(profile, args);
-    }
-    let value = match skill_catalog::merge(profile, name, args, local) {
-        // Models often name an approved skill without its `managed:` prefix.
-        Err(error) if name == "skill_view" && error.is::<tools::WorkspaceSkillNotFound>() => {
-            return managed_skill_tool::read_by_name(profile, args).unwrap_or(Err(error));
-        }
-        value => value?,
-    };
-    let mut value = managed_skill_tool::merge(profile, name, args, value)?;
-    if name == "skills_list" && let Some(rows) = value["skills"].as_array_mut() {
-        let limit = managed_skills::description_limit(profile);
-        for row in rows {
-            if let Some(description) = row["description"].as_str() {
-                row["description"] = managed_skills::clip_description(description, limit).into();
-            }
-        }
-    }
-    Ok(value)
-}
+use skill_catalog::merge_skills;
 
 /// Record the original native read once the fitted, transformed page carries content.
 fn record_delivered_skill_page(

@@ -111,21 +111,22 @@ mod tests {
 
     #[test]
     fn pages_join_without_losing_or_duplicating_a_line() {
+        let profile = tempfile::tempdir().unwrap();
         let mut document = Document::default();
         assert_eq!(document.push(&page("a\nb", 1, 2, 4, Some(3))).unwrap(), Some(3));
         assert_eq!(document.push(&page("c\nd", 3, 2, 4, None)).unwrap(), None);
-        assert_eq!(document.record(Path::new(".")).unwrap(), "a\nb\nc\nd");
+        assert_eq!(document.record(profile.path()).unwrap(), "a\nb\nc\nd");
         let mut numbered = Document::default();
         numbered.push(&page("1|a\n2|b\n", 1, 2, 3, Some(3))).unwrap();
         numbered.push(&page("3|c\n", 3, 1, 3, None)).unwrap();
         let mut boundary = Document::default();
         boundary.push(&page("a\n", 1, 2, 3, Some(3))).unwrap();
         boundary.push(&page("b", 3, 1, 3, None)).unwrap();
-        assert_eq!(boundary.record(Path::new(".")).unwrap(), "a\n\nb");
-        assert_eq!(numbered.record(Path::new(".")).unwrap(), "1|a\n2|b\n3|c\n");
+        assert_eq!(boundary.record(profile.path()).unwrap(), "a\n\nb");
+        assert_eq!(numbered.record(profile.path()).unwrap(), "1|a\n2|b\n3|c\n");
         let mut empty = Document::default();
         assert_eq!(empty.push(&page("", 1, 0, 0, None)).unwrap(), None);
-        assert_eq!(empty.record(Path::new(".")).unwrap(), "");
+        assert_eq!(empty.record(profile.path()).unwrap(), "");
     }
 
     #[test]

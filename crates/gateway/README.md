@@ -76,7 +76,26 @@ mercury-gateway gateway chat --data-dir "$home" --profile research --title 'Cloc
 mercury-gateway gateway chat --data-dir "$home" --profile research --session "$sid" --resume --after "$seq" --epoch "$epoch"
 ```
 
-Chat writes one JSON record per line. Save the `session_id` and the last `seq` and `replay_epoch` you received. Closing the terminal disconnects the viewer; it does not cancel the turn. `--resume` never resubmits the prompt. With a valid cursor it prints missed events without repeating the transcript. Omit the cursor for the current transcript; if the owner can no longer replay a cursor, the client recovers from a full snapshot. Sending a follow-up or answering an approval does not print old messages again. To answer a pending approval, use its prompt ID and execution generation:
+For an interactive terminal, start the profile owner and run the first command below. The second command reads one message from a pipe. Place the mode flag before any chat options.
+
+```sh
+mercury-gateway gateway chat --data-dir "$home" --profile research --interactive
+printf '%s' 'Summarize the project' | mercury-gateway gateway chat --data-dir "$home" --profile research --stdin
+```
+
+| Interactive input | Owner operation |
+| --- | --- |
+| `:help`, `:complete /he`, `/help` | Show available controls, complete a prefix, or run the owner's slash command. The owner supplies the current inventory. |
+| `:sessions`, `:attach ID`, `:new`, `:branch TITLE` | List chats in this profile, resume one, create one, or continue in a copy of the attached chat. |
+| `:status`, `:reconnect`, `:quit` | Read the current transcript and pending work, open a fresh connection to the same chat, or detach. Reconnect never repeats a message or decision. |
+| `:once ID`, `:deny ID`, `:cancel ADMISSION` | Answer a displayed prompt using its execution generation, or cancel a specific admission. |
+| `:rewind TURN_ID`, `:rewind 0`, `:confirm` | Preview keeping history through a displayed turn or clearing it. Confirming submits the preview's revision, generation and owner epoch. |
+
+To start attached, use `--interactive --session ID`. Each plain line sends one message. When standard input or output is redirected, interactive mode writes JSON Lines. A recoverable command error produces a `chat.error` record. End input or send `:quit` to detach.
+
+One-shot `--stdin` reads a single nonblank UTF-8 message of at most 256 KiB, preserving newlines. Standard output carries JSON Lines with a `type` and `session_id`. Match `prompt.accepted` to `message.complete` by `admission_id`. A successful command exits zero. A permission refusal, connection failure or cancelled live turn exits nonzero and writes a JSON error to standard error. Read `error.stage` and, when present, `error.code` and `error.reason`. Standard output can already contain the accepted admission and earlier events.
+
+Save the `session_id` and the last `seq` and `replay_epoch` you received. Closing the terminal disconnects the viewer; it does not cancel the turn. `--resume` never resubmits the prompt. With a valid cursor it prints missed events without repeating the transcript. Omit the cursor for the current transcript; if the owner can no longer replay a cursor, the client recovers from a full snapshot. Sending a follow-up or answering an approval does not print old messages again. To answer a pending approval, use its prompt ID and execution generation:
 
 ```sh
 mercury-gateway gateway chat --data-dir "$home" --profile research --session "$sid" \
@@ -202,6 +221,28 @@ Follow a run by polling with the returned `latest_seq` as the next `last_sequenc
 
 The mounted listener selects the profile. Each request uses the existing full-profile HTTP credentials for that listener. Replaying a submission against the same session preserves its admission ID. A stale approval or clarification returns HTTP 409 and the native error reason. During drain, new work receives HTTP 503 and pending decisions remain available through their original run addresses.
 
+#### Public API sessions and live runs
+
+These routes use the same mounted gateway, authentication, admission ledger and scheduler. They are available without enabling a model compatibility server. Use the profile's API base and send the bearer credential in the authorization header. A team member credential cannot use full-profile run routes.
+
+1. Send `POST /v1/runs` with `{"input":"Summarize the meeting"}`. The response includes `run_id`, `session_id` and `admission_id`. Use a fresh `Idempotency-Key` of 1 to 255 visible ASCII characters for each logical request. A matching retry returns HTTP 202 and `Idempotency-Replayed: true`. Changing the input, target or queue option returns HTTP 409. Keep keys unique even after a run settles. The profile database retains recent key bindings for a day and the session may retain its native submission identity longer.
+2. To continue, include the returned `session_id` in a fresh submission. Use `"queued":true` to wait behind an active turn. Create an empty session with `POST /api/sessions` and `{}` or `{"title":"Planning"}`. This operation also accepts a retry key. Use `GET /api/sessions/{id}` to reopen the metadata and the existing `/messages` endpoint for history. Public run submissions and metadata reads require a session created by that API identity. To work with a Desktop conversation, use the native session routes above. Caller-supplied history, instructions and provider overrides are unsupported.
+3. Poll `GET /v1/runs/{run_id}` for the receipt, pending controls, output and error. To stream, use `GET /v1/runs/{run_id}/events` or append `/events` to the native run URL. Each server-sent event has a type, JSON data and an opaque ID. Save the ID after processing the event and reconnect with that value in `Last-Event-ID` or the `cursor` query parameter. A cursor belongs to one run. A replay gap produces `run.snapshot` with the active messages and pending controls. Tool arguments and result text in that snapshot use the same credential redaction and 500-character previews as live tool events. Call IDs, ordinary assistant text and pending controls remain available. Replace the local view before continuing. A settled run ends with the same receipt as polling, even after owner restart. Reconnecting with the final ID returns HTTP 204.
+4. Send `POST /v1/runs/{run_id}/approval` with the offered prompt ID as `request_id`, its `execution_generation` and `choice` of `once` or `deny`. Send `POST /v1/runs/{run_id}/clarify` with the current `request_id`, generation and `answer`. On HTTP 409 refresh the controls before acting. Use `POST /v1/runs/{run_id}/stop` or append `/stop` to the native run URL to cancel only that admission. Poll until settled. A stopped active turn can finish as interrupted. A cancelled queued turn never starts.
+
+#### Discovery and scheduled jobs
+
+`GET /v1/capabilities`, `GET /v1/skills` and `GET /v1/toolsets` report the connected profile's capabilities, enabled skill metadata and toolset settings. Workspace-specific skill files stay outside the profile list.
+
+Profile operators can inspect `GET /api/jobs` and `GET /api/jobs/{id}`. A change requires the local owner token and a fresh `X-Mercury-Job-Ticket` from `OwnerConnection::job_ticket()` on the private control socket. A ticket lasts 30 seconds, works once on that profile and cannot open a WebSocket. Use the owner's local API base and refuse redirects.
+
+| Request | Behavior |
+| --- | --- |
+| `POST /api/jobs` | Supply `prompt`, `schedule`, and optional `name`, `timezone`, `repeat` or `paused`. This creates a local prompt job. Do not retry creation automatically. Inspect the job list after a lost reply. |
+| `POST /api/jobs/{id}/pause` or `/resume` | Suspend or resume future firings. |
+| `POST /api/jobs/{id}/run` | Fire once. Repeat the same `Idempotency-Key` with a new private ticket to recover that firing. |
+| `DELETE /api/jobs/{id}` | Remove the definition and request cancellation of its active firings. |
+
 ### Named MCP servers
 
 Choose a server name without `__` or a trailing underscore. Mercury reserves `__` to separate the server name from each tool name. Pass `config.tools` when adding a named server to limit its tools independently of other entries at the same URL. The default `mcp` server and entries without an explicit filter continue to use the URL policy. Removing a server invalidates its pending sign-ins, even if you add the same name and URL again.
@@ -266,6 +307,10 @@ The native gateway uses the profile's existing bot and group registries. `bots.l
 
 `groups.list_all` gives the private local owner one inventory of the groups on every profile the same listener serves. It accepts `limit` (1–200, default 50) and `offset` (default 0) and returns `{groups, next_offset, unread_profiles}`. Rows are ordered by name, then profile, and each adds `profile` and `profile_id` to the group row; `scope_id` is null. To open a row, attach to the profile it names with `owner::discover(profile_id)` and call `groups.open` there. A profile that is stopping or was never started on this listener is not listed, and deleted groups do not appear. If a served profile's group store cannot be read, its name is returned in `unread_profiles` and the other profiles are still listed, so keep the groups last seen for that profile until a later response lists it again. Mounted profiles keep separate credentials: a team member, a scoped ticket or a remote sign-in receives `permission_denied` and uses `groups.list` for its own profile. A standalone gateway lists its single profile. Gateways without this method answer `unsupported_method`; fall back to `groups.list`.
 
+Each admitted round records the bot registrations and display names in speaking order. `session.resume` with `group_round_id` returns `group_round_members` alongside the round outcome. Each entry gives the admission ID, current status and the original `group_member` with `id`, `display_name` and `first`. The same identity accompanies the admission, its live events and its assistant and tool rows. User messages have no bot attribution.
+
+A later rename, removal or replacement leaves the recorded authors intact. A queued turn can run only while its original bot registration belongs to that group. Older transcripts show the saved display name with a null registration ID. If an older pending turn has no verifiable registration, cancel it and submit a fresh round.
+
 `groups.create` takes `name` and a `members` array of stable bot IDs. It requires Create Group in General and view grants for the selected bots. The server creates the group ID. An administrator registers the new scope and assigns access through Teams. `groups.update` takes `group_id`, `name`, and the complete `members` array. It requires Edit Group in that group and view grants for its selected bots. `groups.delete` takes `group_id` and requires Delete Group in that group. Resolve pending group work before changing membership or deleting the group. The gateway archives a deleted group's transcript and retains its original audience for source maintenance.
 
 A member roster lists only the scopes that grant Session View. Opening the first chat for a roster entry also requires Create Session. For the private owner, roster access works before Teams enrollment. A `scope_id` is available when the gateway has a governance catalog. Native bot and group memory bindings use the existing persistent source identities. [Library source ownership](../library/README.md#roster-transcripts)
@@ -275,6 +320,10 @@ A member roster lists only the scopes that grant Session View. Opening the first
 A private native owner can look up `session.route` and transfer an existing session with `session.handoff`. Supply `session_id`, `expected_route_generation`, `request_id`, and a `peer` object with `agent`, `tenant`, `actor`, and `context_id`. Send `peer: null` to return the route to native ownership. The response contains the new generation. Repeating the same transfer request returns its original receipt.
 
 Use `OwnerConnection::mint_peer` with the session and generation to issue a one-use ticket. A peer sends `peer.submit` with the bound session, `route_generation`, exact `peer` identity, `request_id`, and text. The target profile queues the turn and returns its durable receipt. `peer.result` takes the session, route generation, and request ID and returns the retained receipt and its committed result. A matching retry is safe after reconnect or owner restart. Peer turns use the unattended execution policy and treat prompt references as literal text.
+
+For a bot turn on another gateway, the optional Rust caller `client::bot_delivery::PendingBotTurn` uses those same peer methods. Create one record with the target profile, session, route generation, peer identity, message and original Unix deadline in milliseconds. Serialize it alongside the outgoing message before calling `deliver` on a dedicated authenticated client. The record holds a request ID and a fingerprint without storing the text or ticket. Save the updated record on disconnect and reuse it with the original text and a fresh ticket.
+
+The caller checks the target profile and receipt support before it looks up the request. Only an explicit missing receipt before an admission is known permits a submission with the original ID. The caller checks for a reply even when the outbox is quiet. It returns a parked or unknown disposition for inspection and stops at cancellation or the original deadline. A local timeout leaves the remote outcome unresolved. This adapter grants no room access and does not move a group chat between owners.
 
 Handoff requires a settled conversation. Busy or unknown work is reported with its admission ID so the owner can settle it before transferring. Pause or stop any armed session loop before transferring the session. A peer ticket from a retired generation loses both submit and result access. When a session returns to native ownership, include `expected_route_generation` with subsequent owner submissions over native RPC or HTTP and with `file.attach`. Stage pending files again on the current route. The conversation and its history retain the same session ID.
 
@@ -288,6 +337,34 @@ A private native owner calls `room.handoff` with `session_id`, `expected_route_g
 
 Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.submit` and `peer.result` with that ticket and generation. Lease expiry stops new work and fences result publication. Handoff waits for already-dispatched work to settle. Terminal jobs stay with the turn that launched them. The profile cancels unstarted requests and records expired claims and unconfirmed external tool outcomes as unknown for private operator settlement. `session.handoff` with `peer: null` returns a settled room to native ownership. A hosted room requires that handoff before a native client can compress or rewind its transcript.
 
+### Waiting input runs as one turn
+
+When a turn ends, the owner claims the FIFO head together with the queued prefix behind it that
+shares its execution scope: the same workspace, model, generation options, provider binding, route
+generation and memory policy. Every member is compared with the head, so an incompatible receipt
+ends the snapshot whichever kind of input carries the change. On the native route a prompt and the
+operator's own coordinated result may share the turn; the model reads their text in arrival order,
+and each part is labelled by the provenance its admission recorded, so a result never reads as user
+instruction even when it was submitted with the unattended policy off. A result that speaks for a
+Teams member keeps its own turn, before or after the prompt: using the chat does not make that
+member the actor whose prompt it would join. Independent work keeps its
+own execution: a scheduled wakeup, a group member, a channel or Telegram input, a peer request, or
+anything with another sender, model or provider binding ends the snapshot.
+
+A background submission from a Teams member records the member and the verified account the ticket
+proved, and the claim rechecks that permission instead of trusting the submission ID: a member who
+lost this conversation has their receipt settled as `denied` and the queue advances to the next
+sender. Two members never share a turn.
+
+Every claimed receipt keeps its own admission ID, text and result. The claim starts them at one
+execution generation, `message.complete` reports the turn once, and each receipt answers
+`prompt.receipt` as terminal with the same outcome. `prompt.cancel` addressed to any started member
+of the running claim, or `session.interrupt`, ends the whole execution and answers with the
+requested member's own receipt. After a lost worker every member reopens `unknown`
+at that generation, and `prompt.resolve_unknown` addressed to any member resolves them together so
+the queue advances without replaying the turn. Input admitted after the snapshot waits for the next
+claim.
+
 ## Supported operations
 
 | Methods | Behavior |
@@ -295,7 +372,7 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 | `ping`, `gateway.ping` | Liveness; the first-party heartbeat returns `{"ok":true}`. |
 | `rpc.discover`, `runtime.describe`, `gateway.capabilities`, `client.capabilities` | Honest subset discovery. Server-request RPCs and batch clarify are not advertised. |
 | `client.hello` | Canonical resumed-handshake answer in one `SessionResumedResult`: `capabilities_result` mirrors `client.capabilities`, `skin_etag` is empty (no skin engine), and `per_session_replay` carries one real replay window per live watermarked session, with stale-epoch, foreign-profile, and non-live sessions marked `snapshot_required` and no session opened as a side effect. If the combined replay would exceed 2 MiB, later windows require a snapshot. `open_requests` is omitted rather than claimed empty: approvals and clarifications travel as events, not server-to-client requests, so no such producer exists. Capabilities claims are shape-judged but not retained. Scoped and member peers only receive rows for sessions they may view. |
-| `session.create` | New durable native catalog session. Supports title, model, configured-provider label and an existing `cwd`; source/cols are presentation metadata. Explicit unsupported policies are refused. Creation request IDs are saved for retry deduplication across restarts. |
+| `session.create` | New durable native catalog session. Supports title, model, configured-provider label and an existing `cwd`; source/cols are presentation metadata. Explicit unsupported policies are refused. Creation request IDs are saved for retry deduplication across restarts. A retry whose request changed keeps the `request_conflict` code and names the changed fields in sorted order, in its message and in `data.fields`; names only, never values. |
 | `session.resume`, `session.activate` | Attach this socket to a native/imported catalog session by exact Rust ID. Return transcript, live state and pending approvals. `omit_messages` skips the transcript while retaining its count. `detach_others` releases this socket's other attachments after the target is ready. |
 | `session.list`, `session.active_list` | List stored/live catalog sessions, with title/query/limit and workspace filtering. No cursor pagination. Native `session.list` defaults to live scope. Request `scope: "stored"` for saved sessions. Canonical replies include the serving gateway's `profile_name` for display. Clients must retain the originating connection to distinguish machines sharing a profile name. Hidden chats are left out unless `include_hidden: true` or an exact `title` is given. List rows carry `hidden`. |
 | `session.branch_stored`, `session.set_hidden`, `session.save` | Verbs for stored (persisted) sessions. `session.branch_stored` takes `parent_session_id` and branches the whole stored parent without returning the transcript (an optional `cwd` re-homes the child). `session.set_hidden` takes a boolean `hidden` plus `session_id` or `session_key` (a stored id or exact title also resolves) and sets the flag across the branch lineage; hidden chats leave the default `session.list` unless `include_hidden` is set or an exact `title` is requested, and list rows carry `hidden`. `session.save` atomically writes a new `session.export` JSON document without replacing an earlier export under `<profile>/sessions/saved/` and returns its `file` path. The private local client can use all three. Members need access to the target and permission for the operation. Hiding a lineage requires archive permission on every affected conversation. |
@@ -340,8 +417,9 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 | `session.prune` | Permanently delete stored sessions. Private local client only, and exactly one mode is required: `ids` (at most 500 nonempty session IDs, duplicates ignored; missing, live, running, or active IDs are reported in `skipped_ids`), `filters` with `older_than_days` (archived, unpinned sessions whose recency is older than the cutoff), `never_active_days` (never-active, unpinned sessions created before the cutoff), or `empty: true` (empty drafts). Day values must be numbers from 0 to 365000. The filters modes never delete pinned, live, running, or active sessions; busy matches are counted in `skipped`. `dry_run: true` (a Mercury extension) deletes nothing and reports the would-delete counts (`deleted`, plus `skipped` or `skipped_ids`, and `routing_deleted` for `never_active_days`). Deletion cannot be undone. Each chat is checked again inside the catalog write that archives or removes it. One that was selected, pinned, reopened or otherwise stopped matching since the request listed it survives with its flags and its active marker, and is reported in `skipped_ids` or counted in `skipped`. A prune stops at the first chat it cannot delete or cannot check: the error's `data.prune` lists what was already deleted (`deleted`, `deleted_ids`), the chats spared before the stop (`skipped_ids`), the chat that failed (`failed_id`) and how many were never tried (`not_attempted`). Only the catalog write that removes a chat counts it as deleted, including when a later step failed. A chat whose folder cannot be read stops the prune and stays stored. The failed chat keeps its earlier archive state unless `left_archived` is true, which is read from the stored flag after the restore was tried: a memory record that cannot be read blocks both the deletion and the restore. Repair it and repeat the request to finish. |
 | `rollback.session_diff` | Read-only diff between the earliest retained checkpoint for the attached session's workspace and the current file (changed lines only, no context). Takes `session_id`; a scoped Read grant is enough. Returns `{enabled, success, stat, diff, diff_lines, empty, error}`: `enabled:false` when checkpoints are off, and `empty:true` when there is no retained checkpoint or nothing changed. `diff_lines` counts the whole diff; the `diff` body is cut at whole lines to fit 4 MiB. The current file is read through the checkpoint store's confined bounded reader (at most 1 MiB of UTF-8, and no symbolic link in the file or any parent folder), so a linked-out file is a `checkpoint_unavailable` error, never its contents. The store and the working tree are never mutated. |
 | `session.branch`, `session.branch_whole` | Fork an attached live session into a stored child sharing the source transcript so far. Takes `session_id`, an optional `name` (at most 200 characters), and an optional `idempotency_key` (1 to 256 bytes; a retry returns the same child). `session.branch` copies the first `count` turns when `count` is given (missing, `null`, or 0 copies the whole history); `session.branch_whole` always copies the whole history. Returns the child snapshot plus `title` and `parent`. Bot and group chats cannot be branched. |
-| `session.cwd.set` | Re-root an attached idle session's file tools at a new directory. Takes `session_id` and `cwd`, which must be an absolute path to an existing directory (`~` and `~/...` expand to the home directory). Refused with `session_busy` while a turn is running. The live engine moves first, then the persisted settings; the refreshed session info is returned and emitted. |
-| `session.workspace.move` | Re-home a stored session at a new workspace. Takes `session_key` (or `session_id`) and an absolute existing `cwd`; the catalog row joins that folder's project (creating one when none covers it), and a live agent follows even mid-turn. Returns `{cwd, branch, git_repo_root}`. Private local client only, except members scoped to both the session and the destination project. |
+| `session.cwd.set` | Set an attached idle session's working directory without changing project membership. Takes `session_id` and an absolute existing `cwd` (`~` and `~/...` expand on the host). A running turn returns `session_busy`. The saved settings commit before the engine and member tools switch. Returns and emits the refreshed session info. |
+| `projects.list` | Lists visible projects, the active project and `catalog_revision`. A private client or authorized member can supply `workspace_session_id` to check the chat's saved `cwd`, `missing` flag, `project_id` and current primary `root` under `workspace`, even if the chat cannot resume. Scheduled and bot chats have no recovery prompt. |
+| `session.workspace.move` | Move a chat by `session_key` or `session_id` to an absolute existing `cwd` on this gateway. The private client can create a project by choosing a new folder. Selecting an additional folder preserves that folder on reopen, including for imported chats. Members need both source and destination access. Pass `expected_catalog_revision` from `projects.list` to reject a stale choice. On a conflict reload the projects before trying again. The operation waits for the engine, saves the new settings and project, then switches all live roots and emits one info update. Returns `{cwd, branch, git_repo_root}`. |
 | `session.transcript`, `session.stats` | Read one session's projected transcript page or counts. Both resolve the session like `session.history`. `session.transcript` takes optional `limit` (default 100, from 1 to 500) and `order` (`oldest` by default, or `latest`). `session.stats` returns the info document with message and turn counts and the compression count. |
 | `session.events.stats` | Process-wide event backlog totals: `{sessions, events, bytes, max_per_session, max_bytes_per_session, max_bytes_process}` at the configured caps (512 per session, 512 KiB per session, 32 MiB per process). |
 | `session.account_usage` | Account blocks for the route this session runs, in upstream's shape `{lines, nous_lines, nous_route, nous_usage}`. Mercury tracks no per-session provider usage, so only sourced fields are filled (OpenCode Go window lines on an OpenCode Go route, and `nous_route` from the route itself); everything else stays empty or `null`. |
@@ -480,7 +558,7 @@ Invoke `slash.exec {"command":"/help"}` for text help. Add a command name to des
 
 Python plugin commands use the same chat identity as that chat's tool callbacks. A plugin can request a one-time approval for its own tool through the gateway's normal approval prompt. Unattended turns decline these requests.
 
-An agent routine can return `[SILENT]` as its final reply to skip delivery. The run completes and keeps its conversation history.
+An agent routine can return `[SILENT]` as its final reply to skip delivery. The run completes and keeps its conversation history for the model and the audit record, while local viewers receive no marker text or placeholder reply: a silence-eligible turn holds its reply text until the verdict, publishes a real answer once (also at a late steer), and projects the marker row as hidden with its row identity and paging intact. The stored receipt carries no reply text, so a replay or restart stays silent.
 
 ### Session loops
 
@@ -497,6 +575,8 @@ Wakeups use the conversation’s durable queue and unattended approval policy. A
 `/goal <objective>` sets a standing goal on a private owner connection with the conversation attached. A goal is a session loop that continues right after each turn. Its objective is criterion 1. `/subgoal <criterion>` adds a criterion, `/subgoal remove <number>` removes one, and `/subgoal clear` keeps only the objective. Use `/goal -- <objective>` for an objective that starts with a control word. `continue`/`resume` accept only an optional signed-integer turn count; any other trailing text is rejected. Other non-destructive control words with trailing words still control and report the text they ignored. `/goal status`, `/goal pause`, `/goal continue [N]`, `/goal resume [N]` and `/goal clear` control it like `/loop`. `continue` and `resume` grant a fresh round of N turns (default: the goal's own budget), keeping the objective, criteria and recorded evidence. A conversation has one loop or one goal; setting either replaces the other.
 
 After each wakeup a judge reads the reply against the goal's criteria and records evidence, with the wakeup number, for each criterion the reply proves met. The goal completes only when every criterion has evidence. Each criteria edit advances the goal's `revision`. A judgment made against an older revision records nothing, and a wakeup of a replaced goal cannot settle its replacement. Adding a criterion to an achieved goal reopens it with a fresh budget.
+
+While a delegated task is queued, running or cancelling in this chat, the gateway holds the next goal wakeup and any scheduled attachment check. Waiting consumes no goal budget. The next scheduler poll after the final child settles can use the same pending wakeup. Pausing, clearing or replacing the goal still cancels its queued wakeup. An ordinary background terminal does not hold the goal.
 
 The judge can park a goal for one minute to one hour while it waits on a background operation. A blocked judgment, an interrupted wakeup or an unknown outcome pauses the goal. Settle any unknown receipt before resuming. The goal pauses after 20 wakeups and the status line shows the remaining allowance, after a reconnect or restart too. At that limit, `/goal continue [N]` grants another round of N turns (default 20), and `/goal resume` is the same command. Each continuation advances the goal's round, so a judgment made in the previous round records nothing.
 
@@ -602,6 +682,10 @@ Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.
 
 ## Managed skills
 
+An open conversation checks the profile's skill-tool setting on each turn. After approval or revocation, run `skills_list` again to see the current guides. Earlier messages keep their original text. The list flattens multiline descriptions into one row and leaves the full guide unchanged.
+
+When two guides share a name, use the ID in the list. For example, `managed:release` belongs to the profile and `catalog:plugin/kit/release` belongs to the kit plugin. A plugin guide disappears if its owner is disabled or loses trust. The native curator only manages eligible profile skills. Pinning a profile copy excludes it from automatic archival while leaving explicit reviewed edits available.
+
 Google Workspace is an official optional skill. Install it from **Skills** in the profile that will run the morning briefing. Mercury includes the document for offline installation. Connect your calendar and mail separately. Installing the skill grants no account access.
 
 The desktop checks for an enabled copy before saving a briefing that depends on Workspace. Profiles that already have a copy retain their edits, review history and disabled choices. If two saved copies differ, Mercury keeps both inactive until you reconcile them. The template declares its required skills. Editing a briefing keeps those requirements. A new custom routine may mention Workspace without requiring it. Mercury recognizes earlier briefing templates when you reopen a saved job.
@@ -682,6 +766,51 @@ Choose a provider in Desktop under **Settings → Memory & Context**, or set `me
 | `off` | Disable native capture, memory tools, Markdown note injection, and the designated external memory connector. Other configured tools keep their own settings. |
 
 Gateway and Desktop include the Reliquary stock plugin by default. Desktop lists it under **Capabilities → Plugins**. To build without it, pass `--no-default-features` to `cargo build -p mercury-gateway` or `cargo build -p mercury-desktop`. An explicit `reliquary` selection reports that the provider is unavailable in those builds. Reliquary's MPL-2.0 license and corresponding source links are recorded in [`RELIQUARY-NOTICE`](../../RELIQUARY-NOTICE) and packaged with official releases.
+
+### Manage private Markdown notes
+
+Send a single JSON object on standard input to the local owner's `memory.notes` method.
+Both the manager and note editing work in the default build.
+
+```sh
+printf '%s\n' '{"action":"list","target":"memory"}' | mercury-gateway admin --data-dir "$PROFILE" settings memory notes --stdin
+```
+
+Use `target` of `memory` for `MEMORY.md` or `user` for `USER.md`. A list accepts
+`offset` and `limit` (1–100, default 25). Use `next_offset` for the next page.
+An inactive store returns no entries or revision. The command rejects remote
+targets. The gateway restricts this method to its private profile client.
+
+| Action | Additional fields |
+| --- | --- |
+| `list` | Optional `offset` and `limit` |
+| `add` | `expected_revision` from the current list and one note in `content` |
+| `edit` | `expected_revision`, the entry's `id` and its replacement `content` |
+| `delete` | `expected_revision` and the entry's `id` |
+
+Send private input through a protected file or pipe. Refresh the list after a
+change. Each revision belongs to one profile, provider selection and note file.
+An ID from an older list cannot select a different entry. A masked or truncated
+preview has `editable:false`. Review those entries directly in the file before
+making changes. Deletion removes the entry from the live store. Existing chat
+snapshots and prior backups can still contain it.
+
+### Optional learning timeline
+
+Build with `cargo build --locked -p mercury-gateway --features timeline` to add
+`mercury-gateway gateway skills timeline --data-dir "$PROFILE"`. The command
+reads the native skill graph and both permitted note pages over one local owner
+connection. It prints a combined view on request and stores no copy. It cannot
+edit notes, approve a proposal or bypass skill protection. Omit the feature to
+leave the plugin out of the binary.
+
+The view sorts the selected pages newest first. A note timestamp describes the
+whole file. Skill reads are grouped by revision using the last read time. Rows
+with no known time appear last. Use `--offset` for skills, `--memory-offset`
+and `--user-offset` for notes, and `--history-offset` for the selected skills'
+histories. `--limit` and `--history-limit` control page sizes. Check each
+source's next position before requesting another page. The view leaves out
+bot profiles, private review reasons, session identifiers and skill file text.
 
 ### Reliquary enrollment and capture
 

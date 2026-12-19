@@ -14,6 +14,7 @@ mod profile;
 mod prune;
 mod request_answer;
 mod resume_queue;
+mod session_create;
 mod session_undo;
 mod stored_sessions;
 mod terminal;
@@ -790,7 +791,7 @@ async fn native_cron_recover_settles_stuck_runs_and_skips_uncertain_admissions()
     let session = gateway.shared.session(&chat.id).await.unwrap();
     store.begin(&uncertain, now).unwrap();
     let submission = format!("cron:{}", uncertain.run.id);
-    gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, None).await.unwrap();
+    gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, None, None).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while gateway.shared.submission_receipt(&session, &submission).is_none_or(|receipt| receipt["status"] != "terminal") {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1190,7 +1191,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "cron.cancel", "cron.recover", "cron.status", "cron.submit",
         "worker.register", "worker.adopt", "worker.persist",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
-        "config.get", "config.set", "tools.configure", "connectors.policy.set",
+        "config.get", "config.set", "tools.configure", "connectors.policy.set", "memory.notes", // profile::notes
         "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
         "projects.add_folder", "projects.remove_folder", "projects.set_primary", "projects.record_repos",
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",

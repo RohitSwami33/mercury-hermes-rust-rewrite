@@ -22,12 +22,34 @@ Mercury stores its catalog, turns, receipts and routines in `mercury.db`. A [man
 
 The [HTTP Runs API](crates/gateway/src/http_runs.rs) accepts submissions, approvals and clarifications. Follow a run by polling its snapshot with `last_sequence` and `replay_epoch`. Continuous HTTP event streaming and the stock OpenAI-compatible gateway routes remain [parity work](BACKEND_PARITY_PLAN.md#native-gateway-and-service-parity). The [signed-in landing page](crates/gateway/src/auth.rs) confirms identity. The browser workspace remains a separate deliverable.
 
+## Gateway client checks, revision 1
+
+The [client contract](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/323) and [support matrix](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/326) track individual workflows. The following checks ran on macOS arm64 with an isolated profile and a deterministic loopback provider. No remote credentials, live provider or packaged installer were involved.
+
+| Workflow and client | Candidate | Positive and recovery checks | Evidence |
+| --- | --- | --- | --- |
+| [Pinned GatewayClient](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/hermes_cli/gateway_client.py) | [bf63fe2c](https://github.com/itsflownium/mercury-hermes-rust-rewrite/commit/bf63fe2ca065b30d94bdc4d07db2b582a1a893c8) | [Submit, reconnect, approve and read history](scripts/verify_stock_gateway_client.py) | Unmodified client passed |
+| [GatewayClient 1.0.0](https://github.com/NousResearch/hermes-agent/blob/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/hermes_cli/gateway_client.py) | [bf63fe2c](https://github.com/itsflownium/mercury-hermes-rust-rewrite/commit/bf63fe2ca065b30d94bdc4d07db2b582a1a893c8) | [Same flow with the release archive](scripts/verify_stock_gateway_client.py) | Unmodified client passed |
+| [GatewayClient 1.0.6](https://github.com/NousResearch/hermes-agent/blob/bfc3c81caa2837c53baa6930c3c9a458b1c0acc0/hermes_cli/gateway_client.py) | [bf63fe2c](https://github.com/itsflownium/mercury-hermes-rust-rewrite/commit/bf63fe2ca065b30d94bdc4d07db2b582a1a893c8) | [Same flow with the release archive](scripts/verify_stock_gateway_client.py) | Unmodified client passed |
+| [Native gateway](https://github.com/itsflownium/mercury-hermes-rust-rewrite/blob/f5f0e0a4479fa04bc2b73d218c55f00c75083324/crates/gateway/README.md) | [f5f0e0a4](https://github.com/itsflownium/mercury-hermes-rust-rewrite/commit/f5f0e0a4479fa04bc2b73d218c55f00c75083324) | [Resume a durable session after owner restart and reuse the create receipt](crates/gateway/src/methods/tests/client_hello.rs) | Rust fixture passed |
+| [ACP v1](https://agentclientprotocol.com/protocol/v1/initialization) with Rust client 5.9.0 | [bf63fe2c](https://github.com/itsflownium/mercury-hermes-rust-rewrite/pull/652) with `acp` | [Allow, deny, cancel, restart and reload](https://github.com/itsflownium/mercury-hermes-rust-rewrite/blob/bf63fe2ca065b30d94bdc4d07db2b582a1a893c8/crates/gateway/README.md#editor-sessions-over-acp) with a local stdio tool | Independent client passed |
+
+The client runs used CPython 3.13.18 and websockets 15.0.1. Build `mercury-gateway` in the debug profile with the `acp` feature. Run the [existing fixture](scripts/verify_stock_gateway_client.py) with a source checkout containing the linked commit. For each release, change only the archive revision in a temporary copy of the fixture's [source selector](scripts/verify_stock_composer_shell.py). The gateway executable used for these three runs had SHA-256 `3661f8aa003f19387bfa50c6e4edff3eed8fbcd5493aedd01033253e66a29d40`.
+
+Each client discovered the owner through local runtime protocol 1 and opened `/api/ws` with a one-use ticket and the canonical v1 subprotocol. JSON-RPC 2.0 calls created a GUI session with a request ID, then submitted a turn with a submission ID. The server returned a started receipt and emitted `approval.request` with the prompt ID, execution generation and once/deny choices. No server-initiated RPC was required. `gateway.ping` remained responsive while approval was pending.
+
+A fresh connection resumed the same running session and pending prompt. Retrying the submission returned the original admission ID. `approval.respond` resolved the one-time choice. The terminal `message.complete` text was “Clock read successfully.” All three history responses contained four messages, including the clock tool result.
+
+### Reading discovery results
+
+`rpc.discover` filters the inventory by connection, installed adapters and grants. Legacy startup probes remain available. A method with a permitted read can still reject a write. Use the native snapshot when `client.hello` reports `snapshot_required`. An unknown method returns `-32601`, an unsupported transport can return `4001`, and a forbidden operation returns `4403`. The [Rust connection tests](crates/gateway/src/methods/tests/client_hello.rs) check these cases separately. Wider client workflows and supervised cutover still need their own evidence.
+
 ## Advertised methods
 
 The default gateway combines the [gateway](crates/gateway/src/lib.rs), [profile](crates/gateway/src/methods.rs), [Teams](crates/gateway/src/teams.rs), [roster](crates/gateway/src/roster_sessions.rs) and [governed memory](crates/gateway/src/governed_memory.rs) tables. This includes the Reliquary method `plugins.memory.source_read`. The four-table comparison at `e2fef0cd09` counted 209 distinct names before adding that conditional registration.
 
 <!-- gateway-inventory:begin -->
-Mercury declares **266** static methods in the default build. **179** match names in the pinned contract and **87** fall outside its two lists.
+Mercury declares **267** static methods in the default build. **179** match names in the pinned contract and **88** fall outside its two lists.
 
 | Stock list | Unique names | In Mercury's static tables | Absent |
 | --- | ---: | ---: | ---: |
