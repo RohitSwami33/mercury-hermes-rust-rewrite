@@ -1221,7 +1221,7 @@ impl Session {
                         // The window is smaller than it was thought to be, or the body is larger
                         // in bytes than the provider takes. Fit this request and send it again.
                         hosted_effects::check()?;
-                        let budget = context::overflow_budget(&provider, request_size, provider::is_byte_cap(&error) == Some(true));
+                        let budget = context::overflow_budget(&provider, request_size, &error);
                         self.fit_model_messages(
                             index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(), events, controls.restricted,
                         ).await?;

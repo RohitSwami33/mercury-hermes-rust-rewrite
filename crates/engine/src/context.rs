@@ -176,8 +176,8 @@ pub(crate) fn trim_for_body_cap(provider: &Provider, size: usize) -> usize {
 
 /// The budget to retry a refused request with. A byte cap only trims this request; every
 /// other overflow also lowers what the route is believed to take.
-pub(crate) fn overflow_budget(provider: &Provider, size: usize, byte_cap: bool) -> usize {
-    if byte_cap {
+pub(crate) fn overflow_budget(provider: &Provider, size: usize, error: &anyhow::Error) -> usize {
+    if crate::provider::is_byte_cap(error) == Some(true) {
         trim_for_body_cap(provider, size)
     } else {
         note_overflow(provider, size)
@@ -904,13 +904,21 @@ mod tests {
         }).unwrap();
         let key = route_window_key(&provider);
         WINDOWS.lock().unwrap().insert(key.clone(), 1_000_000);
-        let trimmed = trim_for_body_cap(&provider, 400_000);
-        assert!(trimmed < 400_000, "the request still has to get smaller: {trimmed}");
-        assert_eq!(WINDOWS.lock().unwrap().get(&key).copied(), Some(1_000_000),
-            "a byte cap says nothing about how many tokens this route takes");
-        // A conversation that really outgrew the window still teaches it.
-        note_overflow(&provider, 400_000);
-        assert!(WINDOWS.lock().unwrap().get(&key).copied().unwrap() < 1_000_000);
+        let bytes = crate::provider::provider_error(&json!({
+            "status":400, "error":{"message":"Request body too large"}
+        }));
+        assert!(is_overflow(&bytes));
+        assert_eq!(overflow_budget(&provider, 400_000, &bytes), 300_000);
+        assert_eq!(overflow_budget(&provider, 1_200_000, &bytes), 562_500);
+        assert_eq!(overflow_budget(&provider, 800, &bytes), 1_024);
+        assert_eq!(WINDOWS.lock().unwrap().get(&key).copied(), Some(1_000_000));
+
+        let tokens = crate::provider::provider_error(&json!({
+            "status":413, "error":{"message":"This model's maximum context length is 8192 tokens"}
+        }));
+        assert!(is_overflow(&tokens));
+        assert_eq!(overflow_budget(&provider, 400_000, &tokens), 240_000);
+        assert_eq!(WINDOWS.lock().unwrap().remove(&key), Some(320_000));
     }
 
     #[tokio::test]

@@ -207,6 +207,69 @@ mod tests {
     }
 
     #[test]
+    fn payload_wording_and_units_disambiguate_mixed_refusals() {
+        use Limit::{Bytes, Throttle, Tokens};
+        for (message, expected) in [
+            ("Payload too large, please retry after one minute", Bytes),
+            ("error code: 413, rate limit reached", Throttle),
+            ("error code: 413, rate limit reached at 10 MiB", Bytes),
+            ("error code: 413, maximum context length is 8000 tokens", Tokens),
+        ] {
+            assert_eq!(refused(Some(413), message), Some(expected), "{message}");
+        }
+        assert_eq!(refused(Some(400), "request_too_large"), Some(Bytes));
+        assert_eq!(refused(Some(400), "error code: 413"), Some(Bytes));
+        assert_eq!(refused(Some(400), "request_too_large: too many tokens"), None);
+        assert_eq!(refused(Some(400), "Request exceeds the maximum size of 5 items"), None);
+        assert_eq!(refused(Some(400), "Request exceeds the maximum size of 5 MB"), Some(Bytes));
+    }
+
+    #[test]
+    fn a_content_length_limit_requires_a_whole_request_or_byte_word() {
+        for message in [
+            "Request content-length exceeds maximum",
+            "Content length exceeds 100 bytes",
+            "RequestSize content length too big",
+            "Content-length exceeds the byte limit",
+        ] {
+            assert!(byte_cap(message), "{message}");
+        }
+        for message in [
+            "field_request content length exceeds maximum",
+            "request_id content length exceeds maximum",
+            "request2 content length exceeds maximum",
+            "field content length too big",
+            "content length 1024 bytes",
+        ] {
+            assert!(!byte_cap(message), "{message}");
+        }
+    }
+
+    #[test]
+    fn stream_errors_only_mark_an_actual_body_overflow_as_a_byte_cap() {
+        use crate::provider::{is_byte_cap, is_overflow, provider_error};
+        for (status, message, compact, bytes) in [
+            (None, "Request body too large", true, true),
+            (None, "too many tokens", true, false),
+            (None, "invalid field", false, false),
+            (Some(422), "Request body too large", false, false),
+            (Some(413), "rate limit reached", false, false),
+            (Some(413), "maximum context length", true, false),
+            (Some(400), "payload too large", true, true),
+        ] {
+            let error = provider_error(&serde_json::json!({"status":status,"error":{"message":message}}));
+            assert_eq!(is_overflow(&error), Some(compact), "{message}");
+            assert_eq!(is_byte_cap(&error), Some(bytes), "{message}");
+        }
+        let rate = provider_error(&serde_json::json!({
+            "status":413, "error":{"type":"rate_limit_error","message":"payload too large"}
+        }));
+        assert_eq!(is_overflow(&rate), Some(false));
+        assert_eq!(is_byte_cap(&rate), Some(false));
+        assert_eq!(is_byte_cap(&anyhow::anyhow!("no provider response")), None);
+    }
+
+    #[test]
     fn a_status_this_rule_does_not_own_names_no_limit() {
         for status in [None, Some(401), Some(422), Some(429), Some(500)] {
             assert_eq!(refused(status, OPENCODE_GO), None, "{status:?}");
@@ -237,6 +300,7 @@ mod tests {
         let error = crate::provider::http_error(response, true, crate::provider::ProviderKind::Auto).await;
         assert_eq!(crate::provider::is_overflow(&error), Some(true), "{error:#}");
         assert!(crate::context::is_overflow(&error), "the turn compacts instead of failing");
+        assert_eq!(crate::provider::is_byte_cap(&error), Some(true));
         server.abort();
     }
 }

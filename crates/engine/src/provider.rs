@@ -1156,6 +1156,15 @@ struct ProviderFailure {
 }
 
 impl ProviderFailure {
+    /// Record which limit the provider named, when that is why the body was refused.
+    fn note_limit(&mut self, status: Option<u16>, message: &str) {
+        self.byte_cap = self.kind == FailureKind::Overflow
+            && match status {
+                Some(code) => limits::refused(Some(code), message) == Some(limits::Limit::Bytes),
+                None => limits::byte_cap(message),
+            };
+    }
+
     fn new(kind: FailureKind, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -1172,12 +1181,6 @@ impl ProviderFailure {
         if matches!(self.kind, FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient) {
             self.retry_until = retry_after;
         }
-    }
-
-    /// Record which limit the provider named, when that is why the body was refused.
-    fn note_limit(&mut self, status: Option<u16>, message: &str) {
-        self.byte_cap = self.kind == FailureKind::Overflow
-            && limits::refused(status, message) == Some(limits::Limit::Bytes);
     }
 }
 
@@ -1216,7 +1219,7 @@ pub(crate) fn is_byte_cap(error: &anyhow::Error) -> Option<bool> {
 /// An error a provider sent inside its stream. `event` is the whole event: the error is its
 /// `error` member when it has one, and the event itself otherwise. Fields beside `error` still
 /// count, because some proxies put the only usable code there.
-fn provider_error(event: &Value) -> anyhow::Error {
+pub(super) fn provider_error(event: &Value) -> anyhow::Error {
     let error = event.get("error").filter(|error| !error.is_null()).unwrap_or(event);
     let parts = [error, event];
     let named = parts.iter().find_map(|part| {
@@ -1230,8 +1233,8 @@ fn provider_error(event: &Value) -> anyhow::Error {
     let kind = classify_failure(status, event, message, true);
     let detail = upstream_detail(Some(event), named).unwrap_or_else(|| message.to_owned());
     let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {detail}"));
-    failure.status = status;
     failure.note_limit(status.map(|status| status.as_u16()), message);
+    failure.status = status;
     failure.into()
 }
 
