@@ -92,6 +92,12 @@ static OTHER_MAX_SIZE: LazyLock<Regex> = LazyLock::new(|| {
 static BYTES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b\d+(?:\.\d+)?\s*(?:bytes?|[kmg]i?b)\b").expect("byte quantity"));
 
+/// A count per unit of time is a quota, including abbreviated provider wording.
+static TIMED_QUOTA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:tokens?|requests?)\s*(?:/\s*|per\s+)(?:seconds?|minutes?|hours?|days?|sec|min|hr|[smhd])\b|\b[tr]p[smhd]\b")
+        .expect("timed quota")
+});
+
 fn found(pattern: &Regex, text: &str) -> bool {
     pattern.is_match(text).unwrap_or(false)
 }
@@ -108,7 +114,7 @@ fn names_payload(text: &str) -> bool {
 }
 
 fn names_throttle(text: &str) -> bool {
-    THROTTLES.iter().any(|throttle| text.contains(throttle))
+    THROTTLES.iter().any(|throttle| text.contains(throttle)) || found(&TIMED_QUOTA, text)
 }
 
 /// True when the message reports the request body over a byte-size cap. A field-level
@@ -121,7 +127,8 @@ pub(crate) fn byte_cap(message: &str) -> bool {
     if found(&BYTE_SIZE_SUBJECT, &text) {
         return true;
     }
-    let content_length = text.contains("content length") || text.contains("content-length");
+    let content_length = ["content length", "content-length"].iter()
+        .any(|subject| text.contains(subject) && !text.contains(&format!("response {subject}")));
     content_length
         && text
             .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
@@ -157,7 +164,15 @@ mod tests {
         use crate::provider::{FailureKind, ProviderFailure, can_fallback, is_byte_cap, is_overflow, provider_error};
         for (status, message, expected, fallback, bytes) in [
             (413, "Rate limit reached on tokens per minute (TPM). Please retry after 10 seconds.", FailureKind::RateLimit, true, false),
+            (413, "Quota exceeded: 6000 tokens/min (TPM)", FailureKind::RateLimit, true, false),
+            (413, "Quota exceeded: 6000 tokens / min", FailureKind::RateLimit, true, false),
+            (413, "Quota exceeded: 100 tokens/sec", FailureKind::RateLimit, true, false),
+            (413, "Quota exceeded: 60 requests/hour", FailureKind::RateLimit, true, false),
+            (413, "Quota exceeded: 6000 TPM", FailureKind::RateLimit, true, false),
             (400, "Response payload too large", FailureKind::Rejection, false, false),
+            (400, "Response content length exceeds 1048576 bytes", FailureKind::Rejection, false, false),
+            (400, "Response content-length exceeds 1048576 bytes", FailureKind::Rejection, false, false),
+            (400, "Request content length exceeds 1048576 bytes", FailureKind::Overflow, false, true),
             (413, "This model's maximum context length is 8192 tokens", FailureKind::Overflow, false, false),
             (413, "This model's maximum context length is 8192 tokens (32768 bytes). However, your prompt resulted in 12000 tokens.", FailureKind::Overflow, false, false),
         ] {
@@ -167,6 +182,10 @@ mod tests {
             assert_eq!(is_overflow(&error), Some(expected == FailureKind::Overflow), "{message}");
             assert_eq!(is_byte_cap(&error), Some(bytes), "{message}");
         }
+        let error = provider_error(&serde_json::json!({"status":413,"error":{
+            "message":"Quota exceeded: 6000 tokens/min (TPM)","resets_in_seconds":60
+        }}));
+        assert!(crate::provider::retry_until(&error).is_some_and(|deadline| deadline > std::time::Instant::now()));
     }
 
     const OPENCODE_GO: &str = "Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes";

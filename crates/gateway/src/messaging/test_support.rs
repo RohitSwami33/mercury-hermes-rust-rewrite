@@ -212,3 +212,104 @@ pub async fn transcript(gateway: &RunningGateway, session_id: &str) -> Value {
     let session = gateway.shared.session(session_id).await.unwrap();
     serde_json::to_value(&lock(&session.view).history).unwrap()
 }
+
+/// Run the same long reply through the real stock adapter planner twice.
+/// The owner persists each returned part by position within the delivery.
+pub fn check_table_delivery(
+    limit: usize,
+    room: super::Room,
+    prepare: impl Fn(
+        &super::DeliveryIntent,
+    ) -> Result<Vec<super::DeliveryPart>, super::PreparationFailure>,
+) {
+    use super::{DeliveryBody, DeliveryIntent, Message};
+
+    let plan = |text: &str| {
+        let intent = DeliveryIntent {
+            id: "stable-reply".into(),
+            room: room.clone(),
+            reply_anchor: Some("747".into()),
+            edit_target: Some("748".into()),
+            body: DeliveryBody::Reply(Message::text(text)),
+        };
+        let parts = prepare(&intent).unwrap();
+        assert_eq!(prepare(&intent).unwrap(), parts);
+        parts
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, part)| {
+                assert_eq!(part.room, intent.room);
+                assert_eq!(part.edit_target.as_deref(), (ordinal == 0).then_some("748"));
+                let DeliveryBody::Reply(message) = part.body else {
+                    panic!("expected inline text")
+                };
+                assert!((1..=limit).contains(&message.text.encode_utf16().count()));
+                message.text
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let header = "| use `a | b` | value |\r\n| :--- | ---: |\r\n";
+    let small = format!("{header}| a | b |\r\n");
+    let room_for_prefix = limit - small.encode_utf16().count();
+    for length in [room_for_prefix - 1, room_for_prefix] {
+        let source = format!("{}\n{small}", "z".repeat(length - 1));
+        assert_eq!(plan(&source), [source]);
+    }
+    let prefix = format!("{}\n", "z".repeat(room_for_prefix));
+    assert_eq!(plan(&format!("{prefix}{small}")), [prefix, small]);
+
+    let data = "🪐".repeat(3 * limit / 10);
+    let first = format!("| first | {data} |\r\n");
+    let second = format!("| second | {data} |\r\n");
+    let long = format!("| long | {} |\r\n", data.repeat(2));
+    let rest = format!("| --- | --- |\r\n| end | {data} |\r\n");
+    let prose = format!(
+        "\r\nThis | is prose.\n{}",
+        "ordinary words | ".repeat(limit / 10)
+    );
+    let source = format!("{header}{first}{second}{long}{rest}{prose}");
+    let parts = plan(&source);
+    assert_eq!(parts[0], format!("{header}{first}"));
+    assert_eq!(parts[1], format!("{header}{second}"));
+    assert!(
+        parts
+            .iter()
+            .any(|p| p.starts_with(&format!("{header}{rest}")))
+    );
+    let restored: String = parts
+        .iter()
+        .map(|p| p.strip_prefix(header).unwrap_or(p))
+        .collect();
+    assert_eq!(restored, format!("{first}{second}{long}{rest}{prose}"));
+    assert_eq!(parts.concat().matches(header).count(), 3);
+
+    let oversized = format!("| key | {} |\n| --- | --- |\n", "X".repeat(limit));
+    let prefix = format!("{oversized}{}\n", first.repeat(4));
+    let parts = plan(&format!("{prefix}{header}{first}{second}"));
+    assert_eq!(
+        parts.concat(),
+        format!("{prefix}{header}{first}{header}{second}")
+    );
+
+    let fenced = plan(&format!("~~~md\n{header}{first}{second}~~~"));
+    assert_eq!(fenced.len(), 2);
+    assert_eq!(fenced.concat().matches(header).count(), 1);
+
+    // Each tiny row just fits beside the header. Refuse the entire plan
+    // if repetition would exceed the adapter's part budget.
+    let row = "|x|\n";
+    let prefix = format!("|{}|\n|---|\n", "x".repeat(limit - 9 - row.len()));
+    assert_eq!(prefix.len() + row.len(), limit);
+    let overflow = DeliveryIntent {
+        id: "too-many-rows".into(),
+        room,
+        reply_anchor: None,
+        edit_target: None,
+        body: DeliveryBody::Reply(Message::text(format!("{prefix}{}", row.repeat(180)))),
+    };
+    assert!(matches!(
+        prepare(&overflow),
+        Err(super::PreparationFailure::Rejected)
+    ));
+}
