@@ -88,20 +88,66 @@ async fn a_grant_is_not_used_for_a_server_url_it_was_not_granted_for() {
 }
 
 #[tokio::test]
-async fn a_grant_from_before_the_binding_adopts_the_url_it_is_first_used_with() {
+async fn a_grant_from_before_the_binding_migrates_at_an_equivalent_recorded_url() {
     let data = tempfile::tempdir().unwrap();
     let path = token_path(data.path(), "srv");
     let expiry = now() + 3600;
     save(&path, &json!({"access_token": "legacy", "expires_at": expiry, "authorization_id": "id-legacy",
         "resource": "https://mcp.example/mcp"})).unwrap();
-    let first = authorization(data.path(), data.path(), "srv", "https://mcp.example/mcp").await.unwrap()
-        .expect("a legacy grant stays usable at the URL it is first used with");
+    let first = authorization(data.path(), data.path(), "srv", "https://MCP.Example:443/mcp/").await.unwrap()
+        .expect("a legacy grant stays usable at an equivalent recorded URL");
     assert_eq!(first.bearer, "legacy");
     let stamped: Value = serde_json::from_str(&crate::secret::unseal(std::fs::read_to_string(&path).unwrap().trim()).unwrap()).unwrap();
     assert_eq!(stamped["server_url"], "https://mcp.example/mcp", "the first use records the URL");
     assert_eq!(stamped["expires_at"].as_i64(), Some(expiry), "adoption keeps the recorded expiry");
     assert!(authorization(data.path(), data.path(), "srv", "https://other.example/mcp").await.unwrap().is_none(),
         "a URL change after adoption is caught");
+}
+
+#[tokio::test]
+async fn a_legacy_grant_declines_a_changed_first_lookup_without_writing_or_refreshing() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route("/token", post({
+        let calls = calls.clone();
+        move || { calls.fetch_add(1, Ordering::SeqCst); async { Json(json!({"access_token":"fresh","expires_in":3600})) } }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let data = tempfile::tempdir().unwrap();
+    let path = token_path(data.path(), "srv");
+    let original = format!("{base}/mcp");
+    let changed = format!("{base}/other");
+    for expiry in [0, now() + 3600] {
+        for (provenance, requested) in [
+            (json!({"resource":original}), changed.as_str()),
+            (json!({}), original.as_str()),
+            (json!({"resource":"not a URL"}), original.as_str()),
+            (json!({"resource":original,"server_url":null}), original.as_str()),
+        ] {
+            let mut record = json!({"access_token":"legacy","refresh_token":"fixture","expires_at":expiry,
+                "authorization_id":"legacy-id","client_id":"fixture","token_endpoint":format!("{base}/token")});
+            record.as_object_mut().unwrap().extend(provenance.as_object().unwrap().clone());
+            save(&path, &record).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            assert!(current_authorization(data.path(), "srv", requested).unwrap().is_none());
+            assert!(!grant_bound_to(data.path(), "srv", requested));
+            assert!(authorization(data.path(), data.path(), "srv", requested).await.unwrap().is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), before, "a refused migration leaves the grant untouched");
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[test]
+fn a_corrupt_grant_is_not_reported_as_signed_in() {
+    let data = tempfile::tempdir().unwrap();
+    let path = token_path(data.path(), "srv");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "not a token record").unwrap();
+    assert!(!grant_bound_to(data.path(), "srv", "https://mcp.example/mcp"));
 }
 
 #[test]

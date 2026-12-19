@@ -1113,7 +1113,7 @@ pub(crate) fn grant_bound_to(data: &Path, server: &str, server_url: &str) -> boo
         return false;
     };
     let Ok(state) = crate::secret::unseal(text.trim()).and_then(|text| Ok(serde_json::from_str::<Value>(&text)?)) else {
-        return true;
+        return false;
     };
     binding::classify(&state, server_url) != Bound::Mismatch
 }
@@ -1148,9 +1148,8 @@ pub(crate) async fn authorization(profile: &(impl crate::profile_home::ProfileTa
     match binding::classify(&state, server_url) {
         Bound::Mismatch => return Ok(None),
         Bound::Legacy => {
-            // A record from a sign-in before the binding adopts the URL it is
-            // first used with, so a later URL change is caught. The grant's
-            // lock serializes this with sign-in and refresh.
+            // The pre-upgrade resource matched before any bearer was read or
+            // refreshed. Record that proven binding under the grant's lock.
             state[BINDING_KEY] = binding::binding_value(server_url);
             let _write = profile.lock_for_write()?;
             if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {

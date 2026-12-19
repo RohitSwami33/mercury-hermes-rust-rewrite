@@ -4,8 +4,8 @@
 //! edit of the server's URL. A token recorded for one server URL is therefore not
 //! usable at another: writes record the URL they were granted for, a record
 //! granted for a different URL reads as absent (so the server asks for sign-in
-//! instead), and a record saved before the binding existed adopts the URL it is
-//! first used with. Equivalent HTTP origins still share a grant.
+//! instead). A record saved before the binding existed migrates only when its
+//! recorded OAuth resource matches the configured URL. Equivalent URLs share a grant.
 
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -15,32 +15,22 @@ pub(super) const BINDING_KEY: &str = "server_url";
 
 /// `url` normalized for comparing a grant's server URL: HTTP origins compare
 /// case-insensitively with default ports dropped, trailing path slashes ignored,
-/// and path case and query values kept as written. `None` when nothing was
-/// given; a malformed or non-HTTP value is kept as written so it never reads as
-/// an unbound legacy grant.
+/// and path case and query values kept as written. Missing, malformed and non-HTTP
+/// values cannot establish provenance. User information and fragments are refused.
 pub(super) fn resource_key(url: &str) -> Option<String> {
     let raw = url.trim();
     if raw.is_empty() {
         return None;
     }
-    let Ok(parsed) = Url::parse(raw) else {
-        return Some(raw.to_owned());
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Some(raw.to_owned());
+    let parsed = Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.username().is_empty()
+        || parsed.password().is_some() || parsed.fragment().is_some() {
+        return None;
     }
     let Some(host) = parsed.host_str() else {
-        return Some(raw.to_owned());
+        return None;
     };
     let mut key = format!("{}://", parsed.scheme());
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        key.push_str(parsed.username());
-        if let Some(password) = parsed.password() {
-            key.push(':');
-            key.push_str(password);
-        }
-        key.push('@');
-    }
     key.push_str(host);
     if let Some(port) = parsed.port() {
         key.push(':');
@@ -50,10 +40,6 @@ pub(super) fn resource_key(url: &str) -> Option<String> {
     if let Some(query) = parsed.query() {
         key.push('?');
         key.push_str(query);
-    }
-    if let Some(fragment) = parsed.fragment() {
-        key.push('#');
-        key.push_str(fragment);
     }
     Some(key)
 }
@@ -67,7 +53,7 @@ pub(super) fn stored_binding(state: &Value) -> Option<String> {
 /// What a stored record's binding says about a request to one server URL.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Bound {
-    /// A record from before the binding existed: adopt the URL on first use.
+    /// A record without a binding whose recorded resource matches this URL.
     Legacy,
     /// Recorded for an equivalent server URL.
     Matches,
@@ -75,16 +61,18 @@ pub(super) enum Bound {
     Mismatch,
 }
 
-/// Classify a stored record against the server URL a request goes to. A URL
-/// with no comparable key keeps the record usable, as before the binding.
+/// Classify a stored record against the destination. Legacy migration requires
+/// the resource already present in the record, before any access or refresh.
 pub(super) fn classify(state: &Value, server_url: &str) -> Bound {
     let Some(binding) = resource_key(server_url) else {
-        return Bound::Matches;
+        return Bound::Mismatch;
     };
-    match stored_binding(state) {
-        None => Bound::Legacy,
-        Some(stored) if stored == binding => Bound::Matches,
-        Some(_) => Bound::Mismatch,
+    if state.get(BINDING_KEY).is_some() {
+        return if stored_binding(state).as_deref() == Some(binding.as_str()) { Bound::Matches } else { Bound::Mismatch };
+    }
+    match state.get("resource").and_then(Value::as_str).and_then(resource_key) {
+        Some(resource) if resource == binding => Bound::Legacy,
+        _ => Bound::Mismatch,
     }
 }
 
@@ -115,22 +103,27 @@ mod tests {
     }
 
     #[test]
-    fn malformed_and_non_http_values_are_not_unbound() {
+    fn malformed_and_non_http_values_cannot_establish_provenance() {
         assert_eq!(resource_key(""), None);
         assert_eq!(resource_key("   "), None);
-        assert_eq!(resource_key("not a url"), Some("not a url".to_owned()));
-        assert_eq!(resource_key("stdio://server"), Some("stdio://server".to_owned()));
+        assert_eq!(resource_key("not a url"), None);
+        assert_eq!(resource_key("stdio://server"), None);
+        assert_eq!(resource_key("https://user:secret@mcp.example/mcp"), None);
+        assert_eq!(resource_key("https://mcp.example/mcp#other"), None);
         assert_eq!(resource_key("https://[::1]:8443/mcp"), Some("https://[::1]:8443/mcp".to_owned()));
     }
 
     #[test]
-    fn a_legacy_record_adopts_the_url_and_a_record_from_another_url_does_not() {
-        let legacy = json!({"access_token": "a"});
+    fn a_legacy_record_migrates_only_at_its_recorded_resource() {
+        let legacy = json!({"access_token": "a", "resource":"https://mcp.example/mcp"});
         assert_eq!(classify(&legacy, "https://mcp.example/mcp"), Bound::Legacy);
+        assert_eq!(classify(&legacy, "https://other.example/mcp"), Bound::Mismatch);
+        assert_eq!(classify(&json!({"access_token":"a"}), "https://mcp.example/mcp"), Bound::Mismatch);
         let bound = json!({"access_token": "a", BINDING_KEY: "https://mcp.example/mcp"});
         assert_eq!(classify(&bound, "https://MCP.EXAMPLE:443/mcp/"), Bound::Matches);
         assert_eq!(classify(&bound, "https://other.example/mcp"), Bound::Mismatch);
         assert_eq!(classify(&json!({"access_token": "a", BINDING_KEY: "not a url"}), "https://mcp.example/mcp"), Bound::Mismatch);
-        assert_eq!(classify(&bound, "  "), Bound::Matches);
+        assert_eq!(classify(&bound, "  "), Bound::Mismatch);
+        assert_eq!(classify(&json!({"resource":"https://mcp.example/mcp", BINDING_KEY:null}), "https://mcp.example/mcp"), Bound::Mismatch);
     }
 }
