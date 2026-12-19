@@ -95,8 +95,11 @@ impl Hints {
         Clock::read().headers(headers)
     }
 
-    pub(super) fn with_body(mut self, value: &Value) -> Self {
-        let clock = Clock::read();
+    pub(super) fn with_body(self, value: &Value) -> Self {
+        self.with_body_at(value, Clock::read())
+    }
+
+    fn with_body_at(mut self, value: &Value, clock: Clock) -> Self {
         self.reset = self
             .reset
             .filter(|deadline| *deadline > clock.now)
@@ -107,7 +110,10 @@ impl Hints {
 
 impl ProviderFailure {
     pub(super) fn set_retry_after(&mut self, hints: Hints) {
-        let now = Instant::now();
+        self.set_retry_after_at(hints, Instant::now());
+    }
+
+    fn set_retry_after_at(&mut self, hints: Hints, now: Instant) {
         let live = |deadline: &Instant| *deadline > now;
         self.retry_until = match self.kind {
             FailureKind::RateLimit | FailureKind::Quota => hints
@@ -204,6 +210,43 @@ mod tests {
         let mut transient = ProviderFailure::new(FailureKind::Transient, "interrupted");
         transient.set_retry_after(Hints::default().with_body(&json!({"reset_after":60})));
         assert_eq!(transient.retry_until, None);
+    }
+
+    #[test]
+    fn header_resets_win_only_while_their_deadline_is_in_the_future() {
+        let time = clock();
+        let body = json!({"reset_after":42});
+        let next = time.now + Duration::from_secs(42);
+        for deadline in [time.now - Duration::from_nanos(1), time.now] {
+            let hints = Hints { reset: Some(deadline), ..Default::default() };
+            assert_eq!(hints.with_body_at(&body, time).reset, Some(next));
+            assert_eq!(hints.with_body_at(&json!({}), time).reset, None);
+        }
+        let future = time.now + Duration::from_nanos(1);
+        let hints = Hints { reset: Some(future), ..Default::default() };
+        assert_eq!(hints.with_body_at(&body, time).reset, Some(future));
+    }
+
+    #[test]
+    fn expired_deadlines_never_hide_a_later_rate_limit_reset() {
+        let now = Instant::now();
+        let future = now + Duration::from_secs(42);
+        for stale in [now - Duration::from_nanos(1), now] {
+            let hints = Hints { retry: Some(stale), reset: Some(future) };
+            let mut limited = ProviderFailure::new(FailureKind::RateLimit, "limit");
+            limited.retry_until = Some(stale);
+            limited.set_retry_after_at(hints, now);
+            assert_eq!(limited.retry_until, Some(future));
+            limited.set_retry_after_at(Hints { retry: Some(stale), reset: Some(stale) }, now);
+            assert_eq!(limited.retry_until, Some(future));
+
+            let mut transient = ProviderFailure::new(FailureKind::Transient, "retry");
+            transient.set_retry_after_at(hints, now);
+            assert_eq!(transient.retry_until, None);
+            let mut quota = ProviderFailure::new(FailureKind::Quota, "quota");
+            quota.set_retry_after_at(Hints { retry: None, reset: Some(stale) }, now);
+            assert_eq!(quota.retry_until, None);
+        }
     }
 
     #[test]
