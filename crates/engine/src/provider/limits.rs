@@ -75,7 +75,7 @@ static TOKEN_CAP: LazyLock<Regex> = LazyLock::new(|| {
         r"\(tpm\)",
         r"|\b(?:\d[\d,]*[km]?\s*tokens?|tokens?\s*(?:per minute|/min|limit)|too many tokens",
         r"|prompt is too long|context[_ ](?:length|window)(?:_exceeded)?|context size|maximum context",
-        r"|input is too long|input token count)\b",
+        r"|input token count)\b",
     ))
     .expect("token cap")
 });
@@ -142,10 +142,13 @@ pub(crate) fn byte_cap(message: &str) -> bool {
 pub(super) fn refused(status: Option<u16>, message: &str) -> Option<Limit> {
     let text = message.to_ascii_lowercase();
     match status {
-        Some(413) if named_outright(&text) => Some(Limit::Bytes),
         Some(413) if found(&TOKEN_CAP, &text) && !names_throttle(&text) => Some(Limit::Tokens),
         Some(413) if found(&BYTES, &text) => Some(Limit::Bytes),
+        Some(413) if found(&TIMED_QUOTA, &text) => Some(Limit::Throttle),
+        Some(413) if named_outright(&text) => Some(Limit::Bytes),
         Some(413) if names_throttle(&text) => Some(Limit::Throttle),
+        // "Input is too long" can refer to either unit. A stated byte limit wins.
+        Some(413) if text.contains("input is too long") => Some(Limit::Tokens),
         Some(413) => Some(Limit::Bytes),
         Some(400) if names_payload(&text) && !found(&TOKEN_CAP, &text) && !found(&OTHER_MAX_SIZE, &text) => Some(Limit::Bytes),
         Some(400) if byte_cap(message) => Some(Limit::Bytes),
@@ -320,7 +323,12 @@ mod tests {
             (Some(400), "content_too_large", "Bad request", true, true),
             (None, "REQUEST_TOO_LARGE", "Request too large", true, true),
             (None, "request_too_large", "Decoded body exceeds 50331648 bytes. Please retry after 10 seconds.", true, true),
+            (Some(400), "request_too_large", "Input is too long (maximum 20 MB)", true, true),
+            (Some(413), "request_too_large", "Input is too long", true, false),
             (Some(400), "request_too_large", "Limit of 8192 tokens", true, false),
+            (Some(400), "request_too_large", "request_too_large: too many tokens", true, false),
+            (Some(400), "payload_too_large", "Payload too large: maximum context length is 8192 tokens", true, false),
+            (Some(400), "request_too_large", "request_too_large: 6000 tokens/min", false, false),
             (Some(400), "request_too_large", "Context window exceeded", true, false),
             (None, "request_too_large", "context_length_exceeded", true, false),
             (Some(400), "request_too_large", "Quota of 6000 tokens/min", false, false),
@@ -343,6 +351,7 @@ mod tests {
         for error in [
             serde_json::json!({"message":"Request size exceeds the maximum limit of 1048576 bytes"}),
             serde_json::json!({"code":"request_too_large","message":"Request too large"}),
+            serde_json::json!({"message":"Request body too large: input is too long (maximum 20 MB)"}),
         ] {
             assert_http_body_limit(error).await;
         }
