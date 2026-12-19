@@ -70,9 +70,8 @@ fn loop_deadlines(shared: &Shared) -> Result<Vec<(String, Option<i64>)>> {
     let mut deadlines = ConversationWriter::session_loop_deadlines(shared.library.root())?;
     if !deadlines.is_empty() {
         let sessions = shared.library.authority_sessions()?;
-        let eligible: HashSet<_> = sessions.iter().filter(|summary| {
-            !summary.archived && !summary.bot.as_deref().is_some_and(|bot| bot.starts_with("group:"))
-        }).map(|summary| summary.id.as_str()).collect();
+        let eligible: HashSet<_> = sessions.iter().filter(|summary| session_loop::eligible(summary))
+            .map(|summary| summary.id.as_str()).collect();
         deadlines.retain(|(id, _)| eligible.contains(id.as_str()));
     }
     Ok(deadlines)
@@ -108,7 +107,7 @@ pub(super) async fn service_session_loops(shared: &Arc<Shared>, checked_through:
                 view.authority.receipts.iter().find(|receipt| receipt.status != "terminal")
                     .is_some_and(|head| head.status == "queued" && head.loop_occurrence.as_ref() == Some(active))
             });
-            (state.due(checked_through), queued)
+            (state.due_for(&session, checked_through), queued)
         };
         if let Some(occurrence) = occurrence {
             // Capacity and provider errors leave the occurrence due for the next poll.
