@@ -1049,10 +1049,10 @@ impl Mercury {
         )
     }
     fn append_streamed_text(&mut self, frames: &[Value]) {
-        let Some(turn) = self.history.turns.last_mut().filter(|turn| turn.status == mercury_engine::Status::Running) else { return };
+        let Some((turn, mut row)) = self.streaming_parts() else { return };
         if !matches!(turn.entries.last(), Some(Entry::Assistant { calls, .. }) if calls.is_empty()) {
             turn.entries.push(Entry::Assistant { continuation: None, text: String::new(), calls: vec![] });
-            if let Some(items) = self.rendered.last_mut() { items.push(Some(markdown::Content::parse(""))); }
+            if let Some(items) = row.as_deref_mut() { items.push(Some(markdown::Content::new())); }
         }
         let Some(Entry::Assistant { text, .. }) = turn.entries.last_mut() else { return };
         let start = text.len();
@@ -1067,10 +1067,11 @@ impl Mercury {
         }
         if start != text.len() {
             let suffix = &text[start..];
-            if let Some(Some(content)) = self.rendered.last_mut().and_then(|items| items.last_mut()) {
+            if let Some(Some(content)) = row.and_then(|items| items.last_mut()) {
                 content.push_str(suffix);
             }
-            self.statusbar.streamed(suffix.len());
+            let bytes = suffix.len();
+            self.statusbar.streamed(bytes);
         }
     }
 
@@ -1078,19 +1079,13 @@ impl Mercury {
     /// provider thinks before it writes, so the fold sits above the text that follows.
     fn append_streamed_thinking(&mut self, frame: &Value) {
         let Some(delta) = frame["payload"]["text"].as_str().filter(|delta| !delta.is_empty()) else { return };
-        let index = match self.history.turns.len().checked_sub(1) {
-            Some(index) => index,
-            None => return,
-        };
-        let turn = match self.history.turns.last_mut() {
-            Some(turn) if turn.status == mercury_engine::Status::Running => turn,
-            _ => return,
-        };
+        let Some(index) = self.history.turns.len().checked_sub(1) else { return };
+        let Some((turn, row)) = self.streaming_parts() else { return };
         if !matches!(turn.entries.last(), Some(Entry::Assistant { calls, .. }) if calls.is_empty()) {
             turn.entries.push(Entry::Assistant { continuation: None, text: String::new(), calls: vec![] });
             // The text that follows streams into this slot: an empty slot, not an absent one, or the
             // reply never renders.
-            if let Some(items) = self.rendered.last_mut() { items.push(Some(markdown::Content::parse(""))); }
+            if let Some(items) = row { items.push(Some(markdown::Content::new())); }
         }
         let entry = turn.entries.len() - 1;
         self.chat.thinking.entry((index, entry)).or_default().push_str(delta);
@@ -1304,7 +1299,7 @@ impl Mercury {
                     }
                 }
             }
-            Update::Snapshot(snapshot) => {
+            Update::Snapshot { fields: snapshot, history } => {
                 let was_running = self.running;
                 let was_ready = self.chat.ready;
                 if matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
@@ -1340,8 +1335,8 @@ impl Mercury {
                     self.chat.draft_loaded = true;
                     keep_typed = typed;
                 }
-                let mut history = match remote::history(&snapshot) {
-                    Ok(h) => h,
+                let mut history = match history {
+                    Ok(h) => *h,
                     Err(e) => {
                         self.chat.approval = Default::default();
                         self.error(e);
@@ -1494,11 +1489,9 @@ impl Mercury {
                     // A steer or redirect closes the streamed segment; the engine records it as a user
                     // entry, and the reply that follows restarts its offsets in a new assistant entry.
                     "message.correction" => {
-                        if let Some(turn) = self.history.turns.last_mut()
-                            .filter(|t| t.status == mercury_engine::Status::Running)
-                        {
+                        if let Some((turn, row)) = self.streaming_parts() {
                             turn.entries.push(Entry::User { text: p["text"].as_str().unwrap_or_default().into() });
-                            if let Some(items) = self.rendered.last_mut() {
+                            if let Some(items) = row {
                                 items.push(None);
                             }
                         }
@@ -1615,6 +1608,7 @@ impl Mercury {
                         self.tabs.committed(&current.id);
                     }
                     self.save_tabs();
+                    followup = self.follow_submission();
                 }
             }
         }

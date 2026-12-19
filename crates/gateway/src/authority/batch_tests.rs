@@ -145,10 +145,9 @@ mod tests {
             ("other options", |row| row.options.provider_group = Some("other".into())),
             ("loop wake", |row| row.loop_occurrence = Some(LoopOccurrence { loop_id: "loop".into(), ordinal: 1 })),
             ("channel input", |row| row.channel = Some(ChannelExecution::default())),
-            ("group member", |row| row.group = Some(GroupMember {
-                round: "round".into(), name: "name".into(), display: "display".into(),
-                title: "title".into(), first: true,
-            })),
+            ("group member", |row| row.group = Some(serde_json::from_value(json!({
+                "round":"round", "name":"name", "display":"display", "title":"title", "first":true
+            })).unwrap())),
         ];
         for (label, change) in boundaries {
             let mut follower = receipt("b", "second");

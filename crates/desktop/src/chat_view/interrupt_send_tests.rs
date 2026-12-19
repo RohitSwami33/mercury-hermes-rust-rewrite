@@ -142,7 +142,7 @@ fn an_interrupting_send_waits_for_a_loading_attachment() {
 fn a_snapshot_names_the_turn_an_interrupt_would_replace() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
-        let _ = app.gateway_update(remote::Update::Snapshot(json!({
+        let _ = app.gateway_update(remote::Update::snapshot(json!({
             "messages":[],
             "info":{},
             "running":true,
@@ -152,7 +152,7 @@ fn a_snapshot_names_the_turn_an_interrupt_would_replace() {
         assert!(app.chat.pending_queue.iter().all(|entry| entry.id != "turn-started"),
             "the started turn is not a queued row");
 
-        let _ = app.gateway_update(remote::Update::Snapshot(json!({
+        let _ = app.gateway_update(remote::Update::snapshot(json!({
             "messages":[], "info":{}, "running":false, "pending":[]
         })));
         assert_eq!(app.chat.active_admission, None, "a finished turn leaves nothing to replace");

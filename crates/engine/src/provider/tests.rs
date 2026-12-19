@@ -1,3 +1,4 @@
+mod interrupted_batch;
 use super::*;
 use axum::{
     Json, Router,
@@ -1020,7 +1021,7 @@ fn a_stopped_reply_stays_in_the_conversation_with_every_tool_call_answered() {
     let roles: Vec<_> = sent.iter().map(|message| message["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["system", "user", "assistant", "tool", "tool", "assistant", "user", "assistant", "user", "assistant", "user"]);
     assert_eq!(sent[3]["content"], "contents");
-    assert!(sent[4]["content"].as_str().unwrap().contains("stopped before this tool ran"));
+    assert!(sent[4]["content"].as_str().unwrap().contains("outcome is unconfirmed"));
     assert!(sent[7]["content"].as_str().unwrap().starts_with("Half a") && sent[7].get("tool_calls").is_none());
     assert!(!serde_json::to_string(&sent).unwrap().contains("secret detail"));
     anthropic_body("claude-fixture", sent, &[]).unwrap();
@@ -1557,6 +1558,8 @@ async fn an_exhausted_balance_is_a_quota_failure_that_shows_the_upstream_code() 
         FailureKind::Transient
     );
 }
+
+mod rate_limits;
 
 #[tokio::test]
 async fn rate_limit_and_long_service_retry_after_preserve_the_route_cooldown() {
