@@ -911,6 +911,10 @@ mod tests {
         assert_eq!(overflow_budget(&provider, 400_000, &bytes), 300_000);
         assert_eq!(overflow_budget(&provider, 1_200_000, &bytes), 562_500);
         assert_eq!(overflow_budget(&provider, 800, &bytes), 1_024);
+        let coded = crate::provider::provider_error(&json!({
+            "status":400, "error":{"code":"request_too_large","message":"Request too large"}
+        }));
+        assert_eq!(overflow_budget(&provider, 400_000, &coded), 300_000);
         assert_eq!(WINDOWS.lock().unwrap().get(&key).copied(), Some(1_000_000));
 
         let tokens = crate::provider::provider_error(&json!({
