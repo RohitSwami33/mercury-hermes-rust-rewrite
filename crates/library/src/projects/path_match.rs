@@ -73,6 +73,8 @@ mod tests {
 
     #[test]
     fn roots_and_platform_separators_remain_distinct() {
+        assert!(path_within(Path::new("work"), Path::new("work/notes")));
+        assert!(!path_within(Path::new("c:"), Path::new("c:/work")));
         assert!(path_within(Path::new("/"), Path::new("/repo/child")));
         assert!(path_within(Path::new("/"), Path::new("/")));
         assert!(!path_within(Path::new(""), Path::new("/")));

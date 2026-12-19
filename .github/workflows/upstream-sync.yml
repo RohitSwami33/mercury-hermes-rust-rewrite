@@ -1,5 +1,5 @@
 name: Upstream sync
-# Once a day, takes the next batch of the upstream agent (NousResearch/hermes-agent) commits after
+# When manually dispatched, takes the next batch of the upstream agent (NousResearch/hermes-agent) commits after
 # upstream/UPSTREAM_REF and opens a draft PR here to port them to Rust. The PR starts with the
 # porting brief (scripts/upstream-brief.sh) and the new upstream ref; the Rust-only check in
 # build.yml fails it until the port is in Rust, or its brief says no port is needed. Merging it
@@ -11,8 +11,6 @@ name: Upstream sync
 # start on the first push to the PR. Settings › Actions › "Allow GitHub Actions to create pull
 # requests" must be on.
 on:
-  schedule:
-    - cron: '23 6 * * *'
   workflow_dispatch:
     inputs:
       batch:

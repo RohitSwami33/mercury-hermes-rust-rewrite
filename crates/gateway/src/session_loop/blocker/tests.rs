@@ -220,6 +220,7 @@ async fn open(root: &std::path::Path) -> crate::RunningGateway {
         Config {
             api_key: String::new(),
             base_url: "http://127.0.0.1:1/v1".into(),
+            model: "goal-fixture".into(),
             ..Default::default()
         },
     ))
@@ -359,7 +360,7 @@ async fn only_a_fresh_operator_receipt_with_an_intact_same_session_snapshot_coun
         assert!(evidence(&view, &condition).is_none());
         view.authority.receipts[0] = old.clone();
         view.authority.receipts[0].status = "unknown".into();
-        assert!(!idle(&view));
+        assert!(!idle(&session, &view));
         assert!(evidence(&view, &condition).is_none());
         view.authority.receipts[0] = old;
         view.history.turns[0].attachments.clear();
@@ -494,3 +495,5 @@ async fn a_native_single_bot_uses_one_check_but_a_group_cannot_claim_or_resume()
     assert_eq!(snapshot()["blocker_checks"], 1);
     gateway.shutdown().await.unwrap();
 }
+
+mod children;

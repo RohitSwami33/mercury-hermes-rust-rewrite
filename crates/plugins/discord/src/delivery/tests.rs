@@ -1301,3 +1301,50 @@ async fn forum_starter_is_published_once_and_returns_the_same_destination_identi
     );
     gateway.shutdown().await.unwrap();
 }
+
+#[test]
+fn table_segments_preserve_cells_and_retry_identity() {
+    crate::messaging::test_support::check_table_delivery(
+        CONTENT_LIMIT,
+        Room {
+            kind: RoomKind::Group,
+            chat: "301".into(),
+            thread: Some("302".into()),
+        },
+        render::prepare,
+    );
+}
+
+#[test]
+fn discord_counts_exact_limits_and_splits_a_single_oversized_cluster_losslessly() {
+    // A grapheme crossing the reserved closing fence moves intact.
+    let accent = "e\u{301}";
+    let prefix = "x".repeat(CONTENT_LIMIT - 9);
+    assert_eq!(
+        render::split_markdown(&format!("```\n{prefix}{accent}")),
+        [format!("```\n{prefix}\n```"), format!("```\n{accent}\n```")]
+    );
+    let plain = "x".repeat(CONTENT_LIMIT - 1);
+    assert_eq!(
+        render::split_markdown(&format!("{plain}{accent}")),
+        [plain, accent.to_owned()]
+    );
+
+    let exact = "x".repeat(CONTENT_LIMIT);
+    assert_eq!(render::split_markdown(&exact), [exact]);
+    let cluster = format!("a{}", "\u{301}".repeat(CONTENT_LIMIT + 2));
+    let parts = render::split_markdown(&cluster);
+    assert_eq!(parts.iter().map(|p| measure(p)).collect::<Vec<_>>(), [CONTENT_LIMIT, 3]);
+    assert_eq!(parts.concat(), cluster);
+
+    // The cluster fits on its own, but each split needs both fences.
+    let body = format!("🪐{}", "\u{301}".repeat(CONTENT_LIMIT - 8));
+    let parts = render::split_markdown(&format!("```\n{body}"));
+    let mut recovered = String::new();
+    for piece in parts {
+        assert!(measure(&piece) <= CONTENT_LIMIT);
+        let code = piece.strip_prefix("```\n").unwrap().strip_suffix("```").unwrap();
+        recovered.push_str(code.trim_end_matches('\n'));
+    }
+    assert_eq!(recovered, body);
+}

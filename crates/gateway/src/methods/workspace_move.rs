@@ -1,6 +1,5 @@
-//! `session.workspace.move`: re-home a stored session at a new cwd. The
-//! catalog records the move first; a live agent then follows, even while
-//! its turn runs, so tools never keep the workspace the session left.
+//! `session.workspace.move` commits the catalog and saved cwd before switching
+//! the live chat and its member engines to one pre-opened workspace.
 use super::*;
 
 fn not_found(message: &str) -> RpcError {
@@ -106,9 +105,7 @@ impl Shared {
         Ok(Some(project.id))
     }
 
-    /// `session.workspace.move`: re-home a stored session at a new cwd. The
-    /// catalog records the move first; a live agent then follows, even while
-    /// its turn runs, so tools never keep the workspace the session left.
+    /// Pin the catalog observed by a picker, or the one at request admission.
     pub(super) async fn session_workspace_move(
         self: &Arc<Self>,
         params: &Value,
@@ -116,91 +113,144 @@ impl Shared {
     ) -> RpcResult {
         let target = session_address(params, "session_key required")?;
         let cwd = workspace_target(params)?;
+        let revision = match params.get("expected_catalog_revision") {
+            Some(value) => Some(value.as_i64().ok_or_else(|| RpcError::invalid(
+                "expected_catalog_revision must be an integer",
+            ))?),
+            None => self.library.catalog_revision(),
+        };
         let expected = self.authorize_workspace_destination(peer, &cwd, &["set_session_cwd"])?;
-        self.move_session_to_workspace(target, cwd, peer, expected).await
+        self.move_session_to_workspace(target, cwd, peer, expected, revision).await
     }
 
-    /// Rehome an explicitly addressed chat or the child just created by a stored branch.
-    /// A member's destination was authorized against a pinned project ID.
+    /// Rehome an explicitly addressed chat or the child of a stored branch.
     pub(super) async fn move_session_to_workspace(
         self: &Arc<Self>,
         target: String,
-        cwd: std::path::PathBuf,
+        cwd: PathBuf,
         peer: &Peer,
         expected_project: Option<String>,
+        revision: Option<i64>,
     ) -> RpcResult {
         let library = self.library.clone();
         let target_for_store = target.clone();
-        let stored = blocking(move || {
+        let original = blocking(move || {
             library.resolve_session_id(&target_for_store)?
-                .map(|id| library.session(&id))
-                .transpose()
+                .map(|id| library.session(&id)).transpose()
         }).await?;
         if let Some(actor) = &peer.member {
-            let source = stored.as_ref().ok_or_else(crate::teams::denied)?;
+            let source = original.as_ref().ok_or_else(crate::teams::denied)?;
             self.authorize_member_session(actor, source, &["set_session_cwd"])?;
         }
-        let (branch, root) = git_info(&cwd).await;
-        // Serialize with session open: a stored-only chat's settings must move
-        // with its catalog record before anyone can reopen its old explicit cwd.
-        let sessions = self.sessions.lock().await;
-        let live = sessions.get(stored.as_ref().map_or(&target, |summary| &summary.id)).cloned();
-        let moved = if let Some(original) = stored {
-            let library = self.library.clone();
-            let cwd = cwd.clone();
-            let stored_only = live.is_none();
-            Some(blocking(move || {
-                let saved = stored_only.then(|| Settings::read(&original.directory)).transpose()?
-                    .map(|settings| settings_at_workspace(settings, &cwd));
-                let moved = match expected_project {
-                    Some(expected) => library.move_session_workspace_checked(&original.id, &cwd, &expected)?,
-                    None => library.move_session_workspace(&original.id, &cwd)?,
-                };
-                if let Some(saved) = saved
-                    && let Err(error) = saved.save(&moved.directory)
-                {
-                    library.move_session(&original.id, original.project_id.as_deref())
-                        .with_context(|| format!("Could not restore the previous project after saving the workspace failed: {error:#}"))?;
-                    return Err(error);
-                }
-                Ok(moved)
-            }).await?)
-        } else if live.is_none() {
-            return Err(not_found("session not found"));
+        let stored = if let Some(original) = original {
+            let live = self.sessions.lock().await.get(&original.id).cloned();
+            let metadata = match live {
+                Some(session) => lock(&session.settings).metadata_revision,
+                None => Settings::read(&original.directory).map_err(RpcError::internal)?.metadata_revision,
+            };
+            Some(WorkspaceMove { library: self.library.clone(), original, metadata, expected_project, revision })
         } else {
             None
         };
-        drop(sessions);
-        if let Some(session) = live {
-            {
-                let mut engine = session.engine.lock().await;
-                engine.set_workspace_root(&cwd).map_err(RpcError::internal)?;
-                let mut members = session.member_engines.lock().await;
-                for variant in members.values_mut() {
-                    variant.set_workspace_root(&cwd).map_err(RpcError::internal)?;
+        let (branch, root) = git_info(&cwd).await;
+        let id = stored.as_ref().map_or(&target, |plan| &plan.original.id);
+        let sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get(id).cloned() {
+            // Pin the live writer, but never block other chats on a running turn.
+            drop(sessions);
+            session.change_workspace(&cwd, false, |previous, saved| {
+                if let Some(plan) = stored {
+                    return plan.commit(&cwd, previous, saved).map(Some);
                 }
-            }
-            // Lock order matches `session.cwd.set`: summary, settings, config, view.
-            let save_result = {
-                let mut summary = lock(&session.summary);
-                if let Some(moved) = &moved {
-                    summary.project_id = moved.project_id.clone();
-                }
-                let mut settings = lock(&session.settings);
-                let _config = lock(&session.config);
-                let mut view = lock(&session.view);
-                let saved = settings_at_workspace(settings.clone(), &cwd);
-                let result = saved.save(&session.dir);
-                if result.is_ok() {
-                    *settings = saved;
-                    view.revision += 1;
-                }
-                result
-            };
-            save_result.map_err(RpcError::internal)?;
-            let info = self.info(&session);
-            self.emit(&session, "session.info", info);
+                saved.save(&session.dir)?;
+                Ok(None)
+            }).await?;
+            self.emit(&session, "session.info", self.info(&session));
+        } else {
+            let plan = stored.ok_or_else(|| not_found("session not found"))?;
+            let destination = cwd.clone();
+            // Exclude local opens while moving. The writer also fences other processes.
+            blocking(move || plan.commit_closed(&destination)).await?;
+            drop(sessions);
         }
         Ok(json!({"cwd": cwd, "branch": branch, "git_repo_root": root}))
+    }
+}
+
+struct WorkspaceMove {
+    library: mercury_library::Library,
+    original: SessionSummary,
+    metadata: u64,
+    expected_project: Option<String>,
+    revision: Option<i64>,
+}
+
+impl WorkspaceMove {
+    fn commit_closed(&self, cwd: &Path) -> Result<()> {
+        let dir = &self.original.directory;
+        let (_writer, _) = ConversationWriter::open(dir)?;
+        let previous = Settings::read(dir)?;
+        let saved = settings_at_workspace(previous.clone(), cwd);
+        self.commit(cwd, &previous, &saved)?;
+        Ok(())
+    }
+
+    fn commit(&self, cwd: &Path, previous: &Settings, saved: &Settings) -> Result<SessionSummary> {
+        ensure!(previous.metadata_revision == self.metadata, "The chat changed. Retry the workspace move.");
+        let dir = &self.original.directory;
+        self.library.move_session_workspace_at(
+            &self.original.id, cwd, self.expected_project.as_deref(), self.revision, || {
+                let path = dir.join("gateway.json");
+                let on_disk = path.is_file().then(|| Settings::read(dir)).transpose()?;
+                saved.save(dir)?;
+                Ok(move || {
+                    if let Some(original) = on_disk {
+                        original.save(dir)
+                    } else {
+                        fs::remove_file(path).map_err(Into::into)
+                    }
+                })
+            },
+        )
+    }
+}
+
+impl LiveSession {
+    /// Acquire the engine and member writers in turn order. Once the durable
+    /// write succeeds, publishing to every view needs no I/O or await.
+    pub(crate) async fn change_workspace(
+        &self,
+        cwd: &Path,
+        require_idle: bool,
+        persist: impl FnOnce(&Settings, &Settings) -> Result<Option<SessionSummary>>,
+    ) -> std::result::Result<(), RpcError> {
+        let mut engine = self.engine.lock().await;
+        let mut members = self.member_engines.lock().await;
+        let opened = tools::Context::new(cwd)
+            .context("The workspace must be an existing folder that Mercury can open")
+            .map_err(RpcError::internal)?;
+        if opened.workspace_root() != cwd {
+            return Err(RpcError::invalid("The workspace changed. Choose it again."));
+        }
+        let mut summary = lock(&self.summary);
+        let mut settings = lock(&self.settings);
+        let _config = lock(&self.config);
+        let mut view = lock(&self.view);
+        if require_idle && view.running {
+            return Err(RpcError::fenced(
+                "session_busy", "Change the working directory after the turn finishes", &view,
+            ));
+        }
+        let saved = settings_at_workspace(settings.clone(), cwd);
+        if let Some(moved) = persist(&settings, &saved).map_err(RpcError::internal)? {
+            summary.project_id = moved.project_id;
+        }
+        engine.adopt_workspace(&opened);
+        for variant in members.values_mut() {
+            variant.adopt_workspace(&opened);
+        }
+        *settings = saved;
+        view.revision += 1;
+        Ok(())
     }
 }
