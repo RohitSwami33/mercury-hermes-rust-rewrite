@@ -15,6 +15,7 @@ async fn discovers_registers_signs_in_and_refreshes() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let issuer = base.clone();
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let app = Router::new()
         .route("/.well-known/oauth-protected-resource/mcp", get({ let i = issuer.clone(); move || async move { Json(json!({"authorization_servers":[i]})) } }))
         .route("/.well-known/oauth-authorization-server", get({ let i = issuer.clone(); move || async move { Json(json!({"authorization_endpoint":format!("{i}/authorize"),"token_endpoint":format!("{i}/token"),"registration_endpoint":format!("{i}/register")})) } }))
@@ -23,7 +24,17 @@ async fn discovers_registers_signs_in_and_refreshes() {
             let refresh = body.contains("grant_type=refresh_token");
             Json(json!({"access_token": if refresh { "fresh" } else { "first" },"refresh_token":"r-1","expires_in": if refresh { 3600 } else { 0 }}))
         }))
-        .route("/authorize", get(|Query(q): Query<std::collections::HashMap<String, String>>| async move { assert_eq!(q["code_challenge_method"], "S256"); "ok" }));
+        .route("/authorize", get(|Query(q): Query<std::collections::HashMap<String, String>>| async move { assert_eq!(q["code_challenge_method"], "S256"); "ok" }))
+        .layer(axum::middleware::from_fn({
+            let requests = requests.clone();
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let requests = requests.clone();
+                async move {
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    next.run(request).await
+                }
+            }
+        }));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
     let data = tempfile::tempdir().unwrap();
     // The "browser": follow the authorize URL's redirect_uri with a code and the same state.
@@ -35,6 +46,15 @@ async fn discovers_registers_signs_in_and_refreshes() {
     };
     sign_in(data.path(), data.path(), "srv", &format!("{base}/mcp"), open).await.unwrap();
     let path = token_path(data.path(), "srv");
+    let saved = std::fs::read(&path).unwrap();
+    let before = requests.load(std::sync::atomic::Ordering::SeqCst);
+    for fragment in ["#other", "#"] {
+        assert!(sign_in(data.path(), data.path(), "srv", &format!("{base}/mcp{fragment}"), |_| {
+            panic!("an invalid resource must fail before authorization");
+        }).await.is_err());
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), before, "invalid resources must fail before discovery");
+        assert_eq!(std::fs::read(&path).unwrap(), saved, "a rejected sign-in preserves the saved grant");
+    }
     let original: Value = serde_json::from_str(&crate::secret::unseal(&std::fs::read_to_string(&path).unwrap()).unwrap()).unwrap();
     assert_eq!(original["server_url"], format!("{base}/mcp"), "sign-in records the URL the grant was granted for");
     let grant = authorization(data.path(), data.path(), "srv", &format!("{base}/mcp")).await.unwrap().unwrap();

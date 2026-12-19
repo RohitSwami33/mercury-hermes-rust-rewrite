@@ -177,6 +177,7 @@ fn validated_client_redirect(uri: &str) -> std::result::Result<String, FlowError
 pub async fn sign_in(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), data: &Path, server: &str, url: &str, open: impl Fn(&str)) -> Result<()> {
     let client = client()?;
     let server_url = https(url)?;
+    let resource_key = binding::resource_key(server_url.as_str()).context("Invalid MCP server resource URL")?;
     // One aggregate deadline bounds discovery and registration. The
     // token exchange has a separate deadline after user interaction.
     let deadline = std::time::Instant::now() + DISCOVERY_BUDGET;
@@ -212,7 +213,7 @@ pub async fn sign_in(profile: &(impl crate::profile_home::ProfileTarget + ?Sized
     let _write = profile.lock_for_write()?;
     let mut grant = json!({"access_token":access,"refresh_token":tokens["refresh_token"],"expires_at":expires_at(&tokens)?,
         "authorization_id":random(24),"client_id":client_id,"token_endpoint":token_endpoint.as_str(),"resource":server_url.as_str()});
-    grant[BINDING_KEY] = binding::binding_value(server_url.as_str());
+    grant[BINDING_KEY] = json!(resource_key);
     save(&path, &grant)
 }
 
