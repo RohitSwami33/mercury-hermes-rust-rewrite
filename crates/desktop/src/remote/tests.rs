@@ -1414,3 +1414,27 @@ async fn attaching_a_stock_session_reaches_the_gateway_instead_of_answering_noth
     let local = Connection::new(root.path().to_owned(), Route::Local, Config::default());
     assert!(local.attach_session("saved").await.is_ok(), "a local chat needs no attach");
 }
+
+#[tokio::test]
+async fn prepared_snapshots_keep_authority_and_drop_wire_history() {
+    let wire = json!({
+        "messages": [{"role":"user", "text":"one"}],
+        "inflight":{"user":"two", "assistant":"partial"},
+        "running":true, "last_sequence":32, "prompts":[{"prompt_id":"ask"}]
+    });
+    let expected = history(&wire).unwrap();
+    let Update::Snapshot { fields, history: Ok(stock) } = prepare_snapshot(wire).await else { panic!("missing stock history") };
+    assert_eq!(*stock, expected);
+    assert_eq!(fields["last_sequence"], 32);
+    assert_eq!(fields["prompts"][0]["prompt_id"], "ask");
+    assert!(fields.get("messages").is_none() && fields.get("inflight").is_none());
+    assert!(fields.get("native_history").is_none());
+    let Update::Snapshot { fields, history: Ok(native) } = prepare_snapshot(json!({
+        "native_history": expected, "messages": [{"role":"user","text":"different"}]
+    })).await else { panic!("missing native history") };
+    assert_eq!(*native, expected);
+    assert_eq!(fields.get("native_history"), Some(&Value::Null));
+    assert!(fields.get("messages").is_none());
+    assert!(matches!(prepare_snapshot(json!({"native_history":false,"messages":[]})).await,
+        Update::Snapshot { history: Err(_), .. }));
+}

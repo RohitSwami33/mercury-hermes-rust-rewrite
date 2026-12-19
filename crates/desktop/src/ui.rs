@@ -4,6 +4,7 @@ use crate::i18n::tr;
 use super::*;
 use crate::appearance::text;
 use mercury_engine::Status;
+use super::chat_scroll::Direction;
 use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
     widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
@@ -829,7 +830,7 @@ impl Mercury {
             ].spacing(3)).padding(6).width(180).style(move |_| panel(p.background, 8.0, Some(p.border))));
         }
         if !self.follow_stream && self.running {
-            content = content.push(container(button(icon("arrow-down", 14, palette(self.dark).muted)).on_press(Message::JumpToLatest).padding(6).style(quiet_button)).center_x(Fill));
+            content = content.push(container(button(icon("arrow-down", 14, palette(self.dark).muted)).on_press(Message::HistoryPage(self.run_id, Direction::Latest)).padding(6).style(quiet_button)).center_x(Fill));
         }
         if !self.draft_files.files.is_empty() || self.draft_files.pending>0 {
             content=content.push(container(self.draft_files.view().map(Message::Attachment)).padding([2,16]));
@@ -931,13 +932,37 @@ impl Mercury {
         layers.width(Fill).height(Fill).into()
     }
 
+    fn append_routine_status<'a>(&self, mut messages: widget::Column<'a, Message>, p: Palette) -> widget::Column<'a, Message> {
+        // A routine's chat shows its run live while the scheduler executes it; the finished turn replaces this.
+        if let (Some(current), Some(library)) = (&self.current, &self.library) && current.title.starts_with("Routine · ")
+            && let Some(job) = super::routine_chats::job_of(library, &current.id) && let Some(secs) = self.scheduled.live(&job) {
+            let status = crate::tr_format!("Running now · {}:{:02}", "运行中 · {}:{:02}", "執行中 · {}:{:02}", secs / 60, secs % 60);
+            messages = messages.push(container(row![icon("watch", 12, p.accent), text(status).size(11).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center)).padding([0, 12]));
+        }
+        messages
+    }
+
+    fn history_button(&self, direction: Direction, label: &'static str) -> Element<'_, Message> {
+        container(button(text(label).size(12)).style(quiet_button).padding([6, 12])
+            .on_press(Message::HistoryPage(self.run_id, direction))).center_x(Fill).into()
+    }
+
     fn transcript(&self, hud: bool) -> Element<'_, Message> {
         let portal = self.artwork.is_some();
         let p = palette(self.dark);
         let imported = self.current.as_ref().is_some_and(|s| matches!(s.source, mercury_library::SessionSource::Upstream { .. }));
         let mut messages = column![].spacing(18).padding([20, 24]);
         if imported { messages = messages.push(text(tr("Imported session · Historical tool records do not establish approval in this app.")).size(11).color(p.muted)); }
-        for (turn_index, turn) in self.history.turns.iter().enumerate() {
+        let visible_turns = self.visible_turns();
+        if visible_turns.start > 0 {
+            messages = messages.push(self.history_button(Direction::Earlier, tr("Show earlier messages")));
+        }
+        let mut settings = markdown::Settings::with_text_size(appearance::chat_size(13.0), theme_for(self.dark));
+        settings.style.font = appearance::font();
+        settings.style.inline_code_font = Font::with_name("JetBrains Mono");
+        settings.style.code_block_font = Font::with_name("JetBrains Mono");
+        for turn_index in visible_turns.clone() {
+            let turn = &self.history.turns[turn_index];
             let mut turn_block = column![].spacing(18).width(Fill);
             let (visible, speaker) = super::group_prompt(&turn.prompt);
             if !visible.is_empty() || !turn.attachments.is_empty() {
@@ -984,11 +1009,7 @@ impl Mercury {
                         }
                         if body.is_empty() && calls.is_empty() {
                             assistant = assistant.push(text(if turn.status == Status::Running { tr("Thinking…") } else { tr("No text response.") }).size(12).color(p.muted));
-                        } else if let Some(Some(content)) = self.rendered.get(turn_index).and_then(|r| r.get(entry_index)) {
-                            let mut settings = markdown::Settings::with_text_size(appearance::chat_size(13.0), theme_for(self.dark));
-                            settings.style.font = appearance::font();
-                            settings.style.inline_code_font = Font::with_name("JetBrains Mono");
-                            settings.style.code_block_font = Font::with_name("JetBrains Mono");
+                        } else if let Some(Some(content)) = self.rendered.get(turn_index - visible_turns.start).and_then(|r| r.get(entry_index)) {
                             assistant = assistant.push(markdown::view_with(content.items(), settings, &Reply));
                         }
                         // Completed calls are represented by the result group. Keep unanswered
@@ -1052,12 +1073,13 @@ impl Mercury {
             }
             messages = messages.push(container(turn_block).id(super::chat_scroll::turn_id(hud, turn_index)).width(Fill));
         }
-        // A routine's chat shows its run live while the scheduler executes it; the finished turn replaces this.
-        if let (Some(current), Some(library)) = (&self.current, &self.library) && current.title.starts_with("Routine · ")
-            && let Some(job) = super::routine_chats::job_of(library, &current.id) && let Some(secs) = self.scheduled.live(&job) {
-            let status = crate::tr_format!("Running now · {}:{:02}", "运行中 · {}:{:02}", "執行中 · {}:{:02}", secs / 60, secs % 60);
-            messages = messages.push(container(row![icon("watch", 12, p.accent), text(status).size(11).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center)).padding([0, 12]));
+        if visible_turns.end < self.history.turns.len() {
+            messages = messages.push(row![
+                self.history_button(Direction::Newer, tr("Show newer messages")),
+                self.history_button(Direction::Latest, tr("Jump to latest")),
+            ].spacing(8));
         }
+        messages = self.append_routine_status(messages, p);
         for approval in &self.approvals { messages = messages.push(self.approval_view(approval)); }
         // The portal stage reads as one centred column (--portal conversation width), like the composer.
         let column: Element<'_, Message> = if self.artwork.is_some() && !hud { container(container(messages).max_width(portal_shell::CONVERSATION_WIDTH + 48.0)).center_x(Fill).into() } else { container(messages).width(Fill).into() };
@@ -1595,3 +1617,7 @@ impl<'a> markdown::Viewer<'a, Message> for Reply {
 #[cfg(test)]
 #[path = "tool_summary_view_tests.rs"]
 mod tool_summary_view_tests;
+
+#[cfg(test)]
+#[path = "transcript_tests.rs"]
+mod transcript_tests;
