@@ -2691,7 +2691,6 @@ mod commandcode_tests {
                 retry_until: None,
                 cooldown_route: None,
                 committed: false,
-                byte_cap: false,
             }.into()
         };
         let cc = provider(ProviderKind::CommandCode);
@@ -2916,7 +2915,7 @@ mod commandcode_tests {
             (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"payload_too_large"}})),
             (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"content_too_large"}})),
         ] {
-            assert_eq!(classify_failure(status, &body, "", true), FailureKind::Overflow, "{status:?} {body}");
+            assert_eq!(classify_failure(status, &body, "", true), FailureKind::BodyTooLarge, "{status:?} {body}");
         }
         // A 413 with no recognized code still overflows; a 400 with an unrelated code does not.
         assert_eq!(classify_failure(Some(StatusCode::BAD_REQUEST), &json!({"error":{"code":"invalid_request_error"}}), "", true), FailureKind::Rejection);
@@ -2944,7 +2943,7 @@ mod commandcode_tests {
             (StatusCode::FORBIDDEN, json!({"success":false,"error":{"code":"model_region_unavailable","message":"region"}}), FailureKind::Rejection),
             (StatusCode::FORBIDDEN, json!({"error":{"code":"content_policy_refused"}}), FailureKind::Rejection),
             (StatusCode::BAD_REQUEST, json!({"error":{"code":"unsupported_model","message":"wrong endpoint"}}), FailureKind::Rejection),
-            (StatusCode::PAYLOAD_TOO_LARGE, json!({"error":{"code":"request_too_large"}}), FailureKind::Overflow),
+            (StatusCode::PAYLOAD_TOO_LARGE, json!({"error":{"code":"request_too_large"}}), FailureKind::BodyTooLarge),
             (StatusCode::UNPROCESSABLE_ENTITY, json!({"error":{"code":"cmd_zdr_no_providers","message":"no zdr"}}), FailureKind::Rejection),
             (StatusCode::TOO_MANY_REQUESTS, json!({"error":{"type":"rate_limit_error"}}), FailureKind::RateLimit),
             (StatusCode::BAD_GATEWAY, json!({"error":{"code":"model_temporarily_unavailable"}}), FailureKind::Transient),
