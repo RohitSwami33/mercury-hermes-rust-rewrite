@@ -13,6 +13,10 @@ use std::{sync::Arc, time::Duration};
 
 mod blocker;
 
+pub(super) fn eligible(summary: &crate::SessionSummary) -> bool {
+    !summary.archived && !summary.bot.as_deref().is_some_and(|bot| bot.starts_with("group:"))
+}
+
 const MAX_CONTROL_RECEIPTS: usize = 64;
 const SELF_PACED_FLOOR_MS: u64 = 60_000;
 const SELF_PACED_CEILING_MS: u64 = 900_000;
@@ -310,6 +314,16 @@ impl LoopState {
             // already has a "goal" object and must not encode the key twice.
             spec: LoopSpec { goal: false, ..spec },
         }
+    }
+
+    /// A delegated task publishes its outcome in this conversation's ledger.
+    /// Leave the deadline and occurrence untouched until the last task settles.
+    pub(super) fn waiting_for_child(&self, session: &LiveSession) -> bool {
+        self.goal.is_some() && session.delegations.has_running_jobs()
+    }
+
+    pub(super) fn due_for(&self, session: &LiveSession, now_ms: i64) -> Option<LoopOccurrence> {
+        self.due(now_ms).filter(|_| !self.waiting_for_child(session))
     }
 
     pub(super) fn due(&self, now_ms: i64) -> Option<LoopOccurrence> {

@@ -508,6 +508,7 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
 }
 
 mod profile_environment;
+#[path = "interaction_tests/isolation_tests.rs"]
 mod isolation;
 pub(crate) use isolation::{in_isolated_profile, in_profile_with, isolated_ui_test};
 

@@ -203,6 +203,10 @@ The notice is consumed only once it is shown. A launch that stops before the win
 
 ## Recover a chat without resending
 
+If a chat's folder has disappeared, Desktop offers **Move chat**. Select a project on the chat's machine or enter an existing absolute path there. **Browse…** opens the folder picker for a local chat. A remote chat uses its own gateway to check the destination. The move changes where new tools run and leaves the transcript, attachments and project files in place.
+
+Desktop reads the project's primary folder again after the move. If the project list changed while you were choosing a folder, check the refreshed list and try again.
+
 Reconnect to the same profile and open the existing chat. If replay reports a gap, fetch the saved history again. Native clients can look up an accepted request with `prompt.receipt` using the original admission ID. If the outcome is `unknown`, reconcile possible external effects before settling the receipt. Use the current execution generation with `prompt.resolve_unknown` to settle the admission and let queued work proceed. [Gateway recovery contract](../crates/gateway/README.md#persistence-and-limits)
 
 A moved profile can reopen a chat whose private workspace path no longer exists. An existing external working directory remains attached. Once a remote session reports its model, the composer and context meter use that model's capabilities. Edits to reasoning and generation options apply to the gateway session while preserving its model, provider group, and unrelated options.

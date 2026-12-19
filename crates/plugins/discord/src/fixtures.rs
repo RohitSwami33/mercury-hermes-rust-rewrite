@@ -157,8 +157,28 @@ impl Drop for Fixtures {
     }
 }
 
+// The model fixture emits "answer …" and reply() waits for that exact prefix.
+// A broken delivery plan cannot produce a REST write. Report that error before
+// starting the sockets, instead of timing out separately in each scenario.
+fn check_fixture_reply() {
+    use crate::messaging::{DeliveryBody, DeliveryIntent, Message, Room, RoomKind};
+
+    let text = "answer hello 🌍";
+    let intent = DeliveryIntent {
+        id: "fixture-reply".into(),
+        room: Room { kind: RoomKind::Direct, chat: "20".into(), thread: None },
+        reply_anchor: Some("74".into()),
+        edit_target: None,
+        body: DeliveryBody::Reply(Message::text(text)),
+    };
+    let plan = crate::delivery::prepare(&intent).expect("prepare the model fixture's reply");
+    assert_eq!(plan.len(), 1, "expected one Discord fixture write");
+    assert!(matches!(&plan[0].body, DeliveryBody::Reply(message) if message.text == text));
+}
+
 impl Fixtures {
     async fn start() -> Self {
+        check_fixture_reply();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (incoming, wires) = mpsc::channel(16);
