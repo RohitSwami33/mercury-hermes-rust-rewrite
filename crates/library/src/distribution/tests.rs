@@ -271,6 +271,109 @@ fn an_install_refuses_a_source_without_a_manifest_and_a_profile_that_already_exi
     assert!(default.contains("Invalid profile name"), "{default}");
 }
 
+/// Point `link` at `target`, so a fixture can ship one. A symlink where the host allows one, else a
+/// Windows directory junction (no privilege needed); `false` when neither is possible, and the
+/// fixture then reports that it could not run instead of passing quietly.
+fn point_at(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::symlink_file;
+        if symlink_file(target, link).is_ok() {
+            return true;
+        }
+        let target = target.to_string_lossy().replace('/', "\\");
+        let link = link.to_string_lossy().replace('/', "\\");
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
+}
+
+/// Remove a link the fixture made: a file symlink, or a directory junction on Windows.
+fn unlink(link: &Path) {
+    if fs::remove_file(link).is_err() {
+        fs::remove_dir(link).unwrap();
+    }
+}
+
+#[test]
+fn a_distribution_may_not_ship_a_link_inside_a_skill_folder() {
+    let temporary = tempfile::tempdir().unwrap();
+    let outside = directory(temporary.path(), "outside");
+    write_files(&outside, &[("secret.txt", "outside\n")]);
+    let source = directory(temporary.path(), "source");
+    write_files(
+        &source,
+        &[
+            ("distribution.yaml", "name: demo\nversion: 1.0.0\n"),
+            ("skills/demo/SKILL.md", "---\nname: demo\n---\nUse it.\n"),
+        ],
+    );
+    if !point_at(&outside.join("secret.txt"), &source.join("skills/demo/leak")) {
+        eprintln!("skipped: this host does not allow creating a link");
+        return;
+    }
+    let library = Library::open(temporary.path().join("library")).unwrap();
+
+    let error = format!("{:#}", library.install_distribution(&source.to_string_lossy(), None).unwrap_err());
+    assert!(error.contains("cannot contain links: skills/demo/leak"), "{error}");
+    assert!(!library.profile_path("demo").unwrap().exists(), "a refused payload publishes no profile");
+
+    unlink(&source.join("skills/demo/leak"));
+    install(&library, &source);
+    let home = library.profile_path("demo").unwrap();
+    let before = fs::read_to_string(home.join("skills/demo/SKILL.md")).unwrap();
+    write_files(&source, &[("skills/demo/SKILL.md", "---\nname: demo\n---\nChanged.\n")]);
+    assert!(point_at(&outside.join("secret.txt"), &source.join("skills/demo/leak")));
+
+    let error = format!("{:#}", library.update_distribution("demo", false).unwrap_err());
+    assert!(error.contains("cannot contain links: skills/demo/leak"), "{error}");
+    assert_eq!(
+        fs::read_to_string(home.join("skills/demo/SKILL.md")).unwrap(),
+        before,
+        "a refused update leaves the installed skill folder as it was"
+    );
+    assert!(!home.join("skills/demo/leak").exists(), "nothing is copied out of the link");
+    assert!(!home.join("skills/demo/secret.txt").exists(), "the link's target never reaches the profile");
+}
+
+#[test]
+fn a_link_below_a_shipped_folder_is_refused_at_any_depth() {
+    let temporary = tempfile::tempdir().unwrap();
+    let outside = directory(temporary.path(), "outside");
+    write_files(&outside, &[("secret.txt", "outside\n")]);
+    let source = directory(temporary.path(), "source");
+    write_files(
+        &source,
+        &[
+            ("distribution.yaml", "name: demo\nversion: 1.0.0\n"),
+            ("skills/demo/SKILL.md", "---\nname: demo\n---\nUse it.\n"),
+            ("skills/demo/references/guide.md", "guide\n"),
+        ],
+    );
+    if !point_at(&outside, &source.join("skills/demo/references/host")) {
+        eprintln!("skipped: this host does not allow creating a link");
+        return;
+    }
+    let library = Library::open(temporary.path().join("library")).unwrap();
+
+    let error = format!("{:#}", library.install_distribution(&source.to_string_lossy(), None).unwrap_err());
+    assert!(error.contains("cannot contain links: skills/demo/references/host"), "{error}");
+    assert!(!library.profile_path("demo").unwrap().exists());
+}
+
 #[test]
 fn a_distribution_that_cannot_be_applied_publishes_no_profile_and_can_be_retried() {
     let temporary = tempfile::tempdir().unwrap();

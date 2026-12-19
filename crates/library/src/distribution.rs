@@ -387,6 +387,9 @@ fn on_disk(source: &Path, rel: &[String]) -> Result<Option<Vec<String>>> {
 /// Walk one shipped directory, collecting its files and skill folders.
 fn walk(dir: &Path, rel: &[String], report: &mut Report, steps: &mut Vec<Step>) -> Result<()> {
     if rel.first().is_some_and(|root| root == SKILLS_ROOT) && dir.join(SKILL_FILE).is_file() {
+        // The folder is copied as a whole, so `walk` never reaches its children: scan them here,
+        // before anything is written, or a shipped link reads the host into the profile.
+        scan_links(dir, rel)?;
         steps.push(Step::Tree { src: dir.to_owned(), rel: rel.to_vec() });
         return Ok(());
     }
@@ -403,6 +406,42 @@ fn walk(dir: &Path, rel: &[String], report: &mut Report, steps: &mut Vec<Step>) 
             walk(&entry.path(), &child, report, steps)?;
         } else {
             steps.push(Step::File { src: entry.path(), rel: child });
+        }
+    }
+    Ok(())
+}
+
+/// Whether one directory entry is a link. `DirEntry::file_type` and `DirEntry::metadata` both read
+/// the entry itself rather than what it points at, so neither follows it. A Windows reparse point
+/// is a link too: a directory junction reports as a directory, and copying through one would read
+/// the host.
+fn is_link(entry: &fs::DirEntry) -> Result<bool> {
+    let path = entry.path();
+    let file_type = entry.file_type().with_context(|| format!("Could not read {}", path.display()))?;
+    if file_type.is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        let metadata = entry.metadata().with_context(|| format!("Could not read {}", path.display()))?;
+        if metadata.file_attributes() & REPARSE_POINT != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refuse a link anywhere below a shipped folder. The scan reads each entry's own type, so it
+/// neither follows a link nor descends through one.
+fn scan_links(dir: &Path, rel: &[String]) -> Result<()> {
+    for entry in sorted(dir)? {
+        let mut child = rel.to_vec();
+        child.push(entry.file_name().to_string_lossy().into_owned());
+        ensure!(!is_link(&entry)?, "A profile distribution cannot contain links: {}", child.join("/"));
+        if entry.file_type()?.is_dir() {
+            scan_links(&entry.path(), &child)?;
         }
     }
     Ok(())
@@ -548,8 +587,7 @@ fn preserved_entries(existing: &Path, rel: &[String], found: &mut Vec<(PathBuf, 
             found.push((path, child));
             continue;
         }
-        let metadata = entry.metadata().with_context(|| format!("Could not read {}", path.display()))?;
-        if metadata.is_dir() {
+        if !is_link(&entry)? && entry.file_type()?.is_dir() {
             preserved_entries(&path, &child, found)?;
         }
     }
@@ -582,7 +620,8 @@ fn copy_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) -> Re
             continue;
         }
         let path = dest.join(entry.file_name());
-        if entry.metadata()?.is_dir() {
+        ensure!(!is_link(&entry)?, "A profile distribution cannot contain links: {}", child.join("/"));
+        if entry.file_type()?.is_dir() {
             fs::create_dir_all(&path)?;
             copy_tree(&entry.path(), &path, &child, report)?;
         } else {
