@@ -308,7 +308,7 @@ impl Shared {
         let root = projects.iter().find(|p| Some(&p.id) == summary.project_id.as_ref())
             .map(Project::primary_path);
         blocking(move || {
-            let settings = Settings::read(&summary.directory)?;
+            let settings = Settings::read_for_open(&summary.directory, &summary.id)?;
             if summary.bot.is_some() || settings.source == "scheduled" {
                 return Ok(Value::Null);
             }

@@ -282,6 +282,37 @@ async fn an_imported_chat_reopens_in_the_selected_secondary_folder() {
 }
 
 #[tokio::test]
+async fn workspace_status_rebases_a_saved_chat_after_its_profile_is_renamed() {
+    let home = tempfile::tempdir().unwrap();
+    let original = home.path().join("original-profile");
+    let renamed = home.path().join("renamed-profile");
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(&original, config.clone())).await.unwrap();
+    let chat = gateway.shared.library.create_session(None, Some("Keep this chat")).unwrap();
+    let workspace = chat.directory.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let mut settings = Settings::read(&chat.directory).unwrap();
+    settings.cwd = Some(workspace.clone());
+    settings.cwd_explicit = true;
+    settings.save(&chat.directory).unwrap();
+    gateway.shutdown().await.unwrap();
+    fs::rename(&original, &renamed).unwrap();
+
+    let gateway = Gateway::start(GatewayConfig::new(&renamed, config)).await.unwrap();
+    let directory = gateway.shared.library.session(&chat.id).unwrap().directory;
+    let expected = directory.join("workspace").canonicalize().unwrap();
+    let status = gateway.shared.dispatch("projects.list", &json!({"workspace_session_id":chat.id}), &peer(true)).await.unwrap();
+    assert_eq!(status["workspace"]["missing"], false);
+    assert_eq!(status["workspace"]["cwd"], json!(expected));
+    assert_ne!(expected, workspace);
+    assert!(!workspace.exists());
+    assert_eq!(Settings::read(&directory).unwrap().cwd, Some(workspace), "inspection leaves the saved settings unchanged");
+    assert!(!gateway.shared.sessions.lock().await.contains_key(&chat.id), "inspection does not resume the chat");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn recovery_works_without_reopening_a_vanished_directory() {
     let home = tempfile::tempdir().unwrap();
     let (gateway, live, id, source) = live_workspace_fixture(home.path()).await;
