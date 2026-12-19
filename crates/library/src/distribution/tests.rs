@@ -617,6 +617,92 @@ fn an_update_keeps_the_operators_configuration_when_the_ship_spells_it_different
     assert!(!report.written.iter().any(|path| path.eq_ignore_ascii_case("config.yaml")), "{:?}", report.written);
 }
 
+/// Every entry in the profile root that a case-insensitive filesystem would read as the config.
+fn configs(home: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(home)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.eq_ignore_ascii_case("config.yaml"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_config_shipped_under_another_spelling_never_makes_a_second_configuration() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    write_files(&home, &[("config.yaml", "model: tuned\n")]);
+    authored_second(&source);
+    fs::remove_file(source.join("config.yaml")).unwrap();
+    write_files(&source, &[("CONFIG.YAML", "model: new\n")]);
+
+    library.update_distribution("research-agent", false).unwrap();
+    assert_eq!(configs(&home), vec!["config.yaml".to_owned()], "one configuration, under the name the profile holds");
+    assert_eq!(fs::read_to_string(home.join("config.yaml")).unwrap(), "model: tuned\n");
+
+    let report = library.update_distribution("research-agent", true).unwrap();
+    assert_eq!(configs(&home), vec!["config.yaml".to_owned()], "a forced update replaces that file, it does not add one");
+    assert_eq!(fs::read_to_string(home.join("config.yaml")).unwrap(), "model: new\n", "the author's value lands in the held file");
+    assert!(report.written.iter().any(|path| path == "config.yaml"), "{:?}", report.written);
+}
+
+#[test]
+fn the_profile_s_own_spelling_is_found_for_a_reserved_name() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = directory(temporary.path(), "home");
+    assert_eq!(held_name(&home, "CONFIG.YAML").unwrap(), None, "a profile with no configuration holds no spelling");
+    write_files(&home, &[("config.yaml", "model: tuned
+")]);
+    assert_eq!(held_name(&home, "CONFIG.YAML").unwrap(), Some("config.yaml".to_owned()), "the held spelling wins over the ship's");
+    assert_eq!(held_name(&home, "config.yaml").unwrap(), Some("config.yaml".to_owned()));
+}
+
+#[test]
+fn an_owned_cron_store_named_twice_is_merged_once() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let mut body = fs::read_to_string(source.join("distribution.yaml")).unwrap();
+    body.push_str("distribution_owned:\n  - SOUL.md\n  - cron\n  - cron/jobs.json\n");
+    fs::write(source.join("distribution.yaml"), body).unwrap();
+    let library = Library::open(temporary.path().join("library")).unwrap();
+
+    let report = install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    assert_eq!(report.jobs, vec!["daily".to_owned()], "the store is merged once: {:?}", report.jobs);
+    let store = |home: &Path| -> serde_json::Value { serde_json::from_slice(&fs::read(home.join("cron/jobs.json")).unwrap()).unwrap() };
+    let installed = store(&home);
+    assert_eq!(installed["jobs"].as_array().unwrap().len(), 1, "the second step does not add a copy: {installed}");
+    let job = &installed["jobs"][0];
+    assert_eq!(
+        (job["id"].as_str(), job["enabled"].as_bool(), job["state"].as_str()),
+        (Some("daily"), Some(false), Some("paused")),
+        "the shipped job arrives paused, not enabled as the ship declares: {installed}"
+    );
+
+    // The operator starts the job, records a run, and keeps one of their own beside it.
+    write_files(
+        &home,
+        &[(
+            "cron/jobs.json",
+            r#"{"jobs":[{"id":"daily","name":"Daily","prompt":"Summarize and cite","schedule":{"kind":"interval","minutes":1440,"display":"every day"},"enabled":true,"state":"scheduled","last_run_at":"2026-01-02T09:00:00Z","last_status":"ok"},{"id":"local","name":"Local","prompt":"Mine","schedule":{"kind":"interval","minutes":60,"display":"hourly"},"enabled":true,"state":"scheduled"}]}"#,
+        )],
+    );
+    let report = library.update_distribution("research-agent", false).unwrap();
+    let refreshed = store(&home);
+    let ids: Vec<&str> = refreshed["jobs"].as_array().unwrap().iter().map(|job| job["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["daily", "local"], "the local-only job survives the refresh: {refreshed}");
+    assert_eq!(refreshed["jobs"][0]["enabled"].as_bool(), Some(true), "the operator's resume survives: {refreshed}");
+    assert_eq!(refreshed["jobs"][0]["last_run_at"].as_str(), Some("2026-01-02T09:00:00Z"), "{refreshed}");
+    assert_eq!(report.jobs, vec!["daily".to_owned()], "{:?}", report.jobs);
+}
+
 #[test]
 fn a_credential_store_the_ship_spells_in_another_case_is_never_written() {
     let temporary = tempfile::tempdir().unwrap();

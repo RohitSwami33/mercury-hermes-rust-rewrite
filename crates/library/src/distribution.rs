@@ -352,7 +352,26 @@ fn plan(source: &Path, roots: &[String], report: &mut Report) -> Result<Vec<Step
             steps.push(Step::File { src: path, rel });
         }
     }
-    Ok(steps)
+    Ok(dedupe(steps))
+}
+
+/// One step per destination. A manifest may name a folder and a file inside it - `cron` beside
+/// `cron/jobs.json` is how an author says "these two, nothing else" - and the folder's own walk
+/// already plans that file, so the second copy would be written after the merge and undo it. The
+/// first mention of a destination wins, and a folder step owns everything below it.
+fn dedupe(steps: Vec<Step>) -> Vec<Step> {
+    let mut kept: Vec<Step> = Vec::with_capacity(steps.len());
+    for step in steps {
+        let rel = step.rel();
+        if kept.iter().any(|existing| existing.rel() == rel || (existing.is_tree() && rel.starts_with(existing.rel()))) {
+            continue;
+        }
+        if step.is_tree() {
+            kept.retain(|existing| !existing.rel().starts_with(rel));
+        }
+        kept.push(step);
+    }
+    kept
 }
 
 /// The path as the distribution spells it. An exact segment wins; otherwise the single shipped
@@ -557,6 +576,13 @@ fn write(home: &Path, step: &Step, preserve_config: bool, report: &mut Report) -
             if rel.len() == 1 && names(&rel[0], ENV_TEMPLATE_FILE) {
                 dest_rel[0] = ENV_EXAMPLE_FILE.to_owned();
             }
+            // A reserved file is one file: write the spelling this profile already holds, or a
+            // case-sensitive filesystem ends up with two configurations.
+            if dest_rel.len() == 1 && ownership(&dest_rel) == Ownership::Overridden {
+                if let Some(held) = held_name(home, &dest_rel[0])? {
+                    dest_rel[0] = held;
+                }
+            }
             let dest = joined(home, &dest_rel);
             let kept_config = preserve_config && dest.exists() && ownership(&dest_rel) == Ownership::Overridden;
             if kept_config {
@@ -655,6 +681,29 @@ fn copy_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) -> Re
         }
     }
     Ok(())
+}
+
+/// The spelling this profile already holds for a root-level entry, if it holds one. A protected
+/// name is one file: on a case-insensitive filesystem both spellings are the same entry, and on a
+/// case-sensitive one writing the ship's spelling beside the held one would leave two of them.
+fn held_name(dir: &Path, name: &str) -> Result<Option<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("Could not read {}", dir.display())),
+    };
+    let mut folded = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("Could not read {}", dir.display()))?;
+        let held = entry.file_name().to_string_lossy().into_owned();
+        if held == name {
+            return Ok(Some(held));
+        }
+        if held.eq_ignore_ascii_case(name) {
+            folded.push(held);
+        }
+    }
+    Ok(if folded.len() == 1 { folded.pop() } else { None })
 }
 
 /// Whether a step is the profile's cron store: the one file the merge owns.
