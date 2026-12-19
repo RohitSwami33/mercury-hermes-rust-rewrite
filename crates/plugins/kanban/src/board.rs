@@ -606,7 +606,7 @@ impl Claim {
             Some("terminal") => match receipt["outcome"].as_str() {
                 Some("complete") => Phase::Done,
                 Some("cancelled" | "interrupted") => Phase::Cancelled,
-                Some("failed") => Phase::Failed,
+                Some("failed" | "error") => Phase::Failed,
                 _ => Phase::Uncertain,
             },
             Some("queued" | "running" | "started") => Phase::Running,

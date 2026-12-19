@@ -353,6 +353,41 @@ fn interrupted_submission_reconciles_only_its_own_session_and_never_frees_an_unc
 }
 
 #[test]
+fn a_definitive_gateway_error_frees_the_lane_and_keeps_retry_available() {
+    let tmp = home();
+    let root = tmp.path();
+    setup(root, "dev");
+    for task in ["a", "b"] {
+        call(root, "kanban.card.create", spec("dev", task));
+    }
+    let first = ticket(root, "dev", "first");
+    assert_eq!(first["task_id"], "a");
+    let key = job(root, &first, false).key;
+    assert!(bind(root, &key, "worker-a").unwrap());
+    assert_eq!(record(root, &key, receipt("worker-a", "error")).unwrap()["state"], "failed");
+    let next = ticket(root, "dev", "next");
+    assert_eq!(next["task_id"], "b", "a terminal error releases the only lane");
+    assert_eq!(call(root, "kanban.retry", json!({"board":"dev","task_id":"a","run_id":1}))["state"], "ready");
+}
+
+#[test]
+fn an_unknown_gateway_error_keeps_its_lane_and_cannot_be_retried() {
+    let tmp = home();
+    let root = tmp.path();
+    setup(root, "dev");
+    call(root, "kanban.card.create", spec("dev", "a"));
+    call(root, "kanban.card.create", spec("dev", "b"));
+    let first = ticket(root, "dev", "first");
+    let key = job(root, &first, false).key;
+    assert!(bind(root, &key, "worker-a").unwrap());
+    let WorkerReport::Receipt(mut report) = receipt("worker-a", "error") else { unreachable!() };
+    report["result"]["unknown_execution"] = json!(true);
+    assert_eq!(record(root, &key, WorkerReport::Receipt(report)).unwrap()["state"], "uncertain");
+    assert!(call(root, "kanban.claim", pick("dev", "next"))["claim"].is_null());
+    assert!(command(root, "alpha", "kanban.retry", json!({"board":"dev","task_id":"a","run_id":1})).is_err());
+}
+
+#[test]
 fn retryable_infrastructure_and_blocked_model_have_different_board_specific_recovery() {
     let tmp = home();
     let root = tmp.path();
