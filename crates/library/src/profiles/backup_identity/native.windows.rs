@@ -79,6 +79,24 @@ pub(super) fn protected_file(path: &Path) -> io::Result<Option<ProtectedFile>> {
     Ok(Some(ProtectedFile { identity: windows_identity(&file)?, _file: file }))
 }
 
+/// Keep the directory handle open while an outstanding request depends on
+/// its full volume and file ID. The default Windows sharing permits rename.
+pub(crate) fn open_backup_directory(root: &Path) -> io::Result<(File, String)> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let file = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root)?;
+    if !file.metadata()?.is_dir() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "not a backup directory"));
+    }
+    let identity = windows_identity(&file)?;
+    let stamp = format!("{}-{:032x}", identity.volume, u128::from_le_bytes(identity.id));
+    Ok((file, stamp))
+}
+
 fn windows_identity(file: &File) -> io::Result<FileIdentity> {
     let mut info = FILE_ID_INFO::default();
     // SAFETY: the live file handle and the writable buffer match FileIdInfo.

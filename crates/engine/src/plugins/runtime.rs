@@ -1,6 +1,6 @@
 //! Profile-owned activations of the embedded Python plugin host.
 use super::{
-    InstallationLock, Installed, config, config_schema, connect_mcp, connect_python_bridge, dir, installed,
+    InstallationLock, Installed, config, config_schema, connect_mcp, dir, installed,
     lock_plugin_startup, prefix, python_host, python_packages, valid_name, yaml_field,
     provenance::{PluginAdmission, ProvenanceState, provenance_status},
 };
@@ -177,10 +177,26 @@ pub struct PythonMemory {
 
 pub struct PluginRuntime {
     root: PathBuf,
+    profile_identity: Option<String>,
     name: String,
     chat: Option<ProviderRoute>,
     activations: Mutex<ActivationRegistry>,
     closed: AtomicBool,
+}
+
+// Connector refreshes and plugin startup belong to the profile that opened the runtime.
+impl crate::profile_home::ProfileTarget for PluginRuntime {
+    fn lock_for_write(&self) -> Result<crate::profile_home::ProfileWrite<'_>> {
+        lock_runtime_profile(&self.root, self.profile_identity.as_deref())
+    }
+}
+
+fn lock_runtime_profile<'a>(root: &'a Path, identity: Option<&'a str>) -> Result<crate::profile_home::ProfileWrite<'a>> {
+    use crate::profile_home::{self, ProfileTarget, ProfileWrite};
+    if !profile_home::is_named_home(root) {
+        return root.lock_for_write();
+    }
+    ProfileWrite::named(root, identity)
 }
 
 /// Session identity used by local plugin commands and the tool callbacks they control.
@@ -289,6 +305,8 @@ impl PluginRuntime {
 
     fn for_profile_route(root: PathBuf, name: String, chat: Option<ProviderRoute>) -> Arc<Self> {
         Arc::new(Self {
+            // Missing or unreadable IDs fail closed for named-profile writes.
+            profile_identity: crate::profile_home::identity(&root).ok().flatten(),
             root,
             name,
             chat,
@@ -488,7 +506,7 @@ impl PluginRuntime {
         // Python plugin tools keep their prefix (a running worker cannot be renamed), so servers
         // avoid it: no two tools may share a name.
         let reserved = candidates.iter().filter(|candidate| candidate.activation.is_some()).map(|candidate| prefix(&candidate.installed.name)).collect();
-        let (mut live, mut errors) = connect_mcp(&self.root, reserved).await;
+        let (mut live, mut errors) = connect_mcp(self, &self.root, reserved).await;
         for candidate in candidates {
             if let Some(issue) = candidate.policy_issue
                 && candidate.installed.enabled && candidate.installed.servers.iter().any(|kind| kind == "python")
@@ -604,18 +622,26 @@ impl Activation {
         result.as_ref().map_err(|error| anyhow::anyhow!("{error}"))
     }
 
-    async fn lock_packages(&self, root: &Path) -> Result<(InstallationLock, PathBuf)> {
+    async fn lock_packages(
+        &self,
+        runtime: &PluginRuntime,
+        prepare: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+    ) -> Result<(InstallationLock, PathBuf)> {
         ensure!(self.active.load(Ordering::Acquire), "Plugin activation has ended");
-        let root = root.to_owned();
+        let root = runtime.root.clone();
+        let identity = runtime.profile_identity.clone();
         let id = self.id.clone();
         let generation = self.key.python_package_generation.clone();
         let admission = self.admission.clone();
         let verify = tokio::task::spawn_blocking(move || -> Result<_> {
+            // Take the registry before the installation lock, as publication does.
+            // Both the lock file and the host's data may need creating.
+            let _write = lock_runtime_profile(&root, identity.as_deref())?;
             let lock = lock_plugin_startup(&root)?;
-            // Verify the exact checkout and packages while publication is fenced.
             admission.verify()?;
             let data = root.join("plugin-data").join(id);
             let packages = python_packages::selected(&data, generation.as_deref())?;
+            prepare(&data)?;
             Ok((lock, packages))
         });
         let (lock, packages) = tokio::select! {
@@ -639,11 +665,10 @@ impl Activation {
             previous.stop_and_wait().await.context("Could not join an abandoned Python plugin startup")?;
             *worker_slot = None;
         }
-        let (_installation, packages) = self.lock_packages(&runtime.root).await?;
         let path = python_host().context("The bundled Python host is unavailable")?;
+        let (_installation, packages) = self.lock_packages(runtime, |data| Ok(fs::create_dir_all(data)?)).await?;
         let plugin = dir(&runtime.root).join(&self.id);
         let data = runtime.root.join("plugin-data").join(&self.id);
-        fs::create_dir_all(&data)?;
         let mut env = self.key.env.clone();
         env.extend([
             ("PLUGIN_ROOT".into(), plugin.to_string_lossy().into_owned()),
@@ -661,6 +686,7 @@ impl Activation {
             // Windows cannot replace or remove a folder that a running process works in, and
             // this worker outlives the turn: updating the plugin must be able to.
             cwd: data,
+            inherit: crate::environment::Inherit::Plugin,
         }, runtime.root.clone(), runtime.chat.clone(), Some(WorkerAdmission {
             plugin: self.admission.clone(),
             retired: self.startup_cancel.clone(),
@@ -700,18 +726,19 @@ impl Activation {
         let _lifecycle = self.lifecycle.lock().await;
         ensure!(!runtime.closed.load(Ordering::Acquire), "Plugin runtime is closed");
         ensure!(self.active.load(Ordering::Acquire), "Plugin activation has ended");
-        let (_installation, packages) = self.lock_packages(&runtime.root).await?;
+        let (python, agent) = super::upstream_python().context("The installed upstream agent is unavailable")?;
+        let (_installation, packages) = self.lock_packages(runtime, super::prepare_python_bridge).await?;
+        let plugin = dir(&runtime.root).join(&self.id);
         let data = runtime.root.join("plugin-data").join(&self.id);
-        let bridge = connect_python_bridge(
-            &dir(&runtime.root).join(&self.id),
-            &data,
-            &packages,
-            &self.key.env,
-            (&runtime.root, &runtime.name),
-            &prefix(&self.id),
-            self.admission.clone(),
-        )
-        .await?;
+        let env = super::bridge_env(&plugin, &data, &self.key.env, (&runtime.root, &runtime.name));
+        let args = vec![
+            "-I".to_owned(), "-B".to_owned(), data.join(super::BRIDGE_FILE).to_string_lossy().into_owned(),
+            agent.to_string_lossy().into_owned(), plugin.to_string_lossy().into_owned(), packages.to_string_lossy().into_owned(),
+        ];
+        let bridge = Mcp::connect_installed_stdio(
+            Stdio { command: python.to_string_lossy().into_owned(), args, env, cwd: plugin, inherit: crate::environment::Inherit::Plugin },
+            &prefix(&self.id), self.admission.clone(),
+        ).await.context("Installed upstream agent tool bridge failed")?;
         ensure!(!runtime.closed.load(Ordering::Acquire), "Plugin runtime is closed");
         ensure!(self.active.load(Ordering::Acquire), "Plugin activation has ended");
         Ok(bridge)
@@ -783,6 +810,48 @@ mod tests {
             test_start_gate: None,
             test_unload_gate: None,
         })
+    }
+
+    #[tokio::test]
+    async fn nested_bot_preparation_holds_the_ancestor_rename_lock_until_data_is_ready() {
+        use crate::profile_home::ensure_identity;
+        let store = tempdir().unwrap();
+        let parent = store.path().join("profiles/team");
+        let root = parent.join("profiles/worker");
+        let checkout = root.join("plugins/kit");
+        fs::create_dir_all(&checkout).unwrap();
+        ensure_identity(&parent).unwrap();
+        ensure_identity(&root).unwrap();
+        fs::write(checkout.join("plugin.json"), r#"{"name":"kit"}"#).unwrap();
+        let plugin = super::super::stamp_fixture(&root, Installed { name: "kit".into(), enabled: true, ..Default::default() });
+        super::super::save(&root, std::slice::from_ref(&plugin)).unwrap();
+        let mut slot = activation("kit");
+        Arc::get_mut(&mut slot).unwrap().admission = PluginAdmission::new(&root, &plugin);
+        let runtime = PluginRuntime::new(root.clone(), None);
+        let path = store.path().join("profiles.lock");
+        fs::write(&path, b"").unwrap();
+        let rename = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        slot.lock_packages(&runtime, move |data| {
+            let busy = fs2::FileExt::try_lock_exclusive(&rename).unwrap_err();
+            assert_eq!(busy.raw_os_error(), fs2::lock_contended_error().raw_os_error());
+            Ok(fs::create_dir_all(data)?)
+        }).await.unwrap();
+        assert!(root.join("plugin-data/kit").is_dir());
+        crate::profile_home::lock_registry(store.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn replacement_stops_host_preparation_before_opening_the_installation_lock() {
+        let home = tempdir().unwrap();
+        let profile = super::super::profile_tests::NamedProfile::open(home.path());
+        let root = home.path().join("profiles/work");
+        let runtime = PluginRuntime::new(root.clone(), None);
+        profile.replace();
+        fs::create_dir_all(root.join("plugins")).unwrap();
+        let result = activation("kit").lock_packages(&runtime, |_| panic!("prepared a retired host")).await;
+        assert!(result.err().unwrap().to_string().contains("created again"));
+        assert!(!root.join("plugins/.install.lock").exists());
+        assert!(!root.join("plugin-data").exists());
     }
 
     #[tokio::test]

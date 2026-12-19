@@ -1,0 +1,112 @@
+name: Publish Rust ports
+run-name: Publish tested Rust updates
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Reviewed main commit
+        required: true
+        type: string
+      tree:
+        description: Expected Git tree after applying this group
+        required: true
+        type: string
+      upstream:
+        description: Comma-separated full upstream commit IDs for this PR
+        required: true
+        type: string
+      issues:
+        description: Comma-separated target issue numbers, if applicable
+        required: false
+        type: string
+      subject:
+        description: Short title for this group
+        required: true
+        type: string
+      digest:
+        description: SHA-256 of the complete patch
+        required: true
+        type: string
+      patch:
+        description: Base64 encoded unified diff, up to 40 KiB before encoding
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  publish:
+    if: >-
+      github.repository_id == '1468454330' &&
+      github.repository_owner_id == '157689911' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      github.actor_id == vars.MERCURY_PORT_BROKER_ID &&
+      vars.MERCURY_PORT_BROKER_ID != '' &&
+      endsWith(github.actor, '[bot]') &&
+      github.actor == github.triggering_actor
+    concurrency:
+      group: rust-ports-${{ inputs.digest }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      # Build only the small, dependency-free validator from protected main.
+      # The incoming tree is never checked out, built or run.
+      - name: Validate group and construct a commit in the index
+        env:
+          BASE: ${{ inputs.base }}
+          TREE: ${{ inputs.tree }}
+          UPSTREAM: ${{ inputs.upstream }}
+          ISSUES: ${{ inputs.issues }}
+          SUBJECT: ${{ inputs.subject }}
+          DIGEST: ${{ inputs.digest }}
+          PATCH_B64: ${{ inputs.patch }}
+        run: |
+          set -euo pipefail
+          rustc --edition=2021 scripts/port-publisher.rs -o "$RUNNER_TEMP/publisher"
+          "$RUNNER_TEMP/publisher"
+      - name: Scan the proposed change before publication
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 2 -o "$RUNNER_TEMP/gitleaks.tgz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --log-opts="HEAD..$(cat "$RUNNER_TEMP/port-commit")" .
+          "$RUNNER_TEMP/gitleaks" stdin --redact --no-banner < "$RUNNER_TEMP/port-title"
+      - name: Open or recover one unmerged pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          branch="port/auto-$DIGEST"
+          commit=$(cat "$RUNNER_TEMP/port-commit")
+          pulls="$repo/pulls?state=all&head=$GITHUB_REPOSITORY_OWNER:$branch&base=main"
+          existing=$(gh api "$pulls" --jq '.[0].number // empty')
+          if [[ -z "$existing" ]]; then
+            test "$(gh api "$repo/commits/main" --jq .sha)" = "$GITHUB_SHA"
+            remote=$(gh api "$repo/git/matching-refs/heads/$branch" --jq '.[0].object.sha // empty')
+            if [[ -z "$remote" ]]; then
+              git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin "$commit:refs/heads/$branch"
+            else
+              test "$remote" = "$commit"
+            fi
+            existing=$(gh api "$repo/pulls" -f head="$branch" -f base=main \
+              -f title="$(cat "$RUNNER_TEMP/port-title")" -F body=@"$RUNNER_TEMP/port-body" --jq .number)
+          fi
+          gh api "$repo/pulls/$existing" > "$RUNNER_TEMP/port-pr.json"
+          jq -ej '.body | strings' "$RUNNER_TEMP/port-pr.json" > "$RUNNER_TEMP/port-receipt"
+          env -u GH_TOKEN "$RUNNER_TEMP/publisher" verify-receipt
+          jq -e --arg sha "$commit" --arg repo "$GITHUB_REPOSITORY" '
+            select(.user.login == "github-actions[bot]" and .head.repo.full_name == $repo and
+                   .head.sha == $sha and .base.ref == "main") | {html_url,state,merged}' "$RUNNER_TEMP/port-pr.json"
+          gh api "$repo/commits/$commit" | jq -e '
+            .author.login == "github-actions[bot]" and .committer.login == "github-actions[bot]"'

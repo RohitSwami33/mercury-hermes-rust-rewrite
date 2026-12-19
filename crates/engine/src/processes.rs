@@ -10,7 +10,9 @@ mod group;
 #[cfg(windows)]
 #[path = "processes/group.windows.rs"]
 mod group;
-pub use controls::ProcessControls;
+pub use controls::{ProcessCompletion, ProcessControls};
+#[cfg(test)]
+mod completion_tests;
 mod pty;
 mod receipt;
 use pty::Input;
@@ -450,33 +452,35 @@ impl Job {
             self.unread = OutputTail::take(&mut data);
             data
         } else {
-            self.describe(json!({}))
+            self.describe(json!({}), self.done.borrow().as_ref())
         };
-        if let Some(timed_out) = timed_out { data["timed_out"] = json!(timed_out); }
+        if let Some(timed_out) = timed_out {
+            // Exit may have won just after the timer. Report one observation.
+            data["timed_out"] = json!(timed_out && data["status"] == "running");
+        }
         self.unread.page(&mut data, limits);
         data
     }
 
     fn result(&mut self, incremental: bool) -> Value {
         let start = if incremental { self.cursor } else { 0 };
-        let running = self.done.borrow().is_none();
-        let (data, end) = self.log.lock().expect("process log").snapshot(start, running);
+        let exit = self.done.borrow().clone();
+        let (data, end) = self.log.lock().expect("process log").snapshot(start, exit.is_none());
         if incremental {
             self.cursor = end;
         }
-        self.describe(data)
+        self.describe(data, exit.as_ref())
     }
 
-    fn describe(&self, mut data: Value) -> Value {
-        let exit = self.done.borrow();
+    fn describe(&self, mut data: Value, exit: Option<&Exit>) -> Value {
         data["session_id"] = json!(self.id);
         data["pid"] = json!(self.pid);
         if self.pty.is_some() {
             data["terminal_id"] = json!(self.id);
         }
         data["status"] = json!(if exit.is_some() { "exited" } else { "running" });
-        data["exit_code"] = json!(exit.as_ref().and_then(|v| v.code));
-        if let Some(error) = exit.as_ref().and_then(|v| v.error.as_ref()) {
+        data["exit_code"] = json!(exit.and_then(|v| v.code));
+        if let Some(error) = exit.and_then(|v| v.error.as_ref()) {
             data["error"] = json!(error);
         }
         data
@@ -832,8 +836,9 @@ impl Registry {
         let limits = self.output_limits;
         let id = a.session_id.as_deref().context("session_id is required")?;
         if crate::herdr::valid_id(id) {
+            let controls = self.controls.clone();
             let job = self.pty_job(id).await?;
-            return Self::manage_job(job, a, limits).await;
+            return Self::manage_job(job, a, limits, &controls).await;
         }
         let token = id.strip_prefix("proc_").unwrap_or(id);
         ensure!(!token.is_empty(), "Empty process ID");
@@ -864,10 +869,10 @@ impl Registry {
             bail!("Process not found in this conversation");
         };
         ensure!(matches.next().is_none(), "Ambiguous process ID");
-        Self::manage_job(job, a, limits).await
+        Self::manage_job(job, a, limits, &self.controls).await
     }
 
-    async fn manage_job(job: &mut Job, a: Manage, limits: OutputLimits) -> Result<Value> {
+    async fn manage_job(job: &mut Job, a: Manage, limits: OutputLimits, controls: &ProcessControls) -> Result<Value> {
         match a.action {
             Action::List => unreachable!(),
             Action::Poll => Ok(job.poll_page(limits, None)),
@@ -875,10 +880,14 @@ impl Registry {
             Action::Wait => {
                 let finished = tokio::select! {
                     biased;
-                    _ = crate::hosted_effects::cancelled() => false,
+                    _ = crate::hosted_effects::cancelled() => return Ok(job.poll_page(limits, Some(true))),
                     result = job.wait(a.timeout.unwrap_or(30)) => result?,
                 };
-                Ok(job.poll_page(limits, Some(!finished)))
+                let mut observed = job.poll_page(limits, Some(!finished));
+                if observed["timed_out"] == true && controls.reserve_completion(job) {
+                    observed["completion_reserved"] = json!(true);
+                }
+                Ok(observed)
             }
             Action::Kill => {
                 if job.done.borrow().is_none() {
@@ -1189,7 +1198,7 @@ mod tests {
         assert_eq!(done["output"], "😀");
     }
 
-    async fn call(r: &mut Registry, name: &str, args: Value) -> Result<Value> {
+    pub(super) async fn call(r: &mut Registry, name: &str, args: Value) -> Result<Value> {
         static CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let id = CALL
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)

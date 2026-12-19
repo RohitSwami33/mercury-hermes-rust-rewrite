@@ -292,11 +292,31 @@ async fn private_owner_pins_provider_prefix_until_explicit_refresh() {
     assert!(!has_clock(&refreshed));
     assert_ne!(stable(&refreshed), stable(&initial));
     std::fs::write(root.path().join("SOUL.md"), "Compressed soul canary.").unwrap();
+    // The opt-in covers only the signed-in subscription. This endpoint keeps the local summary.
+    ProfileSettings::update(
+        root.path(),
+        json!({"subscription_compaction":true}).as_object().unwrap(),
+    )
+    .unwrap();
     let compressed = client
         .request("session.compress", json!({"session_id":session_id}))
         .await
         .unwrap();
     assert_eq!(compressed["status"], "compressed", "{compressed}");
+    assert_eq!(compressed["checkpoint"], false);
+    assert!(
+        compressed["summary"]["headline"]
+            .as_str()
+            .unwrap()
+            .starts_with("Summarized ")
+    );
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| !request.to_string().contains("compaction_trigger"))
+    );
     turn(&client, &session_id, "compressed", "after compression").await;
     let after_compression = requests.lock().unwrap().last().unwrap().clone();
     assert!(
