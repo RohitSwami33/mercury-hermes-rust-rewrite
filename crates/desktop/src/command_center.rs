@@ -695,8 +695,7 @@ pub(super) mod archive_undo {
 
     pub(crate) fn archive(app: &mut Mercury, id: String, archived: bool) -> Task<Message> {
         if !may_archive(app, &id, archived) { return Task::none(); }
-        let summary = app.find_chat(&id).or_else(|| (!app.chat.is_remote())
-            .then(|| app.library.as_ref().and_then(|library| library.session(&id).ok())).flatten());
+        let summary = app.find_chat(&id);
         if summary.as_ref().is_some_and(|summary| summary.source == mercury_library::SessionSource::Native) {
             return match app.set_gateway_archive(id.clone(), archived) {
                 Ok(task) => {
@@ -835,6 +834,119 @@ pub(super) mod archive_undo {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn archive_shortcuts_toggle_the_current_chat_and_undo_uses_the_latest_notice() {
+            use crate::shortcuts::Action;
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let chat = library.create_session(None, Some("Shortcut chat")).unwrap();
+            app.current = Some(chat.clone());
+            app.sessions = vec![chat.clone()];
+            let _ = shortcut(&mut app, Action::ArchiveSession);
+            assert!(app.draft_files.archiving(&chat.id, app.run_id));
+            assert!(!library.session(&chat.id).unwrap().archived, "the native owner request is queued");
+            app.draft_files.archive_pending = None;
+            library.set_archived(&chat.id, true).unwrap();
+            let archived = library.session(&chat.id).unwrap();
+            app.current = Some(archived.clone());
+            app.sessions = vec![archived];
+            let _ = shortcut(&mut app, Action::ArchiveSession);
+            assert!(app.draft_files.archive_pending.is_none(), "the same shortcut requests restoration for an archived chat");
+            let draft = library.create_session(None, Some("New draft")).unwrap();
+            app.current = Some(draft.clone());
+            record(&mut app, chat.id.clone(), true, false);
+            let _ = shortcut(&mut app, Action::UndoArchive);
+            assert!(!library.session(&chat.id).unwrap().archived);
+            assert_eq!(app.current.as_ref().unwrap().id, draft.id);
+            assert!(app.draft_files.archive_pending.is_none());
+        }
+
+        #[test]
+        fn restoration_notices_clear_only_the_matching_archive() {
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let first = library.create_session(None, Some("First archive")).unwrap();
+            let second = library.create_session(None, Some("Another restored chat")).unwrap();
+            record(&mut app, first.id.clone(), true, false);
+            let token = available(&app).unwrap().token.clone();
+            record(&mut app, second.id, false, false);
+            assert_eq!(available(&app).unwrap().token, token, "another restore preserves the available Undo");
+            record(&mut app, first.id, false, false);
+            assert!(available(&app).is_none(), "restoring the matching chat retires its Undo");
+        }
+
+        #[test]
+        fn a_failed_pending_restore_preserves_a_dismissed_or_replaced_notice() {
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let chat = library.create_session(None, Some("Pending restore")).unwrap();
+            for replace in [false, true] {
+                record(&mut app, chat.id.clone(), true, false);
+                let operation = available(&app).unwrap().clone();
+                app.archive_restore = Some(operation.clone());
+                if replace { app.note("Keep the newer notice"); } else { app.banner = None; }
+                let notice = app.banner.as_ref().map(|banner| (banner.text.clone(), banner.error));
+                finished(&mut app, &operation.token, Err("fixture restore failure".into()));
+                assert!(app.archive_restore.is_none());
+                assert_eq!(app.banner.as_ref().map(|banner| (banner.text.clone(), banner.error)), notice);
+            }
+        }
+
+        #[test]
+        fn uncached_native_archives_require_the_owner_and_remote_views_leave_local_rows_alone() {
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let chat = library.create_session(None, Some("Uncached native chat")).unwrap();
+            assert_eq!(chat.source, mercury_library::SessionSource::Native);
+            app.current = None;
+            app.sessions.clear();
+            app.chat = Default::default();
+            assert_eq!(app.find_chat(&chat.id).unwrap().source, mercury_library::SessionSource::Native);
+            let _ = archive(&mut app, chat.id.clone(), true);
+            assert!(!library.session(&chat.id).unwrap().archived, "a native chat must be archived through its owner");
+            assert!(app.chat.connection.is_some(), "a native archive queues work on the profile gateway");
+            assert!(available(&app).is_none());
+            app.banner = None;
+            let root = library.root().to_owned();
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = "https://archive-fixture.example".into();
+            crate::connections::save_test_token(&root, "https://archive-fixture.example", "fixture").unwrap();
+            let route = remote::Route::selected(&root, &app.connections).unwrap();
+            app.chat.connection = Some(remote::Connection::new(root, route, mercury_engine::Config::default()));
+            let mut stale = chat.clone();
+            stale.source = mercury_library::SessionSource::LegacyRust;
+            app.sessions = vec![stale];
+            let _ = archive(&mut app, chat.id.clone(), true);
+            assert!(!library.session(&chat.id).unwrap().archived, "a remote view cannot change a same-ID local row");
+            assert!(app.banner.is_none());
+        }
+
+        #[test]
+        fn successful_restore_updates_only_the_matching_current_chat() {
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let restored = library.create_session(None, Some("Restored chat")).unwrap();
+            let other = library.create_session(None, Some("Another archived chat")).unwrap();
+            library.set_archived(&other.id, true).unwrap();
+            for (id, archived) in [(&restored.id, false), (&other.id, true)] {
+                let mut current = library.session(id).unwrap();
+                current.archived = true;
+                app.current = Some(current);
+                record(&mut app, restored.id.clone(), true, false);
+                let operation = available(&app).unwrap().clone();
+                app.archive_restore = Some(operation.clone());
+                finished(&mut app, &operation.token, Ok(serde_json::Value::Null));
+                assert_eq!(app.current.as_ref().unwrap().id, *id);
+                assert_eq!(app.current.as_ref().unwrap().archived, archived);
+                assert!(app.archive_restore.is_none());
+            }
+        }
 
         #[test]
         fn undo_restores_only_the_latest_archive_and_keeps_the_draft() {
