@@ -139,7 +139,8 @@ impl Shared {
         let (mut result, created) = self.branch_with_status(&inner, peer, true).await?;
         if let Some((cwd, project)) = destination {
             let child = required_string(&result, "stored_session_id")?.to_owned();
-            if let Err(error) = self.move_session_to_workspace(child.clone(), cwd, peer, project).await {
+            let revision = self.library.catalog_revision();
+            if let Err(error) = self.move_session_to_workspace(child.clone(), cwd, peer, project, revision).await {
                 if created {
                     self.cleanup_failed_branch_child(&child, peer).await;
                 }

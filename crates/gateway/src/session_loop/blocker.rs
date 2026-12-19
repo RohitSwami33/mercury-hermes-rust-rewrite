@@ -199,8 +199,9 @@ pub(crate) struct Check {
     input: Option<Input>,
 }
 
-fn idle(view: &View) -> bool {
+fn idle(session: &LiveSession, view: &View) -> bool {
     !view.running
+        && !session.delegations.has_running_jobs()
         && view.authority.allows_background()
         && view.approvals.is_empty()
         && view.clarifications.is_empty()
@@ -237,18 +238,14 @@ impl Shared {
         let mut view = lock(&session.view);
         if self.shutdown.is_cancelled()
             || self.admission_paused.is_cancelled()
-            || summary.archived
-            || summary
-                .bot
-                .as_deref()
-                .is_some_and(|bot| bot.starts_with("group:"))
+            || !eligible(&summary)
             || view
                 .authority
                 .session_loop
                 .as_ref()
                 .and_then(|state| state.due_blocker(now_ms))
                 .is_none()
-            || !idle(&view)
+            || !idle(session, &view)
         {
             return Ok(None);
         }
@@ -289,12 +286,8 @@ impl Shared {
         let mut view = lock(&session.view);
         if self.shutdown.is_cancelled()
             || self.admission_paused.is_cancelled()
-            || summary.archived
-            || summary
-                .bot
-                .as_deref()
-                .is_some_and(|bot| bot.starts_with("group:"))
-            || !idle(&view)
+            || !eligible(&summary)
+            || !idle(session, &view)
             || evidence(&view, &check.blocker) != check.input
         {
             return Ok(());

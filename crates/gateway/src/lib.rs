@@ -1121,6 +1121,49 @@ impl Settings {
         ensure!(!memory_move::pending(dir)?, "Conversation move pending. Retry moving it to the same project.");
         Self::read_for_move(dir)
     }
+    fn read_for_open(dir: &Path, id: &str) -> Result<Self> {
+        let mut settings = Self::read(dir)?;
+        // A chat's own workspace moves with its profile folder (a profile rename moves the whole
+        // folder), so a saved absolute path to it is rebased onto where the chat is now.
+        if settings.cwd.as_ref().is_some_and(|cwd| {
+            cwd.is_absolute() && !cwd.exists() && cwd.ends_with(Path::new("sessions").join(id).join("workspace"))
+        }) {
+            settings.cwd = Some(dir.join("workspace"));
+        }
+        Ok(settings)
+    }
+
+    /// Use the same precedence before and after acquiring the session writer.
+    /// An explicit selection may be an additional folder of the project.
+    fn opening_workspace(&self, library: &Library, id: &str) -> Result<Option<PathBuf>> {
+        let Some(cwd) = self.cwd.as_ref().filter(|_| self.source == "scheduled" || self.cwd_explicit) else {
+            return Ok(library.workspace_for_session(id)?.or_else(|| self.cwd.clone()));
+        };
+        // Scheduled recovery must fail on a missing workdir. An interactive
+        // chat can resume at the nearest existing ancestor of its saved cwd.
+        if self.source == "scheduled" {
+            return Ok(Some(cwd.clone()));
+        }
+        Ok(Some(cwd.ancestors().find(|path| path.is_dir()).unwrap_or(cwd).to_owned()))
+    }
+
+    fn verify_import_workspace(
+        &self,
+        library: &Library,
+        summary: &SessionSummary,
+        opened: Option<&Path>,
+    ) -> std::result::Result<(), RpcError> {
+        let latest = Self::read_for_open(&summary.directory, &summary.id).map_err(RpcError::internal)?;
+        let project = library.session(&summary.id).map_err(RpcError::internal)?.project_id;
+        let workspace = latest.opening_workspace(library, &summary.id).map_err(RpcError::internal)?;
+        if project != summary.project_id || latest.cwd_explicit != self.cwd_explicit
+            || latest.cwd != self.cwd || latest.source != self.source || workspace.as_deref() != opened
+        {
+            return Err(RpcError::new(4001, "session_busy", "The imported chat's workspace changed while opening. Open it again."));
+        }
+        Ok(())
+    }
+
     fn read_for_move(dir: &Path) -> Result<Self> {
         match File::open(dir.join("gateway.json")) {
             Ok(file) => serde_json::from_reader(file).context("Invalid gateway session settings"),
@@ -1656,14 +1699,7 @@ impl Shared {
             }
             RpcError::internal(error)
         })?;
-        let mut settings = Settings::read(&dir).map_err(RpcError::internal)?;
-        // A chat's own workspace moves with its profile folder (a profile rename moves the whole
-        // folder), so a saved absolute path to it is rebased onto where the chat is now.
-        if settings.cwd.as_ref().is_some_and(|cwd| {
-            cwd.is_absolute() && !cwd.exists() && cwd.ends_with(Path::new("sessions").join(id).join("workspace"))
-        }) {
-            settings.cwd = Some(dir.join("workspace"));
-        }
+        let mut settings = Settings::read_for_open(&dir, id).map_err(RpcError::internal)?;
         let changed = || provider_catalog::changed_provider(settings.model.clone().unwrap_or_default());
         let mut config = match &settings.model_endpoint {
             Some(selection) => selection.load(self.library.root(), &self.provider())
@@ -1688,21 +1724,7 @@ impl Shared {
                 settings.generation_options.fill_native_route(&route);
             }
         }
-        // A scheduled job names its own working directory; a project the chat belongs to must not
-        // move its tools somewhere else.
-        let workspace = match settings.cwd.clone().filter(|_| settings.source == "scheduled" || settings.cwd_explicit) {
-            // Heal a deleted explicit cwd to its nearest existing ancestor so
-            // resume never bricks; recreating the directory restores it.
-            // Scheduled sessions are exempt: their uncertain-admission
-            // recovery must keep failing to open on a missing workdir rather
-            // than resubmit against the wrong directory.
-            Some(cwd) => Some(if settings.source == "scheduled" {
-                cwd
-            } else {
-                cwd.ancestors().find(|a| a.is_dir()).map(std::path::Path::to_path_buf).unwrap_or(cwd)
-            }),
-            None => self.library.workspace_for_session(id).map_err(RpcError::internal)?.or_else(|| settings.cwd.clone()),
-        };
+        let workspace = settings.opening_workspace(&self.library, id).map_err(RpcError::internal)?;
         let actual_workspace = workspace.clone().unwrap_or_else(|| dir.join("workspace"));
         let profile = match summary.bot.as_deref() {
             Some(name) if !name.starts_with("group:") => self.library.bot_session_profile(name).map_err(RpcError::internal)?,
@@ -1730,10 +1752,8 @@ impl Shared {
             })?;
         engine.set_optimization_plugin(self.optimization_plugin);
         // Opening the engine now holds the same conversation lock as workspace remapping.
-        if matches!(&summary.source, mercury_library::SessionSource::Upstream { .. }) && settings.source != "scheduled"
-            && self.library.workspace_for_session(id).map_err(RpcError::internal)?.or_else(|| settings.cwd.clone()) != workspace
-        {
-            return Err(RpcError::new(4001, "session_busy", "The imported chat's workspace changed while opening. Open it again."));
+        if matches!(&summary.source, mercury_library::SessionSource::Upstream { .. }) && settings.source != "scheduled" {
+            settings.verify_import_workspace(&self.library, &summary, workspace.as_deref())?;
         }
         let processes = engine.enable_local_processes(id).map_err(RpcError::internal)?;
         let delegations = engine.delegation_controls();
@@ -3782,10 +3802,7 @@ impl Shared {
         Ok(receipt)
     }
 
-    /// `session.cwd.set`: re-root an idle session's file tools at a new
-    /// directory. The live engine (and cached member variants) move first,
-    /// then the persisted settings, so tools never run from a directory the
-    /// saved session does not name. Refresh the `session.info` view after.
+    /// Move an idle session's working directory while preserving project membership.
     async fn set_session_cwd(&self, params: &Value, peer: &Peer) -> RpcResult {
         let raw = required_string(params, "cwd")?;
         let raw = raw.trim();
@@ -3822,59 +3839,10 @@ impl Shared {
                 ));
             }
         }
-        let previous = lock(&session.settings).cwd.clone();
-        {
-            // Lock order matches run_turn: engine, then member engines, then
-            // view. A turn admitted in the gap is refused here, before tools
-            // move, instead of running from the old root.
-            let mut engine = session.engine.lock().await;
-            {
-                let view = lock(&session.view);
-                if view.running {
-                    return Err(RpcError::fenced(
-                        "session_busy",
-                        "Change the working directory after the turn finishes",
-                        &view,
-                    ));
-                }
-            }
-            engine.set_workspace_root(&target).map_err(RpcError::internal)?;
-            let mut members = session.member_engines.lock().await;
-            for variant in members.values_mut() {
-                variant.set_workspace_root(&target).map_err(RpcError::internal)?;
-            }
-        }
-        // The lock order is shared with info(): summary, settings, config, view.
-        let save_result = {
-            let _summary = lock(&session.summary);
-            let mut settings = lock(&session.settings);
-            let _config = lock(&session.config);
-            let mut view = lock(&session.view);
-            let mut saved = settings.clone();
-            saved.cwd = Some(target.clone());
-            saved.cwd_explicit = true;
-            saved.metadata_revision += 1;
-            if let Some(policy) = &mut saved.shell_policy {
-                policy.cwd = target.clone();
-            }
-            let result = saved.save(&session.dir);
-            if result.is_ok() {
-                *settings = saved;
-                view.revision += 1;
-            }
-            result
-        };
-        if let Err(error) = save_result {
-            if let Some(previous) = previous {
-                let mut engine = session.engine.lock().await;
-                let _ = engine.set_workspace_root(&previous);
-                let mut members = session.member_engines.lock().await;
-                for variant in members.values_mut() {
-                    let _ = variant.set_workspace_root(&previous);
-                }
-            }
-            return Err(RpcError::internal(error));
-        }
+        session.change_workspace(&target, true, |_, saved| {
+            saved.save(&session.dir)?;
+            Ok(None)
+        }).await?;
         let info = self.info(&session);
         self.emit(&session, "session.info", info.clone());
         Ok(info)
@@ -4033,7 +4001,7 @@ impl Shared {
             restricted,
             unattended: admission.unattended,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
-            clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
+            clarify: run_projection::can_clarify(&admission, &session),
             volatile_history: hosted,
             hosted_lease_expires_at_ms,
             channel_tools: admission.channel.as_ref().is_some_and(|policy| policy.tools),

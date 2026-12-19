@@ -413,7 +413,8 @@ pub(super) fn split_markdown(text: &str) -> Vec<String> {
     let mut buffer = String::new();
     let mut used = 0;
     let mut fence: Option<Fence> = None;
-    for line in text.split_inclusive('\n') {
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
         if let Some((marker, length, info)) = fence_marker(line) {
             let closes = fence.as_ref().is_some_and(|fence| {
                 fence.marker == marker && fence.length <= length && info.trim().is_empty()
@@ -436,33 +437,55 @@ pub(super) fn split_markdown(text: &str) -> Vec<String> {
                     continue;
                 }
             }
-        }
-        for grapheme in line.graphemes(true) {
-            let units = measure(grapheme);
-            if used + units + closing_units(fence.as_ref()) > CONTENT_LIMIT && !buffer.is_empty() {
-                used = flush(&mut buffer, &mut parts, fence.as_ref());
-            }
-            if used + units + closing_units(fence.as_ref()) <= CONTENT_LIMIT {
-                buffer.push_str(grapheme);
-                used += units;
-            } else {
-                // A single pathological cluster can exceed the transport limit.
-                // Preserve every code point without splitting a UTF-8 character.
-                for character in grapheme.chars() {
-                    if used + character.len_utf16() + closing_units(fence.as_ref()) > CONTENT_LIMIT
-                    {
-                        used = flush(&mut buffer, &mut parts, fence.as_ref());
-                    }
-                    buffer.push(character);
-                    used += character.len_utf16();
+        } else if fence.is_none()
+            && let Some(table) = crate::messaging::tables::take(line, &mut lines, CONTENT_LIMIT)
+        {
+            // At this many nonempty blocks even the attachment plan (which
+            // includes the file itself) is too large. Bound header copies.
+            for (index, block) in table.take(MAX_ATTACHMENT_PLAN_PARTS).enumerate() {
+                if !buffer.is_empty() && (index != 0 || used + measure(&block) > CONTENT_LIMIT) {
+                    used = flush(&mut buffer, &mut parts, None);
                 }
+                used = add_text(&block, &mut buffer, &mut parts, used, None);
             }
+            continue;
         }
+        used = add_text(line, &mut buffer, &mut parts, used, fence.as_ref());
     }
     if !buffer.is_empty() {
         flush(&mut buffer, &mut parts, fence.as_ref());
     }
     parts
+}
+
+fn add_text(
+    line: &str,
+    buffer: &mut String,
+    parts: &mut Vec<String>,
+    mut used: usize,
+    fence: Option<&Fence>,
+) -> usize {
+    for grapheme in line.graphemes(true) {
+        let units = measure(grapheme);
+        if used + units + closing_units(fence) > CONTENT_LIMIT && !buffer.is_empty() {
+            used = flush(buffer, parts, fence);
+        }
+        if used + units + closing_units(fence) <= CONTENT_LIMIT {
+            buffer.push_str(grapheme);
+            used += units;
+        } else {
+            // A single pathological cluster can exceed the transport limit.
+            // Preserve every code point without splitting a UTF-8 character.
+            for character in grapheme.chars() {
+                if used + character.len_utf16() + closing_units(fence) > CONTENT_LIMIT {
+                    used = flush(buffer, parts, fence);
+                }
+                buffer.push(character);
+                used += character.len_utf16();
+            }
+        }
+    }
+    used
 }
 
 fn button(action: &str, choice: &str, label: &str, style: u8) -> Value {

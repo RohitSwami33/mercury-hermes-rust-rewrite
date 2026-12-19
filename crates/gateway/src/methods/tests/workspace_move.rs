@@ -53,6 +53,291 @@ async fn workspace_move_rehomes_stored_and_live_sessions_with_validation() {
     gateway.shutdown().await.unwrap();
 }
 
+async fn live_workspace_fixture(root: &Path) -> (RunningGateway, Arc<LiveSession>, String, PathBuf) {
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(root, config)).await.unwrap();
+    let library = &gateway.shared.library;
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let source = source.canonicalize().unwrap();
+    fs::write(source.join("keep.txt"), "unchanged").unwrap();
+    let project = library.create_project(&source, Some("Source"), false).unwrap();
+    let chat = library.create_session(Some(&project.id), Some("Keep this chat")).unwrap();
+    let mut saved = Settings::read(&chat.directory).unwrap();
+    saved.cwd = Some(source.clone());
+    saved.cwd_explicit = true;
+    saved.shell_policy = Some(shell_exec::Policy { cwd: source.clone(), backend: shell_exec::backend(root) });
+    saved.save(&chat.directory).unwrap();
+    let live = gateway.shared.session(&chat.id).await.unwrap();
+    let member_home = root.join("member");
+    fs::create_dir(&member_home).unwrap();
+    let member = live.engine.lock().await.profile_variant(&member_home, &chat.id).unwrap();
+    live.member_engines.lock().await.insert("member".into(), member);
+    (gateway, live, chat.id, source)
+}
+
+async fn assert_workspace(live: &LiveSession, project: &str, cwd: &Path) {
+    assert_eq!(lock(&live.summary).project_id.as_deref(), Some(project));
+    let saved = Settings::read(&live.dir).unwrap();
+    assert_eq!(saved.cwd.as_deref(), Some(cwd));
+    assert!(saved.cwd_explicit);
+    assert_eq!(saved.shell_policy.unwrap().cwd, cwd);
+    assert_eq!(lock(&live.settings).cwd.as_deref(), Some(cwd));
+    assert_eq!(live.engine.lock().await.workspace_root(), cwd);
+    assert_eq!(live.member_engines.lock().await["member"].workspace_root(), cwd);
+}
+
+#[tokio::test]
+async fn live_write_failure_leaves_every_writer_and_reopen_at_the_original_project() {
+    let home = tempfile::tempdir().unwrap();
+    let (gateway, live, id, source) = live_workspace_fixture(home.path()).await;
+    let library = &gateway.shared.library;
+    let project = library.session(&id).unwrap().project_id.unwrap();
+    let revision = library.catalog_revision();
+    let before = gateway.shared.info(&live);
+    let target = home.path().join("unpublished");
+    fs::create_dir(&target).unwrap();
+    // Block the actual final rename, keeping the old settings intact for reopen.
+    let settings = live.dir.join("gateway.json");
+    let backup = live.dir.join("previous-settings");
+    fs::rename(&settings, &backup).unwrap();
+    fs::create_dir(&settings).unwrap();
+    let error = gateway.shared.dispatch("session.workspace.move", &json!({
+        "session_id":id, "cwd":target
+    }), &peer(true)).await.unwrap_err();
+    fs::remove_dir(&settings).unwrap();
+    fs::rename(&backup, &settings).unwrap();
+    assert!(error.message.contains("Could not save gateway settings"), "{error:?}");
+    assert_eq!(gateway.shared.info(&live), before);
+    assert_eq!(library.catalog_revision(), revision);
+    assert_eq!(library.projects().unwrap().len(), 1);
+    assert_eq!(library.workspace_for_session(&id).unwrap().as_deref(), Some(source.as_path()));
+    assert_workspace(&live, &project, &source).await;
+    gateway.shared.sessions.lock().await.remove(&id);
+    drop(live);
+    let reopened = gateway.shared.session(&id).await.unwrap();
+    assert_eq!(lock(&reopened.summary).project_id.as_deref(), Some(project.as_str()));
+    assert_eq!(lock(&reopened.settings).cwd.as_deref(), Some(source.as_path()));
+    assert_eq!(reopened.engine.lock().await.workspace_root(), source);
+    assert_eq!(fs::read_to_string(source.join("keep.txt")).unwrap(), "unchanged");
+    drop(reopened);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_moves_and_an_outdated_folder_list_publish_only_one_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    let (gateway, live, id, source) = live_workspace_fixture(home.path()).await;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let revision = call("projects.list", json!({})).await.unwrap()["catalog_revision"].as_i64().unwrap();
+    let before = lock(&live.view).revision;
+    let left = home.path().join("left");
+    let right = home.path().join("right");
+    fs::create_dir(&left).unwrap();
+    fs::create_dir(&right).unwrap();
+    let params = |path: &Path| json!({"session_id":id,"cwd":path,"expected_catalog_revision":revision});
+    let (first, second) = tokio::join!(
+        call("session.workspace.move", params(&left)),
+        call("session.workspace.move", params(&right)),
+    );
+    let (accepted, rejected) = match (first, second) {
+        (Ok(value), Err(_)) => (value, right),
+        (Err(_), Ok(value)) => (value, left),
+        result => panic!("expected one accepted move, got {result:?}"),
+    };
+    let destination = PathBuf::from(accepted["cwd"].as_str().unwrap());
+    assert_ne!(destination, rejected.canonicalize().unwrap());
+    assert!(call("session.workspace.move", params(&rejected)).await.is_err());
+    let library = &gateway.shared.library;
+    let current = library.session(&id).unwrap();
+    assert_eq!(current.title, "Keep this chat");
+    assert_eq!(library.projects().unwrap().len(), 2);
+    assert_eq!(library.workspace_for_session(&id).unwrap(), Some(destination.clone()));
+    assert_eq!(lock(&live.view).revision, before + 1);
+    assert_workspace(&live, current.project_id.as_deref().unwrap(), &destination).await;
+    assert_eq!(fs::read_to_string(source.join("keep.txt")).unwrap(), "unchanged");
+    assert_eq!(fs::read_dir(rejected).unwrap().count(), 0);
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+fn imported_workspace_chat(library: &Library, source: &Path, project: &str) -> SessionSummary {
+    let database = source.join("source.db");
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection.execute_batch(
+        "CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, started_at REAL);
+         INSERT INTO sessions VALUES ('old','cli',1600000000);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+         INSERT INTO messages VALUES (1,'old','user','Original question',1600000000);
+         INSERT INTO messages VALUES (2,'old','assistant','Original answer',1600000001);"
+    ).unwrap();
+    drop(connection);
+    let history = mercury_library::UpstreamHistory::open(&database).unwrap();
+    library.import_upstream(&history, "old", Some(project)).unwrap().session
+}
+
+#[test]
+fn an_import_rechecks_the_saved_choice_and_project_even_when_the_directory_matches() {
+    let root = tempfile::tempdir().unwrap();
+    let library = Library::open(root.path().join("profile")).unwrap();
+    let primary = root.path().join("primary");
+    let extra = root.path().join("extra");
+    fs::create_dir(&primary).unwrap();
+    fs::create_dir(&extra).unwrap();
+    let primary = primary.canonicalize().unwrap();
+    let extra = extra.canonicalize().unwrap();
+    let project = library.create_project(&primary, None, false).unwrap();
+    let chat = imported_workspace_chat(&library, root.path(), &project.id);
+    let mut original = Settings::read_for_open(&chat.directory, &chat.id).unwrap();
+    original.cwd = Some(primary.clone());
+    original.save(&chat.directory).unwrap();
+    let check = |settings: &Settings, opened: &Path| settings.verify_import_workspace(&library, &chat, Some(opened));
+    check(&original, &primary).unwrap();
+    assert_eq!(check(&original, &extra).unwrap_err().code, 4001);
+
+    let mut changed = original.clone();
+    changed.cwd_explicit = true;
+    changed.save(&chat.directory).unwrap();
+    assert_eq!(check(&original, &primary).unwrap_err().code, 4001);
+    changed = original.clone();
+    changed.cwd = Some(extra.clone());
+    changed.save(&chat.directory).unwrap();
+    assert_eq!(changed.opening_workspace(&library, &chat.id).unwrap(), Some(primary.clone()));
+    assert_eq!(check(&original, &primary).unwrap_err().code, 4001);
+    changed = original.clone();
+    changed.source = format!("{}-changed", original.source);
+    changed.save(&chat.directory).unwrap();
+    assert_eq!(check(&original, &primary).unwrap_err().code, 4001);
+
+    original.cwd_explicit = true;
+    original.save(&chat.directory).unwrap();
+    check(&original, &primary).unwrap();
+    library.move_session_workspace(&chat.id, &extra).unwrap();
+    assert_eq!(check(&original, &primary).unwrap_err().code, 4001);
+}
+
+#[test]
+fn scheduled_and_explicit_workspaces_keep_their_own_missing_directory_rules() {
+    let root = tempfile::tempdir().unwrap();
+    let library = Library::open(root.path().join("profile")).unwrap();
+    let project = library.create_project(library.root(), None, false).unwrap();
+    let chat = library.create_session(Some(&project.id), None).unwrap();
+    let parent = root.path().canonicalize().unwrap();
+    let missing = parent.join("gone").join("nested");
+    let mut settings = Settings::default();
+    settings.cwd = Some(missing.clone());
+    assert_eq!(settings.opening_workspace(&library, &chat.id).unwrap().as_deref(), Some(library.root()));
+    settings.cwd_explicit = true;
+    assert_eq!(settings.opening_workspace(&library, &chat.id).unwrap(), Some(parent));
+    settings.source = "scheduled".into();
+    settings.cwd_explicit = false;
+    assert_eq!(settings.opening_workspace(&library, &chat.id).unwrap(), Some(missing));
+}
+
+#[tokio::test]
+async fn an_imported_chat_reopens_in_the_selected_secondary_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(&profile, config.clone())).await.unwrap();
+    let library = &gateway.shared.library;
+    let folder = |name: &str| {
+        let path = root.path().join(name);
+        fs::create_dir(&path).unwrap();
+        path.canonicalize().unwrap()
+    };
+    let original = folder("original");
+    let old = library.create_project(&original, Some("Old"), false).unwrap();
+    let chat = imported_workspace_chat(library, root.path(), &old.id);
+    fs::rename(&original, root.path().join("moved")).unwrap();
+    let primary = folder("primary");
+    let extra = folder("secondary");
+    let target = library.create_project_with_folders(&primary, Some("Two folders"), false, std::slice::from_ref(&extra)).unwrap();
+
+    let local = peer(true);
+    let inspect = json!({"workspace_session_id":chat.id});
+    let before = gateway.shared.dispatch("projects.list", &inspect, &local).await.unwrap();
+    assert_eq!(before["workspace"]["missing"], true);
+    let params = json!({"session_id":chat.id,"cwd":extra, "expected_catalog_revision":before["catalog_revision"]});
+    let saved = gateway.shared.dispatch("session.workspace.move", &params, &local).await.unwrap();
+    assert_eq!(saved["cwd"], json!(extra));
+    assert_eq!(library.workspace_for_session(&chat.id).unwrap().as_ref(), Some(&primary));
+    let opened = gateway.shared.session(&chat.id).await.unwrap();
+    assert_eq!(lock(&opened.summary).project_id.as_ref(), Some(&target.id));
+    assert_eq!(opened.engine.lock().await.workspace_root(), extra);
+    let after = gateway.shared.dispatch("projects.list", &inspect, &local).await.unwrap();
+    assert_eq!(after["workspace"]["missing"], false);
+    assert_eq!(after["workspace"]["cwd"], json!(extra));
+    drop(opened);
+    gateway.shutdown().await.unwrap();
+
+    let reopened = Gateway::start(GatewayConfig::new(&profile, config)).await.unwrap();
+    let live = reopened.shared.session(&chat.id).await.unwrap();
+    assert_eq!(live.engine.lock().await.workspace_root(), extra);
+    assert_eq!(lock(&live.settings).cwd.as_ref(), Some(&extra));
+    assert_eq!(lock(&live.summary).project_id.as_ref(), Some(&target.id));
+    drop(live);
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_status_rebases_a_saved_chat_after_its_profile_is_renamed() {
+    let home = tempfile::tempdir().unwrap();
+    let original = home.path().join("original-profile");
+    let renamed = home.path().join("renamed-profile");
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(&original, config.clone())).await.unwrap();
+    let chat = gateway.shared.library.create_session(None, Some("Keep this chat")).unwrap();
+    let workspace = chat.directory.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let mut settings = Settings::read(&chat.directory).unwrap();
+    settings.cwd = Some(workspace.clone());
+    settings.cwd_explicit = true;
+    settings.save(&chat.directory).unwrap();
+    gateway.shutdown().await.unwrap();
+    fs::rename(&original, &renamed).unwrap();
+
+    let gateway = Gateway::start(GatewayConfig::new(&renamed, config)).await.unwrap();
+    let directory = gateway.shared.library.session(&chat.id).unwrap().directory;
+    let expected = directory.join("workspace").canonicalize().unwrap();
+    let status = gateway.shared.dispatch("projects.list", &json!({"workspace_session_id":chat.id}), &peer(true)).await.unwrap();
+    assert_eq!(status["workspace"]["missing"], false);
+    assert_eq!(status["workspace"]["cwd"], json!(expected));
+    assert_ne!(expected, workspace);
+    assert!(!workspace.exists());
+    assert_eq!(Settings::read(&directory).unwrap().cwd, Some(workspace), "inspection leaves the saved settings unchanged");
+    assert!(!gateway.shared.sessions.lock().await.contains_key(&chat.id), "inspection does not resume the chat");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_works_without_reopening_a_vanished_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let (gateway, live, id, source) = live_workspace_fixture(home.path()).await;
+    let destination = home.path().join("relocated");
+    fs::rename(&source, &destination).unwrap();
+    let local = peer(true);
+    let inspect = json!({"workspace_session_id":id});
+    let status = gateway.shared.dispatch("projects.list", &inspect, &local).await.unwrap();
+    assert_eq!(status["workspace"]["missing"], true);
+    assert_eq!(status["workspace"]["cwd"], json!(source));
+    let params = json!({"session_id":id, "cwd":destination,"expected_catalog_revision":status["catalog_revision"]});
+    gateway.shared.dispatch("session.workspace.move", &params, &local).await.unwrap();
+    let canonical = destination.canonicalize().unwrap();
+    let project = gateway.shared.library.session(&id).unwrap().project_id.unwrap();
+    assert_workspace(&live, &project, &canonical).await;
+    let status = gateway.shared.dispatch("projects.list", &inspect, &local).await.unwrap();
+    assert_eq!(status["workspace"]["missing"], false);
+    assert_eq!(status["workspace"]["root"], json!(canonical));
+    assert_eq!(status["workspace"]["project_id"], project);
+    assert!(!source.exists());
+    assert_eq!(fs::read_to_string(destination.join("keep.txt")).unwrap(), "unchanged");
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_member_cannot_smuggle_a_move_across_scopes() {
     use reliquary_governance::MembershipSource;
@@ -156,6 +441,8 @@ async fn a_member_cannot_smuggle_a_move_across_scopes() {
     assert_eq!(library.workspace_for_session(&docs_chat.id).unwrap(), Some(fs::canonicalize(&primary_docs).unwrap()));
 
     // Destination scope: moving the Site chat into Docs needs Docs too.
+    let private = call("projects.list", json!({"workspace_session_id":docs_chat.id})).await.unwrap_err();
+    assert_eq!(private.code, 4403);
     let dest = call("session.workspace.move", json!({"session_id":site_parent.id,"cwd":docs})).await.unwrap_err();
     assert_eq!(dest.code, 4403, "{dest:?}");
     assert_eq!(library.session(&site_parent.id).unwrap().project_id.as_deref(), Some(site_project.id.as_str()));

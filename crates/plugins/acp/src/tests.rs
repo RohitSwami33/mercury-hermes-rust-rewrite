@@ -50,6 +50,22 @@ struct RecoveringOwner {
     sessions: RefCell<std::collections::BTreeMap<String, String>>,
 }
 
+#[tokio::test]
+async fn consecutive_new_sessions_for_one_workspace_have_distinct_native_chats() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owner = RecoveringOwner::default();
+    let mut editor = Editor::new(&owner, root.path(), false).await?;
+    editor.receive(request("initialize", json!({"protocolVersion":1}))).await?;
+    let new = request("session/new", json!({"cwd":root.path(),"mcpServers":[]}));
+    let first = editor.receive(new.clone()).await?;
+    let second = editor.receive(new).await?;
+    let first = first[0]["result"]["sessionId"].as_str().unwrap();
+    let second = second[0]["result"]["sessionId"].as_str().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(owner.sessions.borrow().len(), 2);
+    Ok(())
+}
+
 impl Owner for &RecoveringOwner {
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
         let fail = self.fail.borrow().as_deref() == Some(method);
