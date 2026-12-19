@@ -588,7 +588,31 @@ fn a_refusal_message_names_the_keys_the_gateway_refused() {
         .contains("[detail: queued is not a boolean]"));
     assert_eq!(describe_error("session.list", &refused(json!({"reason":"invalid_params"}))),
         "session.list: invalid_params", "a bare reason adds nothing to the message");
-    assert_eq!(describe_error("session.list", &ClientError::Timeout), "session.list: gateway request timed out");
+    let mut diagnostics = Vec::new();
+    let private = refused(json!({"detail":"private content"}));
+    assert!(request_notice("session.list", &private, &mut diagnostics).contains("private content"));
+    assert!(diagnostics.is_empty());
+}
+
+#[test]
+fn transport_notices_keep_wire_details_in_local_diagnostics() {
+    for (failure, expected) in [
+        (ClientError::Timeout, "The gateway did not respond in time. Check whether the request went through before trying again."),
+        (ClientError::NotConnected, "Gateway disconnected"),
+        (ClientError::Unauthorized, "The gateway session expired. Sign in again in Settings › Gateways."),
+        (ClientError::Cancelled, "The request was cancelled."),
+        (ClientError::Transport("invalid gateway origin"), "invalid gateway origin"),
+    ] {
+        let mut diagnostics = Vec::new();
+        assert_eq!(request_notice("session.list", &failure, &mut diagnostics), expected);
+        assert_eq!(String::from_utf8(diagnostics).unwrap(), format!("session.list: {failure}\n"));
+    }
+    for language in [crate::i18n::Language::Simplified, crate::i18n::Language::Traditional] {
+        crate::i18n::activate(Some(language));
+        let message = describe_error("prompt.submit", &ClientError::Timeout);
+        assert!(!message.is_ascii() && !message.contains("prompt.submit"));
+    }
+    crate::i18n::activate(None);
 }
 
 #[tokio::test]
