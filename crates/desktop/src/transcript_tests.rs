@@ -236,8 +236,8 @@ fn page_controls_reflect_both_ends_and_render_the_correct_reply() {
             1
         );
 
-        // The same prompt should occupy more height when its reply includes
-        // several Markdown paragraphs. A page-relative lookup must render it.
+        // Keep both replies nonempty so the same action buttons are present.
+        // Only the rendered Markdown should change the distance between prompts.
         let gap = |app: &Mercury| {
             let rows = crate::interaction_tests::element_text_layout(app.transcript(false));
             let y = |name: &str| rows.iter().find(|(s, _)| s == name).unwrap().1.y;
@@ -250,8 +250,15 @@ fn page_controls_reflect_both_ends_and_render_the_correct_reply() {
         let live = element_texts(app.transcript(false));
         assert!(live.iter().any(|s| s == "Thinking…"));
         assert!(!live.iter().any(|s| s == "No text response."));
-        shorter.turns[17].entries = shorter.turns[18].entries.clone();
+        shorter.turns[17].entries = vec![Entry::Assistant {
+            text: "17. Short reply".into(),
+            calls: vec![],
+            continuation: None,
+        }];
         app.accept_snapshot(shorter);
+        // The list marker is a text widget produced by the Markdown renderer.
+        let labels = element_texts(app.transcript(false));
+        assert!(labels.iter().any(|s| s == "17."));
         assert!(gap(&app) < with_reply);
 
         for _ in 0..2 {
