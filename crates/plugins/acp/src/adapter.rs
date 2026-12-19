@@ -36,6 +36,7 @@ pub(crate) struct Editor<C> {
     allow_mcp: bool,
     initialized: bool,
     projects: BTreeMap<String, Project>,
+    pending: BTreeMap<PathBuf, Value>,
     turns: BTreeMap<String, Turn>,
 }
 
@@ -54,6 +55,7 @@ impl<C: Owner> Editor<C> {
             allow_mcp,
             initialized: false,
             projects: BTreeMap::new(),
+            pending: BTreeMap::new(),
             turns: BTreeMap::new(),
         })
     }
@@ -143,6 +145,9 @@ impl<C: Owner> Editor<C> {
                 json!({"sessionId":session})
             },
         ));
+        if !load {
+            self.pending.remove(&cwd);
+        }
         self.projects.insert(
             session,
             Project {
@@ -154,16 +159,20 @@ impl<C: Owner> Editor<C> {
         Ok(results)
     }
 
-    async fn create(&self, cwd: &Path) -> Result<String> {
-        let project = self
-            .owner
-            .call("projects.for_cwd", json!({"cwd":cwd}))
-            .await?;
-        let mut options =
-            json!({"source":"acp","cwd":cwd,"request_id":uuid::Uuid::new_v4().to_string()});
-        if let Some(id) = project["project"]["id"].as_str() {
-            options["project_id"] = json!(id);
-        }
+    async fn create(&mut self, cwd: &Path) -> Result<String> {
+        // Keep the creation identity until cwd setup and the initial snapshot
+        // succeed. Retrying a failed setup asks the owner for the same chat.
+        let options = if let Some(options) = self.pending.get(cwd) {
+            options.clone()
+        } else {
+            let project = self.owner.call("projects.for_cwd", json!({"cwd":cwd})).await?;
+            let mut options = json!({"source":"acp","cwd":cwd,"request_id":uuid::Uuid::new_v4().to_string()});
+            if let Some(id) = project["project"]["id"].as_str() {
+                options["project_id"] = json!(id);
+            }
+            self.pending.insert(cwd.to_owned(), options.clone());
+            options
+        };
         let session = self.owner.call("session.create", options).await?;
         let native = field(&session, "session_id")?;
         // An existing project's root can be above the editor's selected subfolder.
@@ -263,13 +272,15 @@ impl<C: Owner> Editor<C> {
                 let allow = frame.get("error").is_none()
                     && outcome["outcome"] == "selected"
                     && outcome["optionId"] == "once";
-                self.owner
+                // A prompt can settle while the editor is answering. The
+                // response must not terminate the other editor sessions.
+                let _ = self.owner
                     .call(
                         "approval.respond",
                         json!({"session_id":session,"prompt_id":id,
                     "execution_generation":generation,"choice":if allow {"once"} else {"deny"}}),
                     )
-                    .await?;
+                    .await;
                 break;
             }
         }

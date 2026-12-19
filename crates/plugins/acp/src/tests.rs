@@ -43,6 +43,64 @@ fn request(method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0","id":9,"method":method,"params":params})
 }
 
+#[derive(Default)]
+struct RecoveringOwner {
+    log: OwnerLog,
+    fail: RefCell<Option<&'static str>>,
+    sessions: RefCell<std::collections::BTreeMap<String, String>>,
+}
+
+impl Owner for &RecoveringOwner {
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let fail = self.fail.borrow().as_deref() == Some(method);
+        if fail {
+            self.fail.replace(None);
+            anyhow::bail!("injected setup failure");
+        }
+        if method == "session.create" {
+            self.log.seen.borrow_mut().push((method.into(), params.clone()));
+            let mut sessions = self.sessions.borrow_mut();
+            let next = format!("native-{}", sessions.len() + 1);
+            let native = sessions.entry(params["request_id"].as_str().unwrap().into()).or_insert(next);
+            return Ok(json!({"session_id":native}));
+        }
+        let mut response = (&self.log).call(method, params.clone()).await?;
+        if method == "session.resume" {
+            response["session_id"] = params["session_id"].clone();
+        }
+        Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn retrying_either_setup_step_reuses_one_native_chat_and_load_failures_keep_it() -> Result<()> {
+    for failure in ["session.cwd.set", "session.resume"] {
+        let root = tempfile::tempdir()?;
+        let owner = RecoveringOwner::default();
+        owner.fail.replace(Some(failure));
+        let mut editor = Editor::new(&owner, root.path(), false).await?;
+        editor.receive(request("initialize", json!({"protocolVersion":1}))).await?;
+        let new = request("session/new", json!({"cwd":root.path(),"mcpServers":[]}));
+        let failed = editor.receive(new.clone()).await?;
+        assert_eq!(failed[0]["error"]["code"], -32602, "{failure}");
+        assert_eq!(owner.sessions.borrow().len(), 1);
+        let created = editor.receive(new.clone()).await?;
+        let session = created[0]["result"]["sessionId"].as_str().unwrap();
+        assert!(session.starts_with("native-1."));
+        assert_eq!(owner.sessions.borrow().len(), 1, "retry finishes the first chat");
+        let load = request("session/load", json!({"cwd":root.path(),"sessionId":session,"mcpServers":[]}));
+        owner.fail.replace(Some("session.resume"));
+        assert_eq!(editor.receive(load.clone()).await?[0]["error"]["code"], -32602);
+        let loaded = editor.receive(load).await?;
+        assert_eq!(loaded.last().unwrap()["result"], json!({}));
+        assert_eq!(owner.sessions.borrow().len(), 1, "a resumed chat survives failed setup");
+        let next = editor.receive(new).await?;
+        assert!(next[0]["result"]["sessionId"].as_str().unwrap().starts_with("native-2."));
+        assert_eq!(owner.sessions.borrow().len(), 2, "successful setup releases the creation identity");
+    }
+    Ok(())
+}
+
 fn event(kind: &str, payload: Value) -> Value {
     json!({"type":kind,"session_id":"native-1","admission_id":"turn","payload":payload})
 }
@@ -191,6 +249,25 @@ fn permission(id: &str) -> Value {
         "approval.request",
         json!({"prompt_id":id,"command":"write_file","tool_id":"a","execution_generation":4,"choices":["once","deny"]}),
     )
+}
+
+#[tokio::test]
+async fn a_stale_approval_response_keeps_the_editor_connection_and_other_frames_alive() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owner = RecoveringOwner::default();
+    let mut editor = Editor::new(&owner, root.path(), false).await?;
+    editor.receive(request("initialize", json!({"protocolVersion":1}))).await?;
+    let opened = editor.receive(request("session/new", json!({"cwd":root.path(),"mcpServers":[]}))).await?;
+    let session = opened[0]["result"]["sessionId"].clone();
+    assert!(editor.receive(prompt(&session)).await?.is_empty());
+    assert_eq!(editor.event(&permission("stale"))?[0]["method"], "session/request_permission");
+    owner.fail.replace(Some("approval.respond"));
+    assert!(editor.receive(decide("stale", "once")).await?.is_empty());
+    assert!(editor.receive(decide("stale", "once")).await?.is_empty());
+    let following = editor.receive(request("initialize", json!({"protocolVersion":1}))).await?;
+    assert_eq!(following[0]["error"]["code"], -32602, "the next frame is handled normally");
+    assert_eq!(editor.event(&permission("following"))?[0]["method"], "session/request_permission");
+    Ok(())
 }
 
 fn decide(id: &str, choice: &str) -> Value {
