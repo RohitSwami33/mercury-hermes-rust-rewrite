@@ -171,6 +171,37 @@ fn a_corrupt_grant_is_not_reported_as_signed_in() {
 }
 
 #[test]
+fn plugin_sign_in_requires_http_servers_and_a_matching_grant_for_each() {
+    let profile = tempfile::tempdir().unwrap();
+    let plugin = profile.path().join("plugins/kit");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("plugin.json"), r#"{"name":"kit"}"#).unwrap();
+    let configure = |servers: Value| {
+        std::fs::write(plugin.join("mcp.json"), json!({"mcpServers":servers}).to_string()).unwrap();
+    };
+    assert!(!crate::plugins::signed_in(profile.path(), "missing"));
+    configure(json!({}));
+    assert!(!crate::plugins::signed_in(profile.path(), "kit"));
+    configure(json!({"local":{"type":"stdio","command":"unused-fixture"}}));
+    assert!(!crate::plugins::signed_in(profile.path(), "kit"));
+    let first = "https://mcp.example/first";
+    let second = "https://mcp.example/second";
+    configure(json!({"first":{"type":"streamable-http","url":first}}));
+    assert!(!crate::plugins::signed_in(profile.path(), "kit"));
+    let data = profile.path().join("plugin-data/kit");
+    save(&token_path(&data, "first"), &json!({"access_token":"first", "server_url":first})).unwrap();
+    assert!(crate::plugins::signed_in(profile.path(), "kit"));
+    configure(json!({"first":{"type":"streamable-http","url":first},
+        "second":{"type":"streamable-http","url":second}}));
+    assert!(!crate::plugins::signed_in(profile.path(), "kit"), "one saved grant does not sign in every server");
+    save(&token_path(&data, "second"), &json!({"access_token":"second", "server_url":second})).unwrap();
+    assert!(crate::plugins::signed_in(profile.path(), "kit"));
+    configure(json!({"first":{"type":"streamable-http","url":"https://moved.example/first"},
+        "second":{"type":"streamable-http","url":second}}));
+    assert!(!crate::plugins::signed_in(profile.path(), "kit"), "a URL edit cannot reuse the old sign-in");
+}
+
+#[test]
 fn an_abandoned_sign_in_gives_up_at_its_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let started = std::time::Instant::now();

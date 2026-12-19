@@ -109,6 +109,8 @@ mod tests {
         assert_eq!(resource_key("not a url"), None);
         assert_eq!(resource_key("stdio://server"), None);
         assert_eq!(resource_key("https://user:secret@mcp.example/mcp"), None);
+        assert_eq!(resource_key("https://user@mcp.example/mcp"), None);
+        assert_eq!(resource_key("https://:secret@mcp.example/mcp"), None);
         assert_eq!(resource_key("https://mcp.example/mcp#other"), None);
         assert_eq!(resource_key("https://[::1]:8443/mcp"), Some("https://[::1]:8443/mcp".to_owned()));
     }
