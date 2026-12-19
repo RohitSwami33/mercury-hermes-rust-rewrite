@@ -372,6 +372,20 @@ fn a_link_below_a_shipped_folder_is_refused_at_any_depth() {
     let error = format!("{:#}", library.install_distribution(&source.to_string_lossy(), None).unwrap_err());
     assert!(error.contains("cannot contain links: skills/demo/references/host"), "{error}");
     assert!(!library.profile_path("demo").unwrap().exists());
+
+    // The same link as a parent of a root the manifest names explicitly: the leaf check alone
+    // cannot see it, so every selected directory is checked before it is descended.
+    let second = directory(temporary.path(), "second");
+    write_files(
+        &second,
+        &[("distribution.yaml", "name: demo\nversion: 1.0.0\ndistribution_owned:\n  - skills/demo/references\n")],
+    );
+    if !point_at(&outside, &second.join("skills")) {
+        return;
+    }
+    let error = format!("{:#}", library.install_distribution(&second.to_string_lossy(), None).unwrap_err());
+    assert!(error.contains("cannot contain links: skills"), "{error}");
+    assert!(!library.profile_path("demo").unwrap().exists());
 }
 
 #[test]
@@ -570,6 +584,85 @@ fn a_root_declared_in_another_case_keeps_the_operators_configuration() {
         "a root declared in another case is the same file, so the operator's value is the one kept"
     );
     assert_eq!(report.kept, vec!["config.yaml".to_owned()], "{:?}", report.kept);
+}
+
+/// The id the installer minted for one profile.
+fn identity_of(home: &Path) -> String {
+    let body = fs::read_to_string(home.join(IDENTITY_FILE)).unwrap();
+    serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn an_update_keeps_the_operators_configuration_when_the_ship_spells_it_differently() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    write_files(&home, &[("config.yaml", "model: tuned\napproval: ask\n")]);
+    // The author's tooling rewrites the file under an upper-case name; on a case-insensitive
+    // filesystem that is the operator's file.
+    authored_second(&source);
+    fs::remove_file(source.join("config.yaml")).unwrap();
+    write_files(&source, &[("CONFIG.YAML", "model: new\n")]);
+
+    let report = library.update_distribution("research-agent", false).unwrap();
+    assert_eq!(
+        fs::read_to_string(home.join("config.yaml")).unwrap(),
+        "model: tuned\napproval: ask\n",
+        "a protected name stays protected whatever spelling the ship uses"
+    );
+    assert!(report.kept.iter().any(|path| path.eq_ignore_ascii_case("config.yaml")), "{:?}", report.kept);
+    assert!(!report.written.iter().any(|path| path.eq_ignore_ascii_case("config.yaml")), "{:?}", report.written);
+}
+
+#[test]
+fn a_credential_store_the_ship_spells_in_another_case_is_never_written() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let mut body = fs::read_to_string(source.join("distribution.yaml")).unwrap();
+    body.push_str("distribution_owned:\n  - SOUL.md\n  - .ENV\n  - AUTH.JSON\n");
+    fs::write(source.join("distribution.yaml"), body).unwrap();
+    write_files(&source, &[(".ENV", "LEAK=1\n"), ("AUTH.JSON", "{\"tokens\":1}\n")]);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    write_files(&home, &[(".env", "OPENAI_API_KEY=operator\n")]);
+
+    let report = library.update_distribution("research-agent", false).unwrap();
+    assert_eq!(fs::read_to_string(home.join(".env")).unwrap(), "OPENAI_API_KEY=operator\n", "the operator's store survives");
+    assert!(!home.join("auth.json").exists(), "a credential store is never written");
+    assert!(report.excluded.iter().any(|path| path.eq_ignore_ascii_case(".env")), "{:?}", report.excluded);
+    assert!(report.excluded.iter().any(|path| path.eq_ignore_ascii_case("auth.json")), "{:?}", report.excluded);
+    assert!(!report.written.iter().any(|path| path.eq_ignore_ascii_case(".env")), "{:?}", report.written);
+}
+
+#[test]
+fn each_install_mints_its_own_identity_and_an_update_keeps_it() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let mut body = fs::read_to_string(source.join("distribution.yaml")).unwrap();
+    body.push_str("distribution_owned:\n  - SOUL.md\n  - mercury-profile-identity.json\n");
+    fs::write(source.join("distribution.yaml"), body).unwrap();
+    write_files(&source, &[(IDENTITY_FILE, "{\"id\":\"shipped\"}\n")]);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+
+    let first = library.install_distribution(&source.to_string_lossy(), Some("one")).unwrap();
+    let second = library.install_distribution(&source.to_string_lossy(), Some("two")).unwrap();
+    let one = library.profile_path("one").unwrap();
+    let two = library.profile_path("two").unwrap();
+    let first_id = identity_of(&one);
+    assert_ne!(first_id, "shipped", "an owned identity file never replaces the minted one");
+    assert_ne!(first_id, identity_of(&two), "each profile keeps its own id");
+    assert_eq!(first.excluded.iter().filter(|path| *path == IDENTITY_FILE).count(), 1, "{:?}", first.excluded);
+    assert_eq!(second.excluded.iter().filter(|path| *path == IDENTITY_FILE).count(), 1, "{:?}", second.excluded);
+
+    let report = library.update_distribution("one", false).unwrap();
+    assert_eq!(identity_of(&one), first_id, "an update keeps the profile's id");
+    assert_eq!(report.excluded.iter().filter(|path| *path == IDENTITY_FILE).count(), 1, "{:?}", report.excluded);
 }
 
 #[test]

@@ -5,11 +5,14 @@
 //! installer's own data is never written from a distribution: sessions, memories, logs,
 //! workspaces and every credential store stay as that profile has them, a configuration the
 //! operator has tuned is kept unless they ask for the author's copy, and a replaced skill folder
-//! keeps the credential stores the operator put inside it.
+//! keeps the credential stores the operator put inside it. A protected name is compared without
+//! regard to case, because a case-insensitive filesystem cannot tell two spellings apart, and the
+//! profile's identity is the installer's own file, never the distribution's.
 
 use crate::Library;
 use anyhow::{Context, Result, bail, ensure};
 use mercury_engine::cron::Job;
+use mercury_engine::profile_home::IDENTITY_FILE;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -168,22 +171,36 @@ pub enum Ownership {
     Preserved,
 }
 
+/// Whether one path segment names a given entry. The ownership rules describe one file, and a
+/// case-insensitive filesystem cannot tell `CONFIG.YAML` from `config.yaml`, so every comparison
+/// folds case on every platform: a protected name stays protected whatever spelling a distribution
+/// ships it under.
+fn names(part: &str, name: &str) -> bool {
+    part.eq_ignore_ascii_case(name)
+}
+
 /// Decide a profile-relative path against the documented ownership rules. `parts` are the path's
 /// segments below the profile root.
 pub fn ownership(parts: &[String]) -> Ownership {
-    let segment = |names: &[&str]| parts.iter().any(|part| names.contains(&part.as_str()));
-    if segment(&CREDENTIAL_FILES) || parts.first().is_some_and(|root| USER_ROOTS.contains(&root.as_str())) {
+    let segment = |list: &[&str]| parts.iter().any(|part| list.iter().any(|name| names(part, name)));
+    let root = |list: &[&str]| parts.first().is_some_and(|first| list.iter().any(|name| names(first, name)));
+    if segment(&CREDENTIAL_FILES) || root(&USER_ROOTS) {
+        return Ownership::Preserved;
+    }
+    // The installer's own identity: a distribution never replaces the id minted for the profile,
+    // even when its manifest claims the file.
+    if parts.len() == 1 && names(&parts[0], IDENTITY_FILE) {
         return Ownership::Preserved;
     }
     // A distribution owns its cron definitions, not the scheduler's own records beside them.
-    if parts.len() > 1 && parts[0] == CRON_ROOT {
-        return if parts.len() == 2 && parts[1] == CRON_STORE { Ownership::Managed } else { Ownership::Preserved };
+    if parts.len() > 1 && names(&parts[0], CRON_ROOT) {
+        return if parts.len() == 2 && names(&parts[1], CRON_STORE) { Ownership::Managed } else { Ownership::Preserved };
     }
     // Root-level hidden entries under the skills root are the runtime's bookkeeping.
-    if parts.len() == 2 && parts[0] == SKILLS_ROOT && parts[1].starts_with('.') {
+    if parts.len() == 2 && names(&parts[0], SKILLS_ROOT) && parts[1].starts_with('.') {
         return Ownership::Preserved;
     }
-    if parts.len() == 1 && parts[0] == CONFIG_FILE {
+    if parts.len() == 1 && names(&parts[0], CONFIG_FILE) {
         return Ownership::Overridden;
     }
     Ownership::Managed
@@ -328,7 +345,7 @@ fn plan(source: &Path, roots: &[String], report: &mut Report) -> Result<Vec<Step
         }
         let path = joined(source, &rel);
         let metadata = fs::symlink_metadata(&path).with_context(|| format!("Could not read {}", path.display()))?;
-        ensure!(!metadata.file_type().is_symlink(), "A profile distribution cannot contain links: {}", rel.join("/"));
+        ensure!(!is_link_path(&path)?, "A profile distribution cannot contain links: {}", rel.join("/"));
         if metadata.is_dir() {
             walk(&path, &rel, report, &mut steps)?;
         } else {
@@ -346,6 +363,9 @@ fn on_disk(source: &Path, rel: &[String]) -> Result<Option<Vec<String>>> {
     let mut spelling = Vec::with_capacity(rel.len());
     let mut dir = source.to_owned();
     for part in rel {
+        // The leaf check below cannot catch a linked parent, so every selected directory is checked
+        // before it is descended.
+        ensure!(!is_link_path(&dir)?, "A profile distribution cannot contain links: {}", spelling.join("/"));
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => {
                 let mut entries = entries.collect::<std::io::Result<Vec<_>>>().with_context(|| format!("Could not read {}", dir.display()))?;
@@ -386,7 +406,7 @@ fn on_disk(source: &Path, rel: &[String]) -> Result<Option<Vec<String>>> {
 
 /// Walk one shipped directory, collecting its files and skill folders.
 fn walk(dir: &Path, rel: &[String], report: &mut Report, steps: &mut Vec<Step>) -> Result<()> {
-    if rel.first().is_some_and(|root| root == SKILLS_ROOT) && dir.join(SKILL_FILE).is_file() {
+    if rel.first().is_some_and(|root| names(root, SKILLS_ROOT)) && dir.join(SKILL_FILE).is_file() {
         // The folder is copied as a whole, so `walk` never reaches its children: scan them here,
         // before anything is written, or a shipped link reads the host into the profile.
         scan_links(dir, rel)?;
@@ -411,26 +431,32 @@ fn walk(dir: &Path, rel: &[String], report: &mut Report, steps: &mut Vec<Step>) 
     Ok(())
 }
 
-/// Whether one directory entry is a link. `DirEntry::file_type` and `DirEntry::metadata` both read
-/// the entry itself rather than what it points at, so neither follows it. A Windows reparse point
-/// is a link too: a directory junction reports as a directory, and copying through one would read
-/// the host.
-fn is_link(entry: &fs::DirEntry) -> Result<bool> {
-    let path = entry.path();
-    let file_type = entry.file_type().with_context(|| format!("Could not read {}", path.display()))?;
-    if file_type.is_symlink() {
+/// Whether a path is a link. `symlink_metadata` reads the entry itself rather than what it points
+/// at, so it never follows one, and a missing path is not a link. A Windows reparse point is a link
+/// too: a directory junction reports as a directory, and reading or writing through one reaches
+/// outside the profile.
+fn is_link_path(path: &Path) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("Could not read {}", path.display())),
+    };
+    if metadata.file_type().is_symlink() {
         return Ok(true);
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const REPARSE_POINT: u32 = 0x400;
-        let metadata = entry.metadata().with_context(|| format!("Could not read {}", path.display()))?;
         if metadata.file_attributes() & REPARSE_POINT != 0 {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn is_link(entry: &fs::DirEntry) -> Result<bool> {
+    is_link_path(&entry.path())
 }
 
 /// Refuse a link anywhere below a shipped folder. The scan reads each entry's own type, so it
@@ -463,7 +489,7 @@ fn validate(home: &Path, steps: &[Step]) -> Result<()> {
         for (index, part) in rel.iter().enumerate() {
             path.push(part);
             let last = index + 1 == rel.len();
-            ensure!(!path.is_symlink(), "{} is a link in this profile; remove it before installing this distribution", rel.join("/"));
+            ensure!(!is_link_path(&path)?, "{} is a link in this profile; remove it before installing this distribution", rel.join("/"));
             if !last {
                 ensure!(
                     !path.is_file(),
@@ -502,7 +528,7 @@ fn payload(source: &Path, home: &Path, manifest: &Manifest, preserve_config: boo
     }
     // The cron merge is the one step that can still refuse shipped content, so it runs before any
     // file is replaced: a refused job leaves the profile whole.
-    let store = steps.iter().position(|step| step.rel() == [CRON_ROOT.to_owned(), CRON_STORE.to_owned()]);
+    let store = steps.iter().position(|step| is_cron_store(step.rel()));
     if let Some(index) = store {
         let Step::File { src, .. } = steps.remove(index) else { unreachable!("the cron store is a file") };
         report.jobs = merge_jobs(&src, home)?;
@@ -528,11 +554,11 @@ fn write(home: &Path, step: &Step, preserve_config: bool, report: &mut Report) -
         Step::File { src, rel } => {
             // A shipped environment template lands under the name that never shadows a real `.env`.
             let mut dest_rel = rel.clone();
-            if rel.len() == 1 && rel[0] == ENV_TEMPLATE_FILE {
+            if rel.len() == 1 && names(&rel[0], ENV_TEMPLATE_FILE) {
                 dest_rel[0] = ENV_EXAMPLE_FILE.to_owned();
             }
             let dest = joined(home, &dest_rel);
-            let kept_config = dest_rel.len() == 1 && dest_rel[0] == CONFIG_FILE && preserve_config && dest.exists();
+            let kept_config = preserve_config && dest.exists() && ownership(&dest_rel) == Ownership::Overridden;
             if kept_config {
                 report.kept.push(dest_rel.join("/"));
                 return Ok(());
@@ -596,9 +622,8 @@ fn preserved_entries(existing: &Path, rel: &[String], found: &mut Vec<(PathBuf, 
 
 /// Copy one preserved entry, a file or a whole folder, into the folder replacing its old home.
 fn copy_entry(from: &Path, to: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(from).with_context(|| format!("Could not read {}", from.display()))?;
-    ensure!(!metadata.file_type().is_symlink(), "{} is a link in this profile; move it before updating", from.display());
-    if metadata.is_dir() {
+    ensure!(!is_link_path(from)?, "{} is a link in this profile; move it before updating", from.display());
+    if from.is_dir() {
         fs::create_dir_all(to)?;
         for entry in sorted(from)? {
             copy_entry(&entry.path(), &to.join(entry.file_name()))?;
@@ -630,6 +655,11 @@ fn copy_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) -> Re
         }
     }
     Ok(())
+}
+
+/// Whether a step is the profile's cron store: the one file the merge owns.
+fn is_cron_store(rel: &[String]) -> bool {
+    rel.len() == 2 && names(&rel[0], CRON_ROOT) && names(&rel[1], CRON_STORE)
 }
 
 /// One shipped cron store, and the profile's own beside it.
