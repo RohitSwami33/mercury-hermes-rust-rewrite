@@ -657,6 +657,10 @@ Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.
 
 ## Managed skills
 
+An open conversation checks the profile's skill-tool setting on each turn. After approval or revocation, run `skills_list` again to see the current guides. Earlier messages keep their original text. The list flattens multiline descriptions into one row and leaves the full guide unchanged.
+
+When two guides share a name, use the ID in the list. For example, `managed:release` belongs to the profile and `catalog:plugin/kit/release` belongs to the kit plugin. A plugin guide disappears if its owner is disabled or loses trust. The native curator only manages eligible profile skills. Pinning a profile copy excludes it from automatic archival while leaving explicit reviewed edits available.
+
 Google Workspace is an official optional skill. Install it from **Skills** in the profile that will run the morning briefing. Mercury includes the document for offline installation. Connect your calendar and mail separately. Installing the skill grants no account access.
 
 The desktop checks for an enabled copy before saving a briefing that depends on Workspace. Profiles that already have a copy retain their edits, review history and disabled choices. If two saved copies differ, Mercury keeps both inactive until you reconcile them. The template declares its required skills. Editing a briefing keeps those requirements. A new custom routine may mention Workspace without requiring it. Mercury recognizes earlier briefing templates when you reopen a saved job.
