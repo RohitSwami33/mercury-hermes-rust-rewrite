@@ -22,12 +22,19 @@ pub(super) async fn profiles(access: Access, State(shared): State<Arc<Shared>>) 
     let skill_count = mercury_engine::skill_catalog::status(shared.library.root())
         .map_or(0, |skills| skills.installed.difference(&skills.disabled).count());
     let provider = shared.provider();
+    // A profile installed from a distribution names it; a damaged manifest is not a reason to fail
+    // the listing, so it reads as a profile built by hand.
+    let (distribution_name, distribution_version, distribution_source) =
+        match mercury_library::distribution::Manifest::read(shared.library.root()) {
+            Ok(Some(manifest)) => (json!(manifest.name), json!(manifest.version), json!(manifest.source)),
+            _ => (Value::Null, Value::Null, Value::Null),
+        };
     protected_read(&shared, access.member(), revision, json!({"profiles":[{
         "name":shared.profile_name,"path":shared.library.root(),"is_default":shared.profile_name=="default",
         "model":provider.model,"provider":provider_label(&provider),
         "has_env":!provider.api_key.is_empty(),"skill_count":skill_count,"gateway_running":true,
         "description":"","description_auto":false,"display_name":"","bot_title":"","ui_meta":{},
-        "distribution_name":null,"distribution_version":null,"distribution_source":null,"has_alias":false
+        "distribution_name":distribution_name,"distribution_version":distribution_version,"distribution_source":distribution_source,"has_alias":false
     }]}))
 }
 
@@ -591,6 +598,7 @@ mod listing_tests {
         let get = async |path: &str| reqwest::Client::new().get(format!("{}{path}", gateway.http_url()))
             .bearer_auth(gateway.token()).send().await.unwrap().json::<Value>().await.unwrap();
         let profile = get("/api/profiles").await;
+        assert_eq!(profile["profiles"][0]["distribution_name"], Value::Null, "a profile built by hand names no distribution");
         assert!(library.profiles().unwrap()[0].skill_count > 0);
         assert_eq!(profile["profiles"][0]["skill_count"],library.profiles().unwrap()[0].skill_count);
         let rows = get(&format!("/api/sessions/{}/messages",good.id)).await;
@@ -1177,6 +1185,43 @@ pub(super) mod mobile {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+
+        #[tokio::test]
+        async fn a_profile_installed_from_a_distribution_reports_it() {
+            let registry = tempfile::tempdir().unwrap();
+            let source = tempfile::tempdir().unwrap();
+            std::fs::write(source.path().join("distribution.yaml"), "name: research\nversion: 1.0.0\n").unwrap();
+            std::fs::write(source.path().join("SOUL.md"), "Research.\n").unwrap();
+            mercury_library::Library::open(registry.path())
+                .unwrap()
+                .install_distribution(&source.path().to_string_lossy(), Some("desk"))
+                .unwrap();
+            let gateway = Gateway::start(GatewayConfig::new(
+                registry.path().join("profiles").join("desk"),
+                Config {
+                    base_url: "http://127.0.0.1:1/v1".into(),
+                    model: "fixture".into(),
+                    api_key: String::new(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+            let profile: Value = reqwest::Client::new()
+                .get(format!("{}/api/profiles", gateway.http_url()))
+                .bearer_auth(gateway.token())
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(profile["profiles"][0]["name"], json!("desk"));
+            assert_eq!(profile["profiles"][0]["distribution_name"], json!("desk"));
+            assert_eq!(profile["profiles"][0]["distribution_version"], json!("1.0.0"));
+            assert_eq!(profile["profiles"][0]["distribution_source"], json!(source.path().to_string_lossy()));
+        }
 
         #[tokio::test]
         async fn mobile_inventories_require_auth_and_stay_in_profile() {
