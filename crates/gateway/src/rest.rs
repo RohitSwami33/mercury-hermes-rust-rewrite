@@ -221,26 +221,18 @@ fn candidates(
 /// unavailable: left out, it would make a page shorter than its total says and hide the chats after it.
 fn row(shared: &Shared, candidate: &Candidate) -> Value {
     let Candidate { summary, settings, source, cwd, live } = candidate;
-    let (history, running, unavailable) = match live.as_ref().and_then(std::sync::Weak::upgrade) {
+    let (history, running, unavailable, authority) = match live.as_ref().and_then(std::sync::Weak::upgrade) {
         Some(session) => {
             let view = lock(&session.view);
-            (view.history.clone(), view.running, false)
+            (view.history.clone(), view.running, false, Some(view.authority.clone()))
         }
-        None => match read_history(&summary.directory) {
-            Ok(history) => (history, false, false),
-            Err(_) => (History::default(), false, true),
+        None => match read_record(&summary.directory) {
+            Ok(record) => (record.history, false, false, record.authority),
+            Err(_) => (History::default(), false, true, None),
         },
     };
     let preview = history.turns.first().map(|t| shorten(&t.prompt, 160));
-    let last_reply = history
-        .turns
-        .iter()
-        .rev()
-        .flat_map(|turn| turn.entries.iter().rev())
-        .find_map(|entry| match entry {
-            Entry::Assistant { text, .. } if !text.is_empty() => Some(shorten(text, 160)),
-            _ => None,
-        });
+    let last_reply = visible_last_reply(&history, authority.as_ref());
     let tool_call_count = history
         .turns
         .iter()
@@ -1705,13 +1697,18 @@ pub mod inbound {
                     rejected = Some(error);
                     anyhow::bail!("Requested model unavailable");
                 }
-                Settings {
+                let mut settings = Settings {
                     source: "api".into(),
                     creation_key: Some(format!("inbound-owner:{}", summary.id)),
                     model: Some(route.config.model),
                     model_endpoint: route.endpoint,
                     ..Default::default()
-                }.save(&summary.directory)
+                };
+                // Only pin a billing group alongside its endpoint binding.
+                if settings.model_endpoint.is_some() {
+                    settings.generation_options.provider_group = route.group;
+                }
+                settings.save(&summary.directory)
             });
             summary.map(|row| row.id).map_err(|_| rejected.unwrap_or_else(|| Failure::server(
                 StatusCode::INTERNAL_SERVER_ERROR, "Could not open a chat session", "internal_error",
@@ -1786,6 +1783,7 @@ pub mod inbound {
                     submission_id.clone(),
                     true,
                     None,
+                    None,
                 )
                 .await
                 .map_err(|error| rpc_error(&error))?;
@@ -1831,6 +1829,50 @@ pub mod inbound {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[tokio::test]
+        async fn inbound_group_tracks_its_endpoint_across_reopen() {
+            mercury_engine::models::register_cliproxyapi(&crate::report_fixture::REPORT);
+            for bound in [true, false] {
+                let home = tempfile::tempdir().unwrap();
+                let proxy = Config {
+                    kind: mercury_engine::ProviderKind::CliProxyApi,
+                    base_url: "http://127.0.0.1:8317/v1".into(),
+                    model: "profile-model".into(),
+                    api_key: "proxy-fixture".into(),
+                    cliproxyapi: Some(Default::default()),
+                    ..Default::default()
+                };
+                let store = mercury_engine::credentials::EndpointStore::open(&home.path().join("providers")).unwrap();
+                store.save(Some("proxy"), "CLIProxyAPI", &proxy).unwrap();
+                let config = store.config("proxy").unwrap();
+                let start = || Gateway::start(GatewayConfig::new(home.path(), config.clone()));
+                let gateway = start().await.unwrap();
+                let select = |group: &str| gateway.shared.save_profile_model(provider_catalog::Selection {
+                    endpoint: bound.then(|| provider_catalog::ModelEndpoint::new(Some("proxy".into()), &config).unwrap()),
+                    config: config.clone(),
+                    group: Some(group.into()),
+                }).unwrap();
+                select("fixture-group");
+                assert_eq!(gateway.shared.profile_model().group.as_deref(), Some("fixture-group"));
+                let id = Service(gateway.shared.clone()).open_chat("group-test", None).unwrap();
+                let dir = gateway.shared.library.session(&id).unwrap().directory;
+                let saved = Settings::read(&dir).unwrap();
+                assert_eq!(saved.model_endpoint.is_some(), bound);
+                assert_eq!(saved.generation_options.provider_group.as_deref(), bound.then_some("fixture-group"));
+                let session = continued_session(&gateway.shared, &id).await.unwrap();
+                assert_eq!(lock(&session.settings).generation_options.provider_group.as_deref(), Some("fixture-group"));
+                drop(session);
+                select("other-group");
+                gateway.shutdown().await.unwrap();
+                let reopened = start().await.unwrap();
+                let session = continued_session(&reopened.shared, &id).await.unwrap();
+                let expected = if bound { "fixture-group" } else { "other-group" };
+                assert_eq!(lock(&session.settings).generation_options.provider_group.as_deref(), Some(expected));
+                drop(session);
+                reopened.shutdown().await.unwrap();
+            }
+        }
+
         #[test]
         fn capture_images_refuses_over_cap_sets_before_writing_blobs() {
             // Regression: capture wrote every blob before `validate_set`

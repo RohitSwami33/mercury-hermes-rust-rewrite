@@ -5720,6 +5720,7 @@ dependencies = [
  "mercury-slack-plugin",
  "mercury-teams-plugin",
  "mercury-telegram-plugin",
+ "mercury-timeline-plugin",
  "mercury-whatsapp-plugin",
  "rcgen",
  "reqwest",
@@ -5934,6 +5935,14 @@ dependencies = [
  "tokio",
  "tokio-util",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "mercury-timeline-plugin"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

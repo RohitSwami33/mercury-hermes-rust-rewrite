@@ -12,6 +12,8 @@ Retries using only the idempotency key restore the original session model before
 
 Send each session and idempotency header at most once. Omit the session header to start a chat. An empty session header returns HTTP 400. The adapter accepts an omitted or null `n` as one completion. It rejects legacy `functions` and `function_call` requests and history before contacting the provider.
 
+A new chat saves the provider group with its named endpoint. Reopening that chat retains the original group after a profile change. Without a saved endpoint binding, the gateway resolves the group from the current profile when opening the session.
+
 System instructions become part of the stored prompt. User images must be supported base64 data URLs. The server uses profile generation settings and ignores client sampling overrides. This first implementation rejects streaming, tool history and client-supplied tools. It does not implement the Responses API.
 
 Run `cargo test --locked -p mercury-openai-plugin` for parsing and real HTTP integration tests with an isolated provider. Run `cargo test --locked -p mercury-gateway-core --lib capture_images_refuses_over_cap_sets` for attachment staging.

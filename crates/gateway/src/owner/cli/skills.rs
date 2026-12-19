@@ -1,8 +1,7 @@
-use super::{discover, existing_dir};
-use crate::client::{ClientOptions, GatewayClient};
+use crate::owner::connect_skill_client;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
-use std::{fs, path::PathBuf};
+use std::path::PathBuf;
 
 const HELP: &str = "mercury-gateway gateway skills list [--data-dir PATH] [--bot NAME]
 mercury-gateway gateway skills show PROPOSAL [--data-dir PATH] [--bot NAME]
@@ -166,20 +165,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if let Some(bot) = bot {
         params["bot"] = json!(bot);
     }
-    let root = match root {
-        Some(root) => root,
-        None => existing_dir()?,
-    };
-    let root = fs::canonicalize(root).context("Could not open the profile data directory")?;
-    let owner = discover(&root)
-        .await?
-        .context("Start the local profile gateway first")?;
-    ensure!(
-        owner.is_native(),
-        "Managed skill reviews require the native profile gateway"
-    );
-    let client = GatewayClient::new(ClientOptions::default());
-    owner.connect(&client).await?;
+    let client = connect_skill_client(root).await?;
     let result = client.request(method, params).await;
     client.close();
     println!("{}", serde_json::to_string_pretty(&result?)?);

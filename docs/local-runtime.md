@@ -199,6 +199,10 @@ The notice is consumed only once it is shown. A launch that stops before the win
 
 ## Recover a chat without resending
 
+If a chat's folder has disappeared, Desktop offers **Move chat**. Select a project on the chat's machine or enter an existing absolute path there. **Browse…** opens the folder picker for a local chat. A remote chat uses its own gateway to check the destination. The move changes where new tools run and leaves the transcript, attachments and project files in place.
+
+Desktop reads the project's primary folder again after the move. If the project list changed while you were choosing a folder, check the refreshed list and try again.
+
 Reconnect to the same profile and open the existing chat. If replay reports a gap, fetch the saved history again. Native clients can look up an accepted request with `prompt.receipt` using the original admission ID. If the outcome is `unknown`, reconcile possible external effects before settling the receipt. Use the current execution generation with `prompt.resolve_unknown` to settle the admission and let queued work proceed. [Gateway recovery contract](../crates/gateway/README.md#persistence-and-limits)
 
 A moved profile can reopen a chat whose private workspace path no longer exists. An existing external working directory remains attached. Once a remote session reports its model, the composer and context meter use that model's capabilities. Edits to reasoning and generation options apply to the gateway session while preserving its model, provider group, and unrelated options.
@@ -253,7 +257,11 @@ In the profile's `agent-settings.json`, define named inference routes and the ro
 
 Foreground delegation returns the children's answers in task order. Children with depth remaining can delegate within their role and wait for the results. With `background: true`, the conversation's turn returns task IDs while permitted children keep running. A background child declines requests that would need interactive tool approval. The parent can use the tool's `status` and `cancel` actions, and the owner can use `delegation.list` and `delegation.cancel` on the attached conversation. Supply a task ID to cancel only that child, or a delegation ID to cancel its batch. `delegation.pause` blocks new spawns profile-wide without disturbing children already running. The pause resets on gateway restart. `delegation.status` reports the live child tree with the pause flag and the default role's limits, and `subagent.list`, `subagent.roster`, and `subagent.interrupt` inspect and interrupt the live children of the sessions the caller may see. A pause also reaches a child that started before it: at depth 2 or deeper that child cannot spawn grandchildren while paused, and grandchildren queued before the pause do not start, although the child itself keeps running.
 
-Reopening the conversation restores the saved child statuses and results. An owner restart marks unfinished children as interrupted so their previous work can be reconciled.
+An owner restart marks unfinished children as interrupted. Ask the parent chat to continue a specific background task with `delegate_task` and `{"action":"continue","id":"<child-id>"}`. Use the individual task ID from `status`. A batch ID cannot select a child.
+
+Set `delegation.auto_resume` to `true` in the profile to try an eligible child once on the next attended turn in the same parent chat. The default is off. Reopening a window by itself makes no model request. Pausing delegation blocks continuation. Stopping the parent cancels a pending or running automatic attempt and keeps it stopped through a settings change or restart. A later explicit continuation checks the current policy again.
+
+Continuation opens the original child conversation in its original worktree. It requires the same provider, role and permissions, at least one saved file read or search, and remaining tool rounds. A missing result, an external action with uncertain effects, a replaced folder or an older record without a workspace identity leaves the child interrupted. Inspect the result before deciding how to proceed. `delegation.list` reports attempts, successful recovery and any late result after a stop under the original ID.
 
 ## Related docs
 

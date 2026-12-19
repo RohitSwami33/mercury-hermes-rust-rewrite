@@ -329,6 +329,7 @@ impl Shared {
         if let Some(cancel) = &view.cancel {
             cancel.cancel();
         }
+        session.delegations.stop_automatic_resume().map_err(RpcError::internal)?;
         Ok(())
     }
 

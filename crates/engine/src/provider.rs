@@ -514,25 +514,24 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
             Status::Interrupted => Some("[The user stopped this reply before it finished.]"),
             Status::Failed(_) => Some("[This reply failed before it finished.]"),
         };
-        let mut unanswered: Vec<&str> = Vec::new();
+        let mut batch = replay::Batch::default();
         let prompt = if turn.context.is_empty() { std::borrow::Cow::Borrowed(turn.prompt.as_str()) } else { std::borrow::Cow::Owned(format!("{}{}", turn.prompt, turn.context)) };
         messages.push(json!({"role":"user","content":crate::Attachment::user_content(directory,&prompt,&turn.attachments)?}));
         for entry in &turn.entries {
             match entry {
                 Entry::User { text } => {
-                    answer_unfinished(&mut messages, &mut unanswered);
+                    batch.finish(&mut messages);
                     messages.push(json!({"role":"user","content":text}));
                 }
                 Entry::Assistant { text, calls, continuation } => {
                     if stopped.is_some() {
-                        answer_unfinished(&mut messages, &mut unanswered);
+                        batch.finish(&mut messages);
                         // A reply cut off while streaming can hold arguments that are not JSON yet.
-                        let valid = calls.iter().all(|call| serde_json::from_str::<serde_json::Map<String, Value>>(&call.arguments).is_ok());
-                        if !valid || (text.trim().is_empty() && calls.is_empty()) {
+                        if !replay::complete_message(text, calls) {
                             if !text.trim().is_empty() { messages.push(json!({"role":"assistant","content":text})); }
                             continue;
                         }
-                        unanswered.extend(calls.iter().map(|call| call.id.as_str()));
+                        batch.begin(calls);
                     }
                     let mut value = json!({"role":"assistant","content":text});
                     if let Some(saved) = continuation {
@@ -548,10 +547,10 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                     messages.push(value);
                 }
                 Entry::Tool { id, name, result, content, .. } => {
-                    if stopped.is_some() {
-                        let Some(position) = unanswered.iter().position(|call| call == id) else { continue };
-                        unanswered.remove(position);
-                    }
+                    let slot = if stopped.is_some() {
+                        let Some(slot) = batch.slot(id) else { continue };
+                        Some(slot)
+                    } else { None };
                     let mut message = json!({"role":"tool","tool_call_id":id,"content":result});
                     if let Some(content) = content {
                         message["tool_media"] = content.parts(directory)?;
@@ -559,12 +558,15 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                         message["content"] = json!("See the attached tool result.");
                         message["tool_media"] = parts;
                     }
-                    messages.push(message);
+                    match slot {
+                        Some(slot) => *slot = Some(message),
+                        None => messages.push(message),
+                    }
                 }
             }
         }
         if let Some(note) = stopped {
-            answer_unfinished(&mut messages, &mut unanswered);
+            batch.finish(&mut messages);
             match messages.last_mut() {
                 Some(last) if last["role"] == "assistant" && last.get("tool_calls").is_none() => {
                     let text = last["content"].as_str().unwrap_or_default();
@@ -577,12 +579,7 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
     Ok(messages)
 }
 
-/// Every tool call sent to a provider needs a result, including calls that never ran.
-fn answer_unfinished(messages: &mut Vec<Value>, unanswered: &mut Vec<&str>) {
-    for id in unanswered.drain(..) {
-        messages.push(json!({"role":"tool","tool_call_id":id,"content":"{\"error\":\"The reply stopped before this tool ran\"}"}));
-    }
-}
+mod replay;
 
 /// Anthropic reuses a prompt prefix it was asked to cache: the tools and system prompt, then the
 /// conversation up to each of the last two user messages (the previous round's end and this one's).
@@ -1162,12 +1159,6 @@ impl ProviderFailure {
             committed: false,
         }
     }
-
-    fn set_retry_after(&mut self, retry_after: Option<Instant>) {
-        if matches!(self.kind, FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient) {
-            self.retry_until = retry_after;
-        }
-    }
 }
 
 impl std::fmt::Display for ProviderFailure {
@@ -1215,6 +1206,7 @@ fn provider_error(event: &Value) -> anyhow::Error {
     let detail = upstream_detail(Some(event), named).unwrap_or_else(|| message.to_owned());
     let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {detail}"));
     failure.status = status;
+    failure.set_retry_after(retry::Hints::default().with_body(event));
     failure.into()
 }
 
@@ -3063,6 +3055,7 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         }
     }
     let value = serde_json::from_slice::<Value>(&data).ok();
+    let retry_after = retry_after.with_body(value.as_ref().unwrap_or(&Value::Null));
     let reason = value.as_ref().and_then(|value| {
         value
             .pointer("/error/message")
@@ -3260,21 +3253,10 @@ fn opencode_go_entitlement_error(
     Some(anyhow!("Provider HTTP {status} — {code}{detail}"))
 }
 
-fn retry_after(response: &Response) -> Option<Instant> {
-    parse_retry_after(response.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?)
-}
+mod retry;
 
-fn parse_retry_after(value: &str) -> Option<Instant> {
-    let value = value.trim();
-    let wait = if let Ok(seconds) = value.parse() {
-        Duration::from_secs(seconds)
-    } else if let Ok(seconds) = value.parse() {
-        Duration::try_from_secs_f64(seconds).ok()?
-    } else {
-        let time = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-        (time.to_utc() - chrono::Utc::now()).to_std().unwrap_or_default()
-    };
-    Instant::now().checked_add(wait)
+fn retry_after(response: &Response) -> retry::Hints {
+    retry::Hints::from_headers(response.headers())
 }
 
 #[cfg(test)]

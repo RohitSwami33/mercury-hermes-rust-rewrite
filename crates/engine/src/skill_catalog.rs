@@ -97,6 +97,61 @@ fn state(store: &Store, owners: &[crate::plugins::Installed]) -> Status {
     Status { disabled, installed }
 }
 
+/// Combine bounded workspace discovery, the existing catalog, and profile-owned
+/// managed skills at the one service boundary used by every engine caller.
+pub(super) fn merge_skills(
+    profile: &Path,
+    name: &str,
+    args: &Value,
+    local: Result<Value>,
+) -> Result<Value> {
+    if name == "skill_view"
+        && args["name"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("managed:"))
+    {
+        return crate::managed_skill_tool::read(profile, args);
+    }
+    let value = match merge(profile, name, args, local) {
+        // Models often name an approved skill without its `managed:` prefix.
+        Err(error)
+            if name == "skill_view" && error.is::<crate::tools::WorkspaceSkillNotFound>() =>
+        {
+            return crate::managed_skill_tool::read_by_name(profile, args).unwrap_or(Err(error));
+        }
+        value => value?,
+    };
+    let mut value = crate::managed_skill_tool::merge(profile, name, args, value)?;
+    if name == "skills_list"
+        && let Some(rows) = value["skills"].as_array_mut()
+    {
+        let limit = crate::managed_skills::description_limit(profile);
+        for row in rows {
+            if let Some(description) = row["description"].as_str() {
+                row["description"] =
+                    crate::managed_skills::clip_description(description, limit).into();
+            }
+        }
+    }
+    Ok(value)
+}
+
+/// Metadata visible to a profile API caller with no workspace attached.
+/// Apply the same catalog enablement, managed-review and description limits
+/// as the model-facing skills_list tool, without returning paths or files.
+pub fn profile_summaries(root: &Path) -> Result<Vec<Value>> {
+    if !crate::settings::ProfileSettings::load(root)?.tool_enabled("skills_list") {
+        return Ok(Vec::new());
+    }
+    let value = merge_skills(root, "skills_list", &json!({}), Ok(json!({"skills":[]})))?;
+    let rows = value["skills"]
+        .as_array()
+        .context("Invalid profile skill list")?;
+    Ok(rows.iter().map(|row| json!({
+        "id":row["id"], "name":row["name"], "category":row["category"], "description":row["description"]
+    })).collect())
+}
+
 pub fn status(root: &Path) -> Result<Status> {
     let owners = owners(root);
     Ok(state(&read(root)?, &owners))
@@ -256,8 +311,20 @@ pub(crate) fn merge(root:&Path,name:&str,args:&Value,local:Result<Value>)->Resul
             let parts:Vec<_>=id.split('/').collect();let slug=*parts.last().unwrap_or(&"");
             let category=parts.iter().rev().nth(1).unwrap_or(&"general");
             if args["category"].as_str().is_some_and(|c|!c.eq_ignore_ascii_case(category)){continue;}
-            let doc=workspace::document(&s,id);let description=doc.and_then(|d|d.lines().take(18).find_map(|l|l.strip_prefix("description:"))).map(|v|v.trim().trim_matches('"')).unwrap_or("");
-            rows.push(json!({"id":format!("catalog:{id}"),"name":slug,"category":category,"description":description}));
+            let doc = workspace::document(&s, id).context("Missing installed document")?;
+            let description = crate::skill_description::from_header(doc).unwrap_or_else(|| {
+                doc.lines().take(18).find_map(|line| line.strip_prefix("description:"))
+                    .unwrap_or_default().trim().trim_matches('"').to_owned()
+            });
+            let mut row = json!({
+                "id":format!("catalog:{id}"), "name":slug, "category":category,
+                "description":description, "source":"catalog", "revision":fingerprint(doc.as_bytes()),
+            });
+            if let Some((owner, _)) = id.strip_prefix("plugin/").and_then(|rest| rest.split_once('/')) {
+                row["source"] = json!("plugin");
+                row["owner"] = json!(owner);
+            }
+            rows.push(row);
         }
         return Ok(result)
     }
@@ -320,10 +387,37 @@ mod tests{
         enable(dir.path(),id,false).unwrap();
         assert!(!installed_skills(dir.path()).unwrap().iter().any(|s|s.id==format!("catalog:{id}")));
     }
+    const APPLE_NOTES: &str = "NousResearch/hermes-agent/skills/apple/apple-notes";
+
+    #[test]
+    fn public_skill_metadata_tracks_enablement_without_exposing_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let id = APPLE_NOTES;
+        let listed = || {
+            profile_summaries(root)
+                .unwrap()
+                .into_iter()
+                .find(|row| row["id"] == format!("catalog:{id}"))
+        };
+        let row = listed().unwrap();
+        assert_eq!(row["name"], "apple-notes");
+        assert_eq!(row["category"], "apple");
+        assert!(row["description"].is_string());
+        assert_eq!(row.as_object().unwrap().len(), 4);
+        enable(root, id, false).unwrap();
+        assert!(listed().is_none());
+        enable(root, id, true).unwrap();
+        assert!(listed().is_some());
+        let changes = json!({"skill_tools":false});
+        crate::settings::ProfileSettings::update(root, changes.as_object().unwrap()).unwrap();
+        assert!(profile_summaries(root).unwrap().is_empty());
+    }
+
     #[test]
     fn disabled_skill_is_hidden_from_the_agent(){
         let dir=tempfile::tempdir().unwrap();
-        let id="NousResearch/hermes-agent/skills/apple/apple-notes";
+        let id = APPLE_NOTES;
         let listed=|dir:&Path|merge(dir,"skills_list",&json!({}),Ok(json!({"skills":[]}))).unwrap()["skills"].as_array().unwrap().iter().any(|s|s["id"]==format!("catalog:{id}"));
         assert!(listed(dir.path()));
         enable(dir.path(),id,false).unwrap();
