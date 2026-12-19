@@ -681,6 +681,116 @@ pub(super) fn recover_stuck_runs(shared: &Shared, store: &Store) -> Result<Stuck
     Ok(recovery)
 }
 
+/// The local management surface accepts exact IDs. Never fall back to a
+/// similarly named job, or expose script paths and destination credentials.
+fn public_job_row(job: &cron::Job) -> Value {
+    json!({"id":job.id,"job_id":job.id,"name":job.name,"prompt":job.prompt,"schedule":job.draft().schedule,
+        "timezone":job.timezone(),"enabled":job.enabled,"state":job.state,"repeat":job.repeat.times,
+        "last_run_at":job.last_run_at,"last_status":job.last_status,"next_run_at":job.next_run_at,
+        "import_review_pending":job.import_review_pending()})
+}
+
+fn find(store: &cron::Store, id: &str) -> Result<cron::Job, RpcError> {
+    store
+        .jobs()
+        .map_err(RpcError::internal)?
+        .into_iter()
+        .find(|job| job.id == id)
+        .ok_or_else(|| RpcError::new(4004, "not_found", "Scheduled job not found"))
+}
+
+pub(super) async fn public_jobs(shared: Arc<Shared>, id: Option<String>) -> RpcResult {
+    tokio::task::spawn_blocking(move || {
+        if let Some(id) = id {
+            let job = find(&shared.scheduler, &id)?;
+            return Ok(public_job_row(&job));
+        }
+        let jobs = shared.scheduler.jobs().map_err(RpcError::internal)?;
+        Ok(json!({"jobs":jobs.iter().map(public_job_row).collect::<Vec<_>>(),"count":jobs.len()}))
+    })
+    .await
+    .map_err(RpcError::internal)?
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PublicJobDraft {
+    #[serde(default)]
+    name: String,
+    prompt: String,
+    schedule: String,
+    timezone: Option<String>,
+    repeat: Option<u32>,
+    #[serde(default)]
+    paused: bool,
+}
+
+pub(super) enum JobOperation {
+    Create(PublicJobDraft),
+    Pause(String),
+    Resume(String),
+    Remove(String),
+    Trigger(String, String),
+}
+
+fn apply_public_job(shared: &Shared, operation: JobOperation) -> RpcResult {
+    let store = &shared.scheduler;
+    let now = chrono::Utc::now();
+    let refused = |error: anyhow::Error| RpcError::new(4001, "job_conflict", error.to_string());
+    let id = match operation {
+        JobOperation::Create(draft) => {
+            let new = cron::Draft {
+                name: draft.name,
+                prompt: draft.prompt,
+                schedule: draft.schedule,
+                timezone: draft.timezone.unwrap_or_else(|| "UTC".into()),
+                repeat: draft.repeat,
+                paused: draft.paused,
+                ..Default::default()
+            };
+            let job = store
+                .create(new, now)
+                .map_err(|error| RpcError::invalid(error.to_string()))?;
+            return Ok(public_job_row(&job));
+        }
+        JobOperation::Pause(id) => {
+            find(store, &id)?;
+            store.pause(&id, now).map_err(refused)?;
+            id
+        }
+        JobOperation::Resume(id) => {
+            find(store, &id)?;
+            store.resume(&id, now).map_err(refused)?;
+            id
+        }
+        JobOperation::Remove(id) => {
+            find(store, &id)?;
+            store.remove(&id).map_err(refused)?;
+            return Ok(json!({"job_id":id,"deleted":true}));
+        }
+        JobOperation::Trigger(id, key) => {
+            find(store, &id)?;
+            let _admission = lock(&shared.admissions);
+            shared.require_admission()?;
+            let claim = store.claim_gateway_now(&id, &key, now).map_err(refused)?;
+            return Ok(json!({"job_id":id,"run_id":claim.run.id,"status":claim.run.status}));
+        }
+    };
+    Ok(public_job_row(&find(store, &id)?))
+}
+
+pub(super) async fn change_job(shared: Arc<Shared>, op: JobOperation) -> RpcResult {
+    let permit = shared.admit_operation()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let value = apply_public_job(&shared, op)?;
+        shared.scheduler_notify.notify_one();
+        Ok(value)
+    })
+    .await
+    .map_err(RpcError::internal)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

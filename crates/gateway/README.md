@@ -221,6 +221,28 @@ Follow a run by polling with the returned `latest_seq` as the next `last_sequenc
 
 The mounted listener selects the profile. Each request uses the existing full-profile HTTP credentials for that listener. Replaying a submission against the same session preserves its admission ID. A stale approval or clarification returns HTTP 409 and the native error reason. During drain, new work receives HTTP 503 and pending decisions remain available through their original run addresses.
 
+#### Public API sessions and live runs
+
+These routes use the same mounted gateway, authentication, admission ledger and scheduler. They are available without enabling a model compatibility server. Use the profile's API base and send the bearer credential in the authorization header. A team member credential cannot use full-profile run routes.
+
+1. Send `POST /v1/runs` with `{"input":"Summarize the meeting"}`. The response includes `run_id`, `session_id` and `admission_id`. Use a fresh `Idempotency-Key` of 1 to 255 visible ASCII characters for each logical request. A matching retry returns HTTP 202 and `Idempotency-Replayed: true`. Changing the input, target or queue option returns HTTP 409. Keep keys unique even after a run settles. The profile database retains recent key bindings for a day and the session may retain its native submission identity longer.
+2. To continue, include the returned `session_id` in a fresh submission. Use `"queued":true` to wait behind an active turn. Create an empty session with `POST /api/sessions` and `{}` or `{"title":"Planning"}`. This operation also accepts a retry key. Use `GET /api/sessions/{id}` to reopen the metadata and the existing `/messages` endpoint for history. Public run submissions and metadata reads require a session created by that API identity. To work with a Desktop conversation, use the native session routes above. Caller-supplied history, instructions and provider overrides are unsupported.
+3. Poll `GET /v1/runs/{run_id}` for the receipt, pending controls, output and error. To stream, use `GET /v1/runs/{run_id}/events` or append `/events` to the native run URL. Each server-sent event has a type, JSON data and an opaque ID. Save the ID after processing the event and reconnect with that value in `Last-Event-ID` or the `cursor` query parameter. A cursor belongs to one run. A replay gap produces `run.snapshot` with the active messages and pending controls. Tool arguments and result text in that snapshot use the same credential redaction and 500-character previews as live tool events. Call IDs, ordinary assistant text and pending controls remain available. Replace the local view before continuing. A settled run ends with the same receipt as polling, even after owner restart. Reconnecting with the final ID returns HTTP 204.
+4. Send `POST /v1/runs/{run_id}/approval` with the offered prompt ID as `request_id`, its `execution_generation` and `choice` of `once` or `deny`. Send `POST /v1/runs/{run_id}/clarify` with the current `request_id`, generation and `answer`. On HTTP 409 refresh the controls before acting. Use `POST /v1/runs/{run_id}/stop` or append `/stop` to the native run URL to cancel only that admission. Poll until settled. A stopped active turn can finish as interrupted. A cancelled queued turn never starts.
+
+#### Discovery and scheduled jobs
+
+`GET /v1/capabilities`, `GET /v1/skills` and `GET /v1/toolsets` report the connected profile's capabilities, enabled skill metadata and toolset settings. Workspace-specific skill files stay outside the profile list.
+
+Profile operators can inspect `GET /api/jobs` and `GET /api/jobs/{id}`. A change requires the local owner token and a fresh `X-Mercury-Job-Ticket` from `OwnerConnection::job_ticket()` on the private control socket. A ticket lasts 30 seconds, works once on that profile and cannot open a WebSocket. Use the owner's local API base and refuse redirects.
+
+| Request | Behavior |
+| --- | --- |
+| `POST /api/jobs` | Supply `prompt`, `schedule`, and optional `name`, `timezone`, `repeat` or `paused`. This creates a local prompt job. Do not retry creation automatically. Inspect the job list after a lost reply. |
+| `POST /api/jobs/{id}/pause` or `/resume` | Suspend or resume future firings. |
+| `POST /api/jobs/{id}/run` | Fire once. Repeat the same `Idempotency-Key` with a new private ticket to recover that firing. |
+| `DELETE /api/jobs/{id}` | Remove the definition and request cancellation of its active firings. |
+
 ### Named MCP servers
 
 Choose a server name without `__` or a trailing underscore. Mercury reserves `__` to separate the server name from each tool name. Pass `config.tools` when adding a named server to limit its tools independently of other entries at the same URL. The default `mcp` server and entries without an explicit filter continue to use the URL policy. Removing a server invalidates its pending sign-ins, even if you add the same name and URL again.

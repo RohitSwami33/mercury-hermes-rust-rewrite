@@ -3966,7 +3966,7 @@ impl Shared {
             restricted,
             unattended: admission.unattended,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
-            clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
+            clarify: run_projection::can_clarify(&admission, &session),
             volatile_history: hosted,
             hosted_lease_expires_at_ms,
             channel_tools: admission.channel.as_ref().is_some_and(|policy| policy.tools),
