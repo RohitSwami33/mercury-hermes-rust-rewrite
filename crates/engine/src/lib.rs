@@ -41,6 +41,7 @@ mod plugin_hooks;
 pub mod connector;
 pub mod mcp_store;
 pub mod skill_catalog;
+mod skill_description;
 pub mod managed_skills;
 mod managed_skill_tool;
 mod skill_page;
@@ -851,6 +852,7 @@ impl Session {
             }
         }
         let interactive_native = input == SessionInput::Native && !self.child && !self.scheduled && !controls.unattended;
+        self.resume_children(interactive_native, &provider, controls, runtime.as_ref(), cancel, events);
         #[cfg(feature = "warlock")]
         let warlock = native_warlock::Turn::open(
             &mut self.warlock, &self.tools, &self.profile_root, &self.settings,
@@ -1007,6 +1009,9 @@ impl Session {
         #[cfg(feature = "warlock")]
         let snapshot = native_warlock::refresh_catalog(snapshot, &live, &provider.failed_credentials());
         let snapshot = refresh_pinned_terminal(snapshot, &live);
+        let snapshot = prompt_snapshot::refresh_skill_access(
+            snapshot, &live, memory_spec.as_ref(), &provider.failed_credentials(),
+        );
         let system = snapshot.with_plugin_prompt(&snapshot.system);
         let advertised = &snapshot.tools;
         let mut pending = Vec::new();
@@ -1496,22 +1501,9 @@ impl Session {
                     // still take back without compressing on the next request.
                     let used = context::conversation_size(&self.history, advertised)
                         .saturating_add(system.len().div_ceil(4));
-                    let parent = subagents::Parent {
-                        config: provider.turn_config(),
-                        options: provider.options().clone(),
-                        wire: active_provider_route(&provider).wire,
-                        profile: self.profile_root.clone(),
-                        workspace: self.tools.workspace_root().to_owned(),
-                        native_enrolled: self.native_enrolled,
-                        processes: self.processes.as_ref().map(processes::Registry::terminals),
-                        runtime: runtime.as_ref().expect("tool execution has a plugin runtime").clone(),
-                        controls: self.delegation.clone(),
-                        writer: self.writer(),
-                        settings: self.settings.clone(),
-                        grant: self.delegation_grant.clone(),
-                        unattended: controls.unattended || self.scheduled,
-                        headroom_tokens: context::headroom(&provider, used),
-                    };
+                    let parent = self.delegating_parent(&provider, controls,
+                        runtime.as_ref().expect("tool execution has a plugin runtime"),
+                        context::headroom(&provider, used));
                     let value = subagents::delegate(args, parent, events.clone(), cancel.clone()).await;
                     (true, value.to_string())
                 } else if call.name == "message_agent" {

@@ -201,11 +201,12 @@ impl Shared {
 
     /// Settle queued background work whose submitter lost this conversation, so the
     /// queue advances to the next sender instead of running text for a lost actor.
-    pub(super) fn settle_unadmitted_queue(&self, session: &LiveSession, view: &mut View) -> Result<()> {
-        let summary = lock(&session.summary).clone();
+    pub(super) fn settle_unadmitted_queue(
+        writer: &ConversationWriter, view: &mut View, admits: &dyn Fn(&Receipt) -> bool,
+    ) -> Result<()> {
         let mut next = view.authority.clone();
-        if next.refuse_unadmitted_submitters(&|receipt| self.submitter_admits(&summary, receipt)) {
-            next.persist(&session.writer, None)?;
+        if next.refuse_unadmitted_submitters(admits) {
+            next.persist(writer, None)?;
             view.authority = next;
             view.revision += 1;
         }

@@ -1,5 +1,54 @@
 use super::*;
 
+// Legacy startup probes are served before a native session exists. Keep the
+// discovery list and the profile handler on the same transport rules.
+const LEGACY_PROBES: &[&str] = &["onboarding.state", "setup.runtime_check", "setup.status"];
+const LOCAL_WRITES: &[&str] = &["cron.submit", "cron.cancel", "image.attach"];
+const MEMBER_WRITES: &[&str] = &[
+    "session.archive", "session.branch_stored", "session.delete", "session.save",
+    "session.set_hidden", "session.workspace.move", "terminal.resize", "llm.oneshot",
+];
+
+impl Peer {
+    fn profile_write_allowed(&self, method: &str) -> bool {
+        self.local_native || (self.member.is_some() && MEMBER_WRITES.contains(&method))
+    }
+
+    /// A method with a permitted read and restricted actions stays visible.
+    /// Dispatch still checks the action, profile, session and current grants.
+    pub(crate) fn advertises(&self, method: &str) -> bool {
+        match method {
+            "provider.set" | "model.save_key" | "model.disconnect" => self.provider_admin,
+            "cron.chat" | "cron.trigger" | "prompt.resume_queue" | "prompt.resume_parked"
+            | "prompt.resolve_unknown" => self.canonical,
+            "shell.exec" | "memory.providers" | "memory.provider.set" | "plugins.memory.sync" => {
+                self.local_native
+            }
+            name if name.starts_with("messaging.") || name.starts_with("telegram.") => {
+                self.local_native
+            }
+            name if !METHODS.contains(&name) => true,
+            name if !self.canonical => Shared::legacy_profile_read(name, &Value::Null, self),
+            name if PRIVATE.contains(&name) || LOCAL_WRITES.contains(&name) => {
+                self.profile_write_allowed(name)
+            }
+            _ => true,
+        }
+    }
+}
+
+fn mutates_plugins(method: &str, params: &Value) -> bool {
+    let action = crate::teams::actions::trimmed_action(params, "action")
+        .filter(|action| !action.is_empty())
+        .unwrap_or("list");
+    method == "plugins.manage"
+        && matches!(
+            action,
+            "toggle" | "install" | "install_desktop" | "remove_desktop" | "update" | "remove"
+                | "settings" | "update_all" | "auto_update"
+        )
+}
+
 /// Which stored sessions one `session.prune` request selects.
 #[derive(Clone, Copy)]
 pub(super) enum PruneMode {
@@ -376,7 +425,7 @@ impl Shared {
 
     fn legacy_profile_read(method: &str, params: &Value, peer: &Peer) -> bool {
         // Stock Desktop probes readiness on its legacy connection before opening a chat.
-        let startup_read = matches!(method, "onboarding.state" | "setup.runtime_check" | "setup.status");
+        let startup_read = LEGACY_PROBES.contains(&method);
         // Token-authenticated stock clients open the agent and its saved
         // sessions before they have a native chat. Keep writes native-only.
         let stock_read = peer.stock_profile_reader()
@@ -391,27 +440,19 @@ impl Shared {
     }
 
     fn check_profile_control(method: &str, params: &Value, peer: &Peer) -> Result<(), RpcError> {
+        if !peer.canonical && !Self::legacy_profile_read(method, params, peer) {
+            return Err(RpcError::unsupported("A native session is required"));
+        }
         // Writes need the private local client, like `cron.manage` changes. Upstream
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
-        let plugins_manage_action = crate::teams::actions::trimmed_action(params, "action")
-            .filter(|action| !action.is_empty())
-            .unwrap_or("list");
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
-            || (method == "plugins.manage"
-                && matches!(
-                    plugins_manage_action,
-                    "toggle" | "install" | "install_desktop" | "remove_desktop" | "update" | "remove"
-                        | "settings" | "update_all" | "auto_update"
-                ))
-            || matches!(method, "cron.submit" | "cron.cancel" | "image.attach")
+            || mutates_plugins(method, params)
+            || LOCAL_WRITES.contains(&method)
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
                 && params.get("request_id").is_none_or(|value| value.is_null()));
-        if !peer.local_native
-            && (changes || PRIVATE.contains(&method))
-            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.branch_stored" | "session.delete" | "session.save" | "session.set_hidden" | "session.workspace.move" | "terminal.resize" | "llm.oneshot"))
-        {
+        if (changes || PRIVATE.contains(&method)) && !peer.profile_write_allowed(method) {
             return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
         }
         Ok(())
@@ -422,9 +463,6 @@ impl Shared {
         // Clients on any connection read -32601 as a missing method, so the name is checked before access.
         if !METHODS.contains(&method) {
             return Err(unknown());
-        }
-        if !peer.canonical && !Self::legacy_profile_read(method, params, peer) {
-            return Err(RpcError::unsupported("A native session is required"));
         }
         Self::check_profile_control(method, params, peer)?;
         let library = self.library.clone();
@@ -1300,6 +1338,7 @@ impl Shared {
             "complete.slash" => self.complete_slash(params, peer).await,
             "command.dispatch" => self.command_dispatch(params, peer).await,
             "command.resolve" => self.command_resolve(params, peer).await,
+            "memory.notes" => self.manage_notes(params).await,
             "skill.curator.consolidate" => self.consolidate_skills(params).await,
             "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject"
             | "skill.rollback" | "skill.curator.configure" | "skill.curator.pause" | "skill.curator.pin" | "skill.curator.restore"

@@ -45,6 +45,8 @@ pub(super) fn help(language: Language) -> String {
         language.select("List memory providers and the selected provider", "列出记忆提供商及当前选择", "列出記憶供應商及目前選項"),
         "\n  settings memory set --params JSON      ",
         language.select("Select a memory provider (provider)", "选择记忆提供商（provider）", "選擇記憶供應商（provider）"),
+        "\n  settings memory notes --stdin          ",
+        language.select("Read one private note request from redirected JSON", "从重定向的 JSON 输入读取一项私有笔记请求", "從重新導向的 JSON 輸入讀取一項私人筆記請求"),
         "\n  settings provider get                  ",
         language.select("Show active model provider settings", "显示当前模型提供商设置", "顯示目前模型供應商的設定"),
         "\n  settings provider set --params JSON    ",
@@ -116,10 +118,15 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
         println!("{}", help(Language::detect()));
         return Ok(());
     }
-    let (method, params) = prepare_request(&target, &args, || {
+    let (method, params) = if args == ["settings", "memory", "notes", "--stdin"] {
         let input = io::stdin();
-        read_key(input.lock(), input.is_terminal())
-    })?;
+        ("memory.notes", read_note(&target, input.lock(), input.is_terminal())?)
+    } else {
+        prepare_request(&target, &args, || {
+            let input = io::stdin();
+            read_key(input.lock(), input.is_terminal())
+        })?
+    };
     let client = target.connect().await?;
     let mut attach_on_refusal = None;
     if let Some(session_id) = params["session_id"].as_str() {
@@ -218,6 +225,18 @@ fn prepare_request(
         [verb, slug] if verb == "disconnect" => Ok(("model.disconnect", json!({"slug":slug}))),
         _ => bail!("Use settings credentials status, save SLUG --key-stdin or disconnect SLUG"),
     }
+}
+
+fn read_note(target: &Target, input: impl Read, terminal: bool) -> Result<Value> {
+    ensure!(matches!(target, Target::Local { .. }), "Select a local profile for private notes");
+    ensure!(!terminal, "Redirect one JSON note request to standard input");
+    let mut bytes = Vec::new();
+    input.take(65_537).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 65_536, "The note request exceeds 64 KiB");
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("Expected one JSON note request"))?;
+    ensure!(value.is_object(), "The note request must be a JSON object");
+    Ok(value)
 }
 
 fn read_key(input: impl Read, terminal: bool) -> Result<String> {
@@ -327,6 +346,26 @@ fn set_operand(params: &mut Map<String, Value>, key: &str, value: impl Into<Valu
 #[cfg(test)]
 mod tests {
     use super::{Language, Target, help, prepare_request, read_key, request};
+
+    #[test]
+    fn notes_require_a_local_owner_and_a_bounded_json_object() {
+        let remote = Target::Remote { url: "https://example.invalid".into(), token_file: None, tls_ca: None };
+        let local = Target::Local { data_dir: None, profile: None };
+        let input = br#"{"action":"list","target":"memory"}"#;
+        assert!(super::read_note(&remote, &input[..], false).is_err());
+        assert!(super::read_note(&local, &input[..], true).is_err());
+        assert!(super::read_note(&local, &b"[]"[..], false).is_err());
+        assert!(super::read_note(&local, &b"{}{}"[..], false).is_err());
+        let mut data = input.to_vec();
+        data.resize(65_536, b' ');
+        let note = super::read_note(&local, &data[..], false).unwrap();
+        assert_eq!(note["action"], "list");
+        data.push(b' ');
+        assert!(super::read_note(&local, &data[..], false).is_err());
+        for locale in [Language::English, Language::Simplified, Language::Traditional] {
+            assert!(help(locale).contains("settings memory notes --stdin"));
+        }
+    }
 
     #[test]
     fn credential_help_explains_redirected_input_in_each_language() {
