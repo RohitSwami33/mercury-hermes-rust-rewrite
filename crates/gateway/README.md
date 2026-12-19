@@ -76,7 +76,26 @@ mercury-gateway gateway chat --data-dir "$home" --profile research --title 'Cloc
 mercury-gateway gateway chat --data-dir "$home" --profile research --session "$sid" --resume --after "$seq" --epoch "$epoch"
 ```
 
-Chat writes one JSON record per line. Save the `session_id` and the last `seq` and `replay_epoch` you received. Closing the terminal disconnects the viewer; it does not cancel the turn. `--resume` never resubmits the prompt. With a valid cursor it prints missed events without repeating the transcript. Omit the cursor for the current transcript; if the owner can no longer replay a cursor, the client recovers from a full snapshot. Sending a follow-up or answering an approval does not print old messages again. To answer a pending approval, use its prompt ID and execution generation:
+For an interactive terminal, start the profile owner and run the first command below. The second command reads one message from a pipe. Place the mode flag before any chat options.
+
+```sh
+mercury-gateway gateway chat --data-dir "$home" --profile research --interactive
+printf '%s' 'Summarize the project' | mercury-gateway gateway chat --data-dir "$home" --profile research --stdin
+```
+
+| Interactive input | Owner operation |
+| --- | --- |
+| `:help`, `:complete /he`, `/help` | Show available controls, complete a prefix, or run the owner's slash command. The owner supplies the current inventory. |
+| `:sessions`, `:attach ID`, `:new`, `:branch TITLE` | List chats in this profile, resume one, create one, or continue in a copy of the attached chat. |
+| `:status`, `:reconnect`, `:quit` | Read the current transcript and pending work, open a fresh connection to the same chat, or detach. Reconnect never repeats a message or decision. |
+| `:once ID`, `:deny ID`, `:cancel ADMISSION` | Answer a displayed prompt using its execution generation, or cancel a specific admission. |
+| `:rewind TURN_ID`, `:rewind 0`, `:confirm` | Preview keeping history through a displayed turn or clearing it. Confirming submits the preview's revision, generation and owner epoch. |
+
+To start attached, use `--interactive --session ID`. Each plain line sends one message. When standard input or output is redirected, interactive mode writes JSON Lines. A recoverable command error produces a `chat.error` record. End input or send `:quit` to detach.
+
+One-shot `--stdin` reads a single nonblank UTF-8 message of at most 256 KiB, preserving newlines. Standard output carries JSON Lines with a `type` and `session_id`. Match `prompt.accepted` to `message.complete` by `admission_id`. A successful command exits zero. A permission refusal, connection failure or cancelled live turn exits nonzero and writes a JSON error to standard error. Read `error.stage` and, when present, `error.code` and `error.reason`. Standard output can already contain the accepted admission and earlier events.
+
+Save the `session_id` and the last `seq` and `replay_epoch` you received. Closing the terminal disconnects the viewer; it does not cancel the turn. `--resume` never resubmits the prompt. With a valid cursor it prints missed events without repeating the transcript. Omit the cursor for the current transcript; if the owner can no longer replay a cursor, the client recovers from a full snapshot. Sending a follow-up or answering an approval does not print old messages again. To answer a pending approval, use its prompt ID and execution generation:
 
 ```sh
 mercury-gateway gateway chat --data-dir "$home" --profile research --session "$sid" \
@@ -140,6 +159,10 @@ hermes-gateway-ticket.<ticket>
 The server selects only `hermes-gateway-v1`. Tickets expire after 30 seconds and are atomically consumed once. Reconnects require a fresh ticket. A canonical socket must create or resume a session before controlling it. Native-mode sockets never accept the reusable token in place of a ticket.
 
 For legacy JSON-RPC clients, open `/api/ws?ticket=<fresh ticket>` without `native_dial`, or send the token in the upgrade's bearer/session-token header. The legacy `?token=` path is also supported for existing clients; prefer a one-use ticket so the reusable credential does not enter a URL.
+
+Hermes Mobile can use the deployment token to request a ticket and open the legacy socket. Direct local token sockets retain their existing restrictions. With an owner ticket the client can list saved chats and projects and run `/status` on an attached chat. The command catalog uses a map for `skills`. Transcript rows include `api_content: null` so clients can decode the row without exposing provider replay data.
+
+The owner can read the current profile's inventories with `GET /api/skills`, `GET /api/cron/jobs`, `GET /api/mcp/servers`, `GET /api/providers` and `GET /api/plugins`. These routes provide listings only. They do not load Python device plugins or pair phones.
 
 Stock Hermes Desktop reads the connected Mercury profile's provider readiness through authenticated legacy calls to `setup.status` and `setup.runtime_check` before opening its first chat. The `onboarding.state` probe is available to unscoped profile clients and reports that the stock onboarding run is inactive. Configure a model provider in Mercury before attaching Desktop.
 
@@ -284,6 +307,34 @@ A private native owner calls `room.handoff` with `session_id`, `expected_route_g
 
 Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.submit` and `peer.result` with that ticket and generation. Lease expiry stops new work and fences result publication. Handoff waits for already-dispatched work to settle. Terminal jobs stay with the turn that launched them. The profile cancels unstarted requests and records expired claims and unconfirmed external tool outcomes as unknown for private operator settlement. `session.handoff` with `peer: null` returns a settled room to native ownership. A hosted room requires that handoff before a native client can compress or rewind its transcript.
 
+### Waiting input runs as one turn
+
+When a turn ends, the owner claims the FIFO head together with the queued prefix behind it that
+shares its execution scope: the same workspace, model, generation options, provider binding, route
+generation and memory policy. Every member is compared with the head, so an incompatible receipt
+ends the snapshot whichever kind of input carries the change. On the native route a prompt and the
+operator's own coordinated result may share the turn; the model reads their text in arrival order,
+and each part is labelled by the provenance its admission recorded, so a result never reads as user
+instruction even when it was submitted with the unattended policy off. A result that speaks for a
+Teams member keeps its own turn, before or after the prompt: using the chat does not make that
+member the actor whose prompt it would join. Independent work keeps its
+own execution: a scheduled wakeup, a group member, a channel or Telegram input, a peer request, or
+anything with another sender, model or provider binding ends the snapshot.
+
+A background submission from a Teams member records the member and the verified account the ticket
+proved, and the claim rechecks that permission instead of trusting the submission ID: a member who
+lost this conversation has their receipt settled as `denied` and the queue advances to the next
+sender. Two members never share a turn.
+
+Every claimed receipt keeps its own admission ID, text and result. The claim starts them at one
+execution generation, `message.complete` reports the turn once, and each receipt answers
+`prompt.receipt` as terminal with the same outcome. `prompt.cancel` addressed to any started member
+of the running claim, or `session.interrupt`, ends the whole execution and answers with the
+requested member's own receipt. After a lost worker every member reopens `unknown`
+at that generation, and `prompt.resolve_unknown` addressed to any member resolves them together so
+the queue advances without replaying the turn. Input admitted after the snapshot waits for the next
+claim.
+
 ## Supported operations
 
 | Methods | Behavior |
@@ -291,7 +342,7 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 | `ping`, `gateway.ping` | Liveness; the first-party heartbeat returns `{"ok":true}`. |
 | `rpc.discover`, `runtime.describe`, `gateway.capabilities`, `client.capabilities` | Honest subset discovery. Server-request RPCs and batch clarify are not advertised. |
 | `client.hello` | Canonical resumed-handshake answer in one `SessionResumedResult`: `capabilities_result` mirrors `client.capabilities`, `skin_etag` is empty (no skin engine), and `per_session_replay` carries one real replay window per live watermarked session, with stale-epoch, foreign-profile, and non-live sessions marked `snapshot_required` and no session opened as a side effect. If the combined replay would exceed 2 MiB, later windows require a snapshot. `open_requests` is omitted rather than claimed empty: approvals and clarifications travel as events, not server-to-client requests, so no such producer exists. Capabilities claims are shape-judged but not retained. Scoped and member peers only receive rows for sessions they may view. |
-| `session.create` | New durable native catalog session. Supports title, model, configured-provider label and an existing `cwd`; source/cols are presentation metadata. Explicit unsupported policies are refused. Creation request IDs are saved for retry deduplication across restarts. |
+| `session.create` | New durable native catalog session. Supports title, model, configured-provider label and an existing `cwd`; source/cols are presentation metadata. Explicit unsupported policies are refused. Creation request IDs are saved for retry deduplication across restarts. A retry whose request changed keeps the `request_conflict` code and names the changed fields in sorted order, in its message and in `data.fields`; names only, never values. |
 | `session.resume`, `session.activate` | Attach this socket to a native/imported catalog session by exact Rust ID. Return transcript, live state and pending approvals. `omit_messages` skips the transcript while retaining its count. `detach_others` releases this socket's other attachments after the target is ready. |
 | `session.list`, `session.active_list` | List stored/live catalog sessions, with title/query/limit and workspace filtering. No cursor pagination. Native `session.list` defaults to live scope. Request `scope: "stored"` for saved sessions. Canonical replies include the serving gateway's `profile_name` for display. Clients must retain the originating connection to distinguish machines sharing a profile name. Hidden chats are left out unless `include_hidden: true` or an exact `title` is given. List rows carry `hidden`. |
 | `session.branch_stored`, `session.set_hidden`, `session.save` | Verbs for stored (persisted) sessions. `session.branch_stored` takes `parent_session_id` and branches the whole stored parent without returning the transcript (an optional `cwd` re-homes the child). `session.set_hidden` takes a boolean `hidden` plus `session_id` or `session_key` (a stored id or exact title also resolves) and sets the flag across the branch lineage; hidden chats leave the default `session.list` unless `include_hidden` is set or an exact `title` is requested, and list rows carry `hidden`. `session.save` atomically writes a new `session.export` JSON document without replacing an earlier export under `<profile>/sessions/saved/` and returns its `file` path. The private local client can use all three. Members need access to the target and permission for the operation. Hiding a lineage requires archive permission on every affected conversation. |
@@ -305,7 +356,9 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 | `file.attach` | Stage a file for an attached session from a data URL or staged upload; submission can reference the resulting attachment. Staging is preview-first: the attachment is identified without writing its blob, refused over the staged count/combined caps before any capture, and only then stored, so a refused call leaves no new blob behind. |
 | `image.attach` | Stage a gateway-host image file into the session's staged set (local-native only), answered in the upstream attach shape (`attached`, `path` as the staged snapshot path, `name`, `count`, `text`, plus `width`/`height`/`token_estimate` when the header parses). The file is read and validated in memory before any blob write, so extension-vs-magic mismatches and over-cap staging refuse without capturing a blob. |
 | `image.attach_bytes` | Stage a base64 image payload (`content_base64` or the `data` alias, optional `data:image/...;base64,` wrapper) into the session's staged set for any peer that may attach files (members included, behind the `attach_files` publication gate). `filename`/`ext` only hint the extension; magic bytes decide the stored media type, and a hint or wrapper declaring a different image type than the content proves is refused, never stored under a lying name. Answers the same attach shape as `image.attach`, plus `bytes`. |
-| `image.detach` | Drop a staged snapshot from the session before the turn is sent. `path` is the staged snapshot path the attach reply returned; an unmatched path answers `detached: false` with the current `count`, never an error. Detaching frees staged-cap room immediately. |
+| `media.attach` | Stage a gateway-host audio clip into the session's staged set (local-native only), beside staged images and under the same caps. A clip is a PCM WAV or an MP3 of at most 20 minutes and 4 MiB. Its bytes decide its type and length, so a damaged file, a compressed WAV, another kind of file under an audio name, or a `.wav`/`.mp3` extension the content contradicts is refused before any blob is written. Answers `attached`, `kind: "audio"`, `path` (the staged snapshot path), `mime`, `name`, `count`, `bytes`, `seconds` and an empty `remainder`. Video is not staged. |
+| `media.attach_bytes` | Stage a base64 clip (`content_base64` or the `data` alias, optional `data:audio/...;base64,` wrapper) for any peer that may attach files (members included, behind the `attach_files` publication gate). `filename`/`ext` only name the clip, and a name or wrapper that declares a different type than the content is refused. Same checks and reply as `media.attach`; refusals never echo the payload. A staged clip is sent only with a submission that names it, to a model that accepts audio: the profile's `audio_input` setting is `auto` (the model's catalog entry must list audio input), `native` (any model on a protocol that carries audio) or `text` (never sent; the model is told a clip was left out). A message whose own clip cannot be sent fails before any request instead of going out without it. |
+| `image.detach` | Drop a staged snapshot, an image or an audio clip, from the session before the turn is sent. `path` is the staged snapshot path the attach reply returned; an unmatched path answers `detached: false` with the current `count`, never an error. Detaching frees staged-cap room immediately. |
 | `approval.pending`, `approval.received`, `approval.respond` | Inspect pending tool approvals and respond with the offered `once` or `deny` choice. Pending approvals survive socket reconnects while the owner is running, and unanswered approvals expire after five minutes. Native responses require prompt ID and execution generation. Each decision applies to the requested approval. |
 | `request.answer` | Deliver a result to an open server request by its bare ID (`{id, result}`), with no session to scope it to: a clarification settles from the `answer` string or a one-entry `answers` map, a tool approval settles from the offered `once`/`deny` choice, and an unknown, settled, expired, or identity-review ID answers `expired` as a result, never an error. Owner-only: members are refused by classification and scoped peers at the grant gate. |
 | `session.interrupt` | Cancel streaming/model/tool approval work and persist interruption. Native controls require the current execution generation, so an older control cannot stop a newer turn. |
@@ -474,7 +527,7 @@ Invoke `slash.exec {"command":"/help"}` for text help. Add a command name to des
 
 Python plugin commands use the same chat identity as that chat's tool callbacks. A plugin can request a one-time approval for its own tool through the gateway's normal approval prompt. Unattended turns decline these requests.
 
-An agent routine can return `[SILENT]` as its final reply to skip delivery. The run completes and keeps its conversation history.
+An agent routine can return `[SILENT]` as its final reply to skip delivery. The run completes and keeps its conversation history for the model and the audit record, while local viewers receive no marker text or placeholder reply: a silence-eligible turn holds its reply text until the verdict, publishes a real answer once (also at a late steer), and projects the marker row as hidden with its row identity and paging intact. The stored receipt carries no reply text, so a replay or restart stays silent.
 
 ### Session loops
 

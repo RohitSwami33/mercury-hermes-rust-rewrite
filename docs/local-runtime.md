@@ -22,6 +22,16 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 
 ## Upgrade an existing installation
 
+Mercury offers a direct download when the release page, version tag, platform
+asset and published SHA-256 agree. The desktop checks the file again when you
+choose **Quit and install** or **Show in folder**. If the file is missing,
+changed, or replaced by a link, download the update again. Mercury leaves
+existing files in place when this check fails. Finish any active response
+and resolve pending approvals before starting the installer.
+
+The checksum identifies the uploaded bytes. Verify the platform signature
+and installer publisher separately before installing.
+
 Before installing the new build, back up the profile, close all desktop windows and stop shared gateway hosts. On first launch with the default data directory, Mercury drains the native gateway and migrates the old profile. Keep the same operating system account so the app can find the existing credential store. The stock installation under `~/.hermes` stays separate.
 
 | Platform | Previous data directory | Mercury data directory |
@@ -123,6 +133,8 @@ In the calling profile's `agent-settings.json`, add the server's exact configure
 
 Mercury connects and discovers tools before sending the batch. It checks permission and approval for each call, then runs consecutive approved calls to the same negotiated Streamable HTTP session together. Each result belongs to its original call and appears in the model's call order. The default, legacy SSE, stdio, and sessions using sampling or elicitation execute serially.
 
+If a Streamable HTTP server [expires a session with HTTP 404](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#session-management), Mercury stops using its ID. On the next tool refresh, it waits 250 ms and attempts one new handshake with a 60-second deadline. The original profile, credentials and tool filters must still match. A changed tool definition needs a fresh selection. A failed tool call is never replayed by this recovery path.
+
 ## Choose which of a server's tools the agent can use
 
 Under the same `mcp_server_settings` entry for the profile's MCP server, `tools` limits the tools the agent sees and can call. Use the server's own tool names, either exact or as `*` and `?` patterns. `include` keeps only the matching tools, and an empty list keeps none. `exclude` drops the matching tools. When both are set, `include` decides.
@@ -179,6 +191,12 @@ A Rust application embedding the engine can call [`ProcessControls::subscribe_to
 
 Without a reservation, keep polling. Dropping a receiver discards its pending events. After a restart, check the saved process result. External notifications, heartbeats and launch-time notification requests remain unsupported.
 
+## After an unexpected exit
+
+The main window records that it is running in the profile folder, and removes the record when you quit or hand the app to the installer. If the record is still there at the next launch, the previous window did not reach a clean exit. Once the main window is usable, one notice above every screen names the local profile folder, which holds the diagnostics and saved state (the same folder **Settings → Connections → Diagnostics → Open logs** reveals). Dismiss the notice after checking it.
+
+The notice is consumed only once it is shown. A launch that stops before the window is usable leaves it for the next one, and a newer crash never replaces it. A protocol handoff to an already running window, a secondary chat window opened with `--open-session`, and the headless `gateway`, `--help` and `--version` commands neither create nor consume the notice.
+
 ## Recover a chat without resending
 
 Reconnect to the same profile and open the existing chat. If replay reports a gap, fetch the saved history again. Native clients can look up an accepted request with `prompt.receipt` using the original admission ID. If the outcome is `unknown`, reconcile possible external effects before settling the receipt. Use the current execution generation with `prompt.resolve_unknown` to settle the admission and let queued work proceed. [Gateway recovery contract](../crates/gateway/README.md#persistence-and-limits)
@@ -186,6 +204,23 @@ Reconnect to the same profile and open the existing chat. If replay reports a ga
 A moved profile can reopen a chat whose private workspace path no longer exists. An existing external working directory remains attached. Once a remote session reports its model, the composer and context meter use that model's capabilities. Edits to reasoning and generation options apply to the gateway session while preserving its model, provider group, and unrelated options.
 
 If the gateway reports `session_busy`, identify the process still holding the conversation, then close it gracefully. Protect the existing profile and try a disposable profile to distinguish setup problems from corrupt or unreadable saved state.
+
+## Patch existing workspace files
+
+Read every page of each file in the conversation first. The local `patch` tool edits up to eight UTF-8 files in one request. It follows the file tool setting and the same approval policy as `write_file`. The JSON arguments and each resulting file have a 64 KiB limit.
+
+Each hunk names the first original line, counting from one. Supply the exact original rows in `remove` and their replacements in `insert`, without line endings. Use an empty `insert` array to delete rows. Order hunks by their position in the original file and avoid overlapping removals. Optional `before` and `after` arrays check the immediately adjacent rows, ignoring trailing spaces and tabs in context only.
+
+```json
+{"files":[
+  {"path":"src/lib.rs","hunks":[{"line":1,"remove":["mod old;"],"insert":["mod new;"]}]},
+  {"path":"notes.txt","hunks":[{"line":2,"before":["Plan"],"remove":["Rename module"],"insert":[]}]}
+]}
+```
+
+Mercury checks every target and reserves one checkpoint per file when checkpoints are enabled. The retention limit must accommodate the whole batch. Each save replaces one file atomically. A later failure stops the batch and reports the failed path and receipts for verified saves. Reread affected files before retrying. Restore each saved checkpoint separately after checking for subsequent edits.
+
+To check types, request a separate terminal call for the project's compiler. Its normal command approvals apply. Review the exit code and any diagnostics before continuing. Editing files alone never starts a build.
 
 ## Configure child agent routes and background work
 

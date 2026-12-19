@@ -100,6 +100,7 @@ mod gateway_oauth;
 mod bot_screen;
 mod teams;
 mod handoff_ipc;
+mod recovery;
 #[cfg(target_os = "macos")] mod macos_uri;
 static HANDOFF_PRIMARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -123,6 +124,9 @@ fn quick_entry_window_event(event: iced::Event, _status: iced::event::Status, id
         _ => None,
     }
 }
+/// Only the first desktop process owns the recovery records: a secondary window and a handoff
+/// client must neither report a crash nor consume the primary's notice.
+fn owns_recovery(primary: bool, secondary: bool) -> bool { primary && !secondary }
 fn secondary_session() -> Option<String> {
     let mut args = std::env::args();
     while let Some(arg) = args.next() { if arg == "--open-session" { return args.next().filter(|id| !id.is_empty() && id.len() < 200 && !id.starts_with('-')); } }
@@ -470,7 +474,7 @@ enum Message {
     WorkspacePath(String), AddWorkspace, SelectWorkspace(Option<String>), BrowseWorkspace, ProjectDiscovery(project_discovery::Action),
     RenameWorkspace(String), MoveWorkspace(String, bool), WorkspaceName(String), SaveWorkspaceName, CancelWorkspaceRename, WorkspaceMemorySynced(Result<serde_json::Value,String>),
     ArchiveResults(ArchiveScope, Result<serde_json::Value, String>), DismissArchiveResults, OpenPluginPage(plugin_pages::Page), OpenPluginLink(String), Updates(updates::Action), MachineVersions(machine_versions::Action),
-    FolderChosen(u64, Result<Option<PathBuf>, String>), Dismiss,
+    FolderChosen(u64, Result<Option<PathBuf>, String>), Dismiss, DismissRecovery,
     RenameStart, RenameChanged(String), RenameSave, Copy(String), Link(String),
     Scrolled(bool, bool, widget::scrollable::AbsoluteOffset), JumpToLatest, ChatAnchorMeasured(bool, Option<chat_scroll::Anchor>), RestoreChatScroll(u64), ApplyChatScroll(u64, bool, Option<widget::scrollable::AbsoluteOffset>), FinishChatScrollRestore(u64),
     Files(files::Action), Git(git::GitMessage), Import(imports::Message), Close,
@@ -530,7 +534,7 @@ impl fmt::Debug for Message {
             Self::CancelWorkspaceRename => "CancelWorkspaceRename", Self::WorkspaceMemorySynced(_) => "WorkspaceMemorySynced",
             Self::Updates(_) => "Updates", Self::MachineVersions(_) => "MachineVersions", Self::OpenPluginPage(_) => "OpenPluginPage", Self::OpenPluginLink(_) => "OpenPluginLink", Self::ArchiveResults(..) => "ArchiveResults", Self::DismissArchiveResults => "DismissArchiveResults",
             Self::BrowseWorkspace => "BrowseWorkspace", Self::FolderChosen(..) => "FolderChosen", Self::ProjectDiscovery(_) => "ProjectDiscovery",
-            Self::Dismiss => "Dismiss", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
+            Self::Dismiss | Self::DismissRecovery => "Dismiss", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
             Self::RenameSave => "RenameSave", Self::Copy(_) => "Copy", Self::Link(_) => "Link",
             Self::Scrolled(..) => "Scrolled", Self::JumpToLatest => "JumpToLatest", Self::ChatAnchorMeasured(..) => "ChatAnchorMeasured", Self::RestoreChatScroll(_) => "RestoreChatScroll", Self::ApplyChatScroll(..) => "ApplyChatScroll", Self::FinishChatScrollRestore(_) => "FinishChatScrollRestore",
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
@@ -602,6 +606,10 @@ struct Mercury {
     sync: sync::State,
     /// A window opened with `--open-session`: it keeps no tab list and runs no background services.
     secondary: bool,
+    /// The notice a previous unexpected exit left, shown once the window is usable.
+    recovery: Option<recovery::Record>,
+    /// A previous unexpected exit's notice, above every screen until dismissed.
+    recovery_notice: Option<String>,
     main_window_ready: bool,
     stream_mode: tokio::sync::watch::Sender<stream_pacing::Mode>,
     visibility_revision: u64,
@@ -658,7 +666,7 @@ impl Mercury {
             draft_files: attachments::DraftFiles::default(),
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
-            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
+            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
             tabs: tabs::State::default(),
             commands: commands::Commands::default(),
@@ -696,6 +704,7 @@ impl Mercury {
                 app.secondary = requested.is_some();
                 app.pets.load_active(library.root());
                 app.library = Some(library);
+                app.start_recovery();
                 let active = app.startup_catalog(requested.as_deref());
                 app.restore_gateway_chat(active);
             }
@@ -811,6 +820,34 @@ impl Mercury {
         self.banner = Some(Banner { text, error: true });
     }
     fn note(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: false }); }
+    /// Dismiss the notice the press belongs to, leaving the other one in place.
+    fn dismiss(&mut self, message: Message) {
+        if matches!(message, Message::DismissRecovery) { self.recovery_notice = None; } else { self.banner = None; }
+    }
+    /// The profile folder whose records this window owns, if it is the first desktop process.
+    fn recovery_root(&self) -> Option<PathBuf> {
+        let primary = HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed);
+        if !owns_recovery(primary, self.secondary) { return None; }
+        self.library.as_ref().map(|library| library.root().to_owned())
+    }
+    /// Keep a previous unexpected exit as a pending notice, and record this launch as running.
+    fn start_recovery(&mut self) {
+        if let Some(root) = self.recovery_root() { self.recovery = recovery::begin(&root); }
+    }
+    /// A deliberate exit (quitting, or handing off to the installer): the next launch is normal.
+    fn finish_recovery(&self) {
+        if let Some(root) = self.recovery_root() { recovery::finished(&root); }
+    }
+    /// Show the one notice after the main window can draw it, then consume it.
+    fn notice_recovery(&mut self, was_ready: bool) {
+        if !self.main_window_ready { return; }
+        if was_ready { return; }
+        if self.recovery.take().is_none() { return; }
+        if let Some(root) = self.library.as_ref().map(|library| library.root().to_owned()) {
+            recovery::noticed(&root);
+            self.recovery_notice = Some(recovery::notice(&root));
+        }
+    }
     /// The machine and profile a project folder is chosen for.
     fn project_owner(&self) -> ProjectOwner {
         (self.connections.config.mode, self.chat.route_event_key(), self.library.as_ref().map(|library| library.root().to_owned()))
@@ -1345,6 +1382,7 @@ impl Mercury {
         let before = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
         let draft_edit = matches!(&message, Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
             | Message::Models(models::Action::CliproxyApi(_)));
+        let endpoint_draft = self.endpoint_draft(&message);
         let commit = matches!(&message, Message::SaveProvider | Message::Models(models::Action::SaveEndpoint | models::Action::ApplyProvider(_)));
         let remote_form = match &message {
             Message::Models(models::Action::SaveOptions) => Some(false),
@@ -1355,6 +1393,7 @@ impl Mercury {
         if self.hud.on && matches!(&message, Message::Edit(_) | Message::Send | Message::Gateway(..)) { self.hud.touch(); }
         if matches!(&message,Message::Models(models::Action::Disconnected(_))|Message::PortalStart){self.billing.clear();}
         let work = self.update_inner(message);
+        let drafting = self.settle_endpoint_draft(endpoint_draft);
         accounts::sign_in::retain_local(self);
         let after = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
         let changed = before != after;
@@ -1375,7 +1414,7 @@ impl Mercury {
             } else {
                 Task::none()
             }
-        } else if (changed && !draft_edit) || commit {
+        } else if (changed && !draft_edit && !drafting) || commit {
             if self.running { self.hold_local_settings() } else { self.sync_selected_settings(None) }
         } else {
             Task::none()
@@ -1985,7 +2024,7 @@ impl Mercury {
             Message::OpenPluginLink(link) => { self.webview.clear_offer(); return self.update(Message::Link(link)); }
             Message::BrowseWorkspace => return self.browse_project_folder(false),
             Message::FolderChosen(id, chosen) => return self.project_folder_chosen(id, chosen),
-            Message::Dismiss => self.banner = None,
+            message @ (Message::Dismiss | Message::DismissRecovery) => self.dismiss(message),
             Message::RenameStart => self.rename = self.current.as_ref().map(|s| s.title.clone()),
             Message::RenameChanged(value) => self.rename = Some(value),
             Message::RenameSave => {
@@ -2223,6 +2262,7 @@ impl Mercury {
                 self.messaging.shutdown();
                 self.project_discovery.stop();
                 if let Some(cancel) = self.portal_cancel.take() { cancel.cancel(); }
+                self.finish_recovery();
                 return iced::exit();
             }
             Message::SystemTheme(mode) => {
@@ -2380,6 +2420,7 @@ impl Mercury {
                 // open. The theme lookup delays the open, so the focus task cannot
                 // ride along with the rest of the startup batch.
                 let focus = if self.main_window_ready && !was_ready { widget::operation::focus(COMPOSER_ID) } else { Task::none() };
+                self.notice_recovery(was_ready);
                 // The first window: come forward like any launched app (Electron does), so the window
                 // opens on the Space the user is looking at instead of behind a full-screen app.
                 if self.webview.window.is_none() && let Some(main) = id {
@@ -2870,6 +2911,143 @@ mod project_folder_tests {
             let _ = app.update(Message::AddWorkspace);
             assert_eq!(paths(&app), [folder.path().canonicalize().unwrap()]);
             assert!(app.banner.is_none());
+        });
+    }
+
+    #[test]
+    fn only_the_first_desktop_process_owns_a_recovery_record() {
+        assert!(owns_recovery(true, false));
+        assert!(!owns_recovery(true, true), "a secondary window is not the owner");
+        assert!(!owns_recovery(false, false), "a handoff client is not the owner");
+        assert!(!owns_recovery(false, true));
+    }
+
+    #[test]
+    fn the_recovery_records_belong_to_the_first_desktop_process_only() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            HANDOFF_PRIMARY.store(false, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(app.recovery_root(), None, "a handoff client owns nothing");
+            HANDOFF_PRIMARY.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(app.recovery_root(), Some(root.clone()));
+            app.start_recovery();
+            assert_eq!(app.recovery, None, "a fresh profile has no notice");
+            assert!(recovery::begin(&root).is_some(), "the primary launch recorded itself");
+            recovery::noticed(&root);
+            app.finish_recovery();
+            app.secondary = true;
+            assert_eq!(app.recovery_root(), None, "a secondary window owns nothing");
+            app.secondary = false;
+            recovery::begin(&root);
+            app.finish_recovery();
+            assert_eq!(recovery::begin(&root), None, "a deliberate exit clears the running record");
+            recovery::noticed(&root);
+            recovery::finished(&root);
+            HANDOFF_PRIMARY.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn a_recovery_notice_is_shown_once_the_main_window_is_usable() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let _ = recovery::begin(&root);
+            app.recovery = recovery::begin(&root);
+            assert!(app.recovery.is_some(), "an abandoned run leaves a notice");
+            let main = app.webview.window.expect("startup reserves the main window");
+
+            app.main_window_ready = false;
+            app.recovery = recovery::begin(&root);
+            let _ = app.update(Message::WindowId(Some(iced::window::Id::unique())));
+            assert!(app.recovery_notice.is_none(), "no notice before the window is ready");
+            assert!(app.recovery.is_some(), "the notice waits for the main window");
+
+            app.main_window_ready = false;
+            app.recovery = None;
+            let _ = app.update(Message::WindowId(Some(main)));
+            assert!(app.recovery_notice.is_none(), "a ready window with no notice shows nothing");
+
+            app.main_window_ready = false;
+            app.recovery = recovery::begin(&root);
+            let _ = app.update(Message::WindowId(Some(main)));
+            let notice = app.recovery_notice.clone().expect("the usable window shows the one notice");
+            assert!(notice.contains(&root.display().to_string()), "{notice}");
+            assert!(!notice.contains("restored"), "no restoration claim before Restore finishes");
+            assert!(!root.join("desktop-recovery.json").exists(), "the shown notice is consumed");
+
+            let _ = app.update(Message::WindowId(Some(main)));
+            assert!(app.recovery_notice.is_some(), "a later window event shows nothing new");
+            let _ = app.update(Message::DismissRecovery);
+            assert!(app.recovery_notice.is_none(), "the notice can be dismissed");
+            recovery::finished(&root);
+            assert_eq!(recovery::begin(&root), None, "a clean exit starts normally");
+            recovery::finished(&root);
+        });
+    }
+
+    #[test]
+    fn a_settings_launch_shows_the_recovery_notice_and_keeps_a_startup_error() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let _ = recovery::begin(&root);
+            app.recovery = recovery::begin(&root);
+            assert!(app.recovery.is_some(), "an abandoned run leaves a notice");
+            app.screen = Screen::Provider;
+            app.settings_view = settings::View::Gateways;
+            app.banner = Some(Banner { text: "startup failed".into(), error: true });
+            let main = app.webview.window.expect("startup reserves the main window");
+            app.main_window_ready = false;
+            let _ = app.update(Message::WindowId(Some(main)));
+            assert_eq!(
+                app.banner.as_ref().map(|banner| (banner.text.as_str(), banner.error)),
+                Some(("startup failed", true)),
+                "the recovery notice does not replace the startup error"
+            );
+            let notice = app.recovery_notice.clone().expect("the notice shows while a settings page is open");
+            let texts = interaction_tests::element_texts(app.view());
+            assert!(texts.iter().any(|text| text.contains(&notice)), "the settings page draws the notice");
+            assert!(texts.iter().any(|text| text == "Backend unavailable" || text == "Backend ready"), "the status bar stays under the notice: {texts:?}");
+            recovery::finished(&root);
+        });
+    }
+
+    #[test]
+    fn the_recovery_messages_keep_their_debug_names() {
+        assert_eq!(format!("{:?}", Message::DismissRecovery), "Dismiss");
+        assert_eq!(format!("{:?}", Message::Dismiss), "Dismiss");
+    }
+
+    #[test]
+    fn dismissing_one_notice_leaves_the_other() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.banner = Some(Banner { text: "startup failed".into(), error: true });
+            app.recovery_notice = Some("recovered".into());
+            let _ = app.update(Message::DismissRecovery);
+            assert!(app.recovery_notice.is_none());
+            assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()), Some("startup failed"));
+            app.recovery_notice = Some("recovered".into());
+            let _ = app.update(Message::Dismiss);
+            assert!(app.banner.is_none());
+            assert_eq!(app.recovery_notice.as_deref(), Some("recovered"));
+        });
+    }
+
+    #[test]
+    fn quitting_clears_the_running_record() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            HANDOFF_PRIMARY.store(true, std::sync::atomic::Ordering::Relaxed);
+            recovery::begin(&root);
+            let _ = app.update(Message::Close);
+            assert_eq!(recovery::begin(&root), None, "quitting is a deliberate exit");
+            recovery::noticed(&root);
+            recovery::finished(&root);
+            HANDOFF_PRIMARY.store(false, std::sync::atomic::Ordering::Relaxed);
         });
     }
 }
