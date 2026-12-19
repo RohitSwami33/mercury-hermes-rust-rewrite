@@ -1621,8 +1621,9 @@ fn the_composers_enter_bindings_stay_apart() {
     let enter = Key::Named(Named::Enter);
     let debug = |key: &Key, modifiers: Modifiers| format!("{:?}", composer_enter(key, modifiers));
     assert_eq!(debug(&enter, Modifiers::ALT), "Some(Submit(Interrupt))", "alt+enter replaces the reply");
-    assert_eq!(debug(&enter, Modifiers::CTRL), "Some(Submit(Queue))");
-    assert_eq!(debug(&enter, Modifiers::CTRL | Modifiers::SHIFT), "Some(QueueResume)");
+    // `COMMAND` is Command on macOS and Ctrl on Windows and Linux, which is what the handler reads.
+    assert_eq!(debug(&enter, Modifiers::COMMAND), "Some(Submit(Queue))");
+    assert_eq!(debug(&enter, Modifiers::COMMAND | Modifiers::SHIFT), "Some(QueueResume)");
     assert_eq!(debug(&enter, Modifiers::SHIFT), "None", "shift+enter is a newline");
     assert_eq!(debug(&enter, Modifiers::empty()), "Some(Send)");
     assert_eq!(debug(&Key::Character("a".into()), Modifiers::ALT), "None", "other keys keep their binding");
