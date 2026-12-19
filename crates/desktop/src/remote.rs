@@ -50,9 +50,6 @@ const POLICY_INVALID: &str = "Gateway permission changed";
 fn resume_error(error: ClientError) -> String {
     if matches!(error.reason(), Some("permission_denied" | "policy_changed")) { POLICY_INVALID.into() } else { error.to_string() }
 }
-/// `<method>: <message>` plus the gateway's own refusal detail. The stock dispatcher answers
-/// `invalid_params` and puts the offending keys in `data.fields`/`data.field`/`data.detail`, so the
-/// banner alone never says which key it refused.
 /// Only a remote route that has not already switched dialects has an alternate shape to try.
 fn can_replay(remote: bool, polling: bool) -> bool {
     remote && !polling
@@ -73,6 +70,26 @@ fn unknown_method(error: &ClientError) -> bool {
     }
 }
 fn describe_error(method: &str, error: &ClientError) -> String {
+    request_notice(method, error, &mut std::io::stderr())
+}
+
+fn request_notice(method: &str, error: &ClientError, diagnostics: &mut impl std::io::Write) -> String {
+    // Transport errors have fixed client-side descriptions. Never send an RPC
+    // payload, refusal message or request arguments to the diagnostic stream.
+    let notice = match error {
+        ClientError::Timeout => tr("The gateway did not respond in time. Check whether the request went through before trying again."),
+        ClientError::NotConnected => tr("Gateway disconnected"),
+        ClientError::Unauthorized => tr("The gateway session expired. Sign in again in Settings › Gateways."),
+        ClientError::Cancelled => tr("The request was cancelled."),
+        ClientError::Transport(reason) => reason,
+        ClientError::Rpc { .. } => return refusal_detail(method, error),
+    };
+    let _ = writeln!(diagnostics, "{method}: {error}");
+    notice.to_owned()
+}
+
+// The stock dispatcher names refused keys in fields, field or detail.
+fn refusal_detail(method: &str, error: &ClientError) -> String {
     let mut text = format!("{method}: {error}");
     if let ClientError::Rpc { data, .. } = error {
         for key in ["fields", "field", "detail"] {
