@@ -120,6 +120,8 @@ async fn an_archive_notice_restores_the_native_chat_without_replacing_the_new_dr
 
 #[path = "../../engine/test_support/terminal_host.rs"]
 mod fixture_host;
+#[cfg(test)]
+#[path = "interaction_tests/archive_restore_tests.rs"]
 mod archive_restore;
 
 fn test_root() -> PathBuf {

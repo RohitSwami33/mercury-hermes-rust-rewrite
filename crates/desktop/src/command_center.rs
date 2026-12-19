@@ -908,7 +908,7 @@ pub(super) mod archive_undo {
             record(&mut app, chat.id.clone(), true, false);
             let operation = available(&app).unwrap().clone();
             let other = tempfile::tempdir().unwrap();
-            app.library = Some(Library::open(other.path()).unwrap());
+            app.library = Some(mercury_library::Library::open(other.path()).unwrap());
             app.archive_restore = Some(operation.clone());
             app.note("Other profile notice");
             finished(&mut app, &operation.token, Ok(serde_json::Value::Null));
