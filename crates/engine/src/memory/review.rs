@@ -97,22 +97,27 @@ struct Page {
     modified_ms: Option<u64>,
 }
 
+fn note_metadata(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 impl Page {
     fn read(dir: &Path, target: Target, raw: &str, provider_revision: u64) -> Result<Self> {
         // Windows can report NotFound for file/child. Only a missing
         // directory or note is empty. An existing file is never a directory.
-        match fs::metadata(dir) {
-            Ok(meta) => ensure!(meta.is_dir(), "The note storage path is not a directory"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        if let Some(meta) = note_metadata(dir)? {
+            ensure!(meta.is_dir(), "The note storage path is not a directory");
         }
         let name = target.filename();
         let home = dir.parent().context("The note directory has no profile")?;
         let identity = crate::profile_home::identity(home)?;
-        let modified = match fs::metadata(dir.join(name)) {
-            Ok(meta) => Some(meta.modified()?.duration_since(UNIX_EPOCH)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
+        let modified = match note_metadata(&dir.join(name))? {
+            Some(meta) => Some(meta.modified()?.duration_since(UNIX_EPOCH)?),
+            None => None,
         };
         let revision = digest(&serde_json::to_vec(&(
             dir.as_os_str().as_encoded_bytes(),

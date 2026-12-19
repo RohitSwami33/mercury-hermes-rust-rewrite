@@ -54,6 +54,21 @@ fn exact_entries_change_without_an_optional_view_or_an_agent_turn() -> Result<()
 }
 
 #[test]
+fn unreadable_note_paths_are_not_empty_pages() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    // An embedded NUL fails even when the test runner can bypass file permissions.
+    let invalid = profile.path().join("memories\0");
+    let error = Page::read(&invalid, Target::Memory, "", 0)
+        .err()
+        .expect("invalid storage paths must fail");
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    Ok(())
+}
+
+#[test]
 fn ambiguous_rows_cannot_change_the_first_matching_note() -> Result<()> {
     let profile = tempfile::tempdir()?;
     let home = profile.path();
