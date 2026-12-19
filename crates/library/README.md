@@ -372,11 +372,11 @@ println!("wrote {:?}, kept {:?}", report.written, report.kept);
 | `SOUL.md`, `mcp.json` and every other authored file | Managed | Written | Replaced |
 | `config.yaml` | Overridden | Written | Kept once the profile has one; `force_config` takes the author's copy |
 | `cron/jobs.json` | Managed | Merged by job id; a newly shipped job arrives paused | Same, and each job keeps the installer's enabled or paused state and run record |
-| `skills/<category>/<name>/` | Managed | Written as a whole skill folder | Replaced as a whole folder, so a file the author retired disappears |
+| `skills/<category>/<name>/` | Managed | Written as a whole skill folder | Replaced as a whole folder: a file the author retired disappears, and the installer's own entries inside it are kept |
 | `memories/`, `sessions/`, `logs/`, `workspace/`, `home/`, `backups/`, `uploads/`, `cache/`, `local/`, `plugin-data/`, `state-snapshots/` | Preserved | Never read | Never touched |
 | `.env`, `auth.json`, `accounts-oauth.json`, `.mercury-storage-key*`, `state.db*`, `mercury.db*` at any depth | Preserved | Never read | Never touched |
 
-`distribution_owned` in the manifest narrows the authored roots. An empty or absent list inherits `SOUL.md`, `config.yaml`, `mcp.json`, `skills`, `cron`, `distribution.yaml` and `.env.template`; every other entry under `cron/` is scheduler state and stays local.
+`distribution_owned` in the manifest narrows the authored roots. An empty or absent list inherits `SOUL.md`, `config.yaml`, `mcp.json`, `skills`, `cron`, `distribution.yaml` and `.env.template`; every other entry under `cron/` is scheduler state and stays local. A declared root takes the spelling the distribution ships, so a manifest written on a case-insensitive filesystem that says `CONFIG.YAML` for a shipped `config.yaml` is the operator's `config.yaml` everywhere, and two shipped names for one declared root are refused.
 
 The payload is planned and validated before the first write, so a link in the distribution or at a managed path in the profile, a shipped path where the profile holds a file (or the reverse), or a cron store that cannot be merged refuses the whole install and publishes no profile. An install finishes in a staging folder beside the profiles and is published with one move, so a refused payload can be retried from the same source.
 

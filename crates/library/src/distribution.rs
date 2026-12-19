@@ -3,8 +3,9 @@
 //! A directory is a distribution when its root holds `distribution.yaml`. Installing copies the
 //! distribution-owned paths into a new profile, and updating refreshes them in place. The
 //! installer's own data is never written from a distribution: sessions, memories, logs,
-//! workspaces and every credential store stay as that profile has them, and a configuration the
-//! operator has tuned is kept unless they ask for the author's copy.
+//! workspaces and every credential store stay as that profile has them, a configuration the
+//! operator has tuned is kept unless they ask for the author's copy, and a replaced skill folder
+//! keeps the credential stores the operator put inside it.
 
 use crate::Library;
 use anyhow::{Context, Result, bail, ensure};
@@ -312,7 +313,10 @@ impl Step {
 fn plan(source: &Path, roots: &[String], report: &mut Report) -> Result<Vec<Step>> {
     let mut steps = Vec::new();
     for root in roots {
-        let rel = parts_of(root)?;
+        let declared = parts_of(root)?;
+        // A manifest may declare `CONFIG.YAML` where the disk holds `config.yaml`; every decision
+        // below reads the shipped spelling, so the ownership rules and the write agree on one name.
+        let Some(rel) = on_disk(source, &declared)? else { continue };
         if ownership(&rel) == Ownership::Preserved {
             report.excluded.push(rel.join("/"));
             continue;
@@ -323,11 +327,7 @@ fn plan(source: &Path, roots: &[String], report: &mut Report) -> Result<Vec<Step
             continue;
         }
         let path = joined(source, &rel);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error).with_context(|| format!("Could not read {}", path.display())),
-        };
+        let metadata = fs::symlink_metadata(&path).with_context(|| format!("Could not read {}", path.display()))?;
         ensure!(!metadata.file_type().is_symlink(), "A profile distribution cannot contain links: {}", rel.join("/"));
         if metadata.is_dir() {
             walk(&path, &rel, report, &mut steps)?;
@@ -336,6 +336,52 @@ fn plan(source: &Path, roots: &[String], report: &mut Report) -> Result<Vec<Step
         }
     }
     Ok(steps)
+}
+
+/// The path as the distribution spells it. An exact segment wins; otherwise the single shipped
+/// entry that differs only in case stands for it, so a manifest written for a case-insensitive
+/// filesystem means the same file everywhere. Two shipped names for one declared path is refused,
+/// and a declared root the distribution does not ship is skipped.
+fn on_disk(source: &Path, rel: &[String]) -> Result<Option<Vec<String>>> {
+    let mut spelling = Vec::with_capacity(rel.len());
+    let mut dir = source.to_owned();
+    for part in rel {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => {
+                let mut entries = entries.collect::<std::io::Result<Vec<_>>>().with_context(|| format!("Could not read {}", dir.display()))?;
+                entries.sort_by_key(fs::DirEntry::file_name);
+                entries
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("Could not read {}", dir.display())),
+        };
+        let mut folded = Vec::new();
+        let mut exact = None;
+        for entry in &entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if &name == part {
+                exact = Some(name);
+                break;
+            }
+            if name.to_lowercase() == part.to_lowercase() {
+                folded.push(name);
+            }
+        }
+        let name = match exact {
+            Some(name) => name,
+            None if folded.len() == 1 => folded.remove(0),
+            None if folded.is_empty() => return Ok(None),
+            None => bail!(
+                "The distribution ships more than one name for {}: {}; distribution.yaml must name one",
+                part,
+                folded.join(", ")
+            ),
+        };
+        dir.push(&name);
+        spelling.push(name);
+    }
+    ensure!(!spelling.is_empty(), "distribution.yaml names the distribution root as one of its owned paths");
+    Ok(Some(spelling))
 }
 
 /// Walk one shipped directory, collecting its files and skill folders.
@@ -439,14 +485,7 @@ fn payload(source: &Path, home: &Path, manifest: &Manifest, preserve_config: boo
 
 fn write(home: &Path, step: &Step, preserve_config: bool, report: &mut Report) -> Result<()> {
     match step {
-        Step::Tree { src, rel } => {
-            let dest = joined(home, rel);
-            if dest.exists() {
-                fs::remove_dir_all(&dest).with_context(|| format!("Could not replace {}", dest.display()))?;
-            }
-            fs::create_dir_all(&dest)?;
-            copy_tree(src, &dest, rel, report)?;
-        }
+        Step::Tree { src, rel } => replace_tree(src, &joined(home, rel), rel, report)?,
         Step::File { src, rel } => {
             // A shipped environment template lands under the name that never shadows a real `.env`.
             let mut dest_rel = rel.clone();
@@ -464,6 +503,72 @@ fn write(home: &Path, step: &Step, preserve_config: bool, report: &mut Report) -
             report.written.push(dest_rel.join("/"));
         }
     }
+    Ok(())
+}
+
+/// Replace one shipped folder with its new content, keeping the installer's own entries inside it.
+/// The new folder is built beside the old one and swapped in with two renames, so a failed copy
+/// leaves the profile's copy whole and retired managed files leave with the old folder.
+fn replace_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) -> Result<()> {
+    let parent = dest.parent().context("A profile path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new().prefix(".replace-").tempdir_in(parent)?;
+    let fresh = staging.path().join("tree");
+    fs::create_dir(&fresh)?;
+    copy_tree(src, &fresh, rel, report)?;
+    let mut kept = Vec::new();
+    if dest.is_dir() {
+        preserved_entries(dest, rel, &mut kept)?;
+    }
+    for (from, child) in kept {
+        copy_entry(&from, &joined(&fresh, &child[rel.len()..]))?;
+        report.kept.push(child.join("/"));
+    }
+    if !dest.exists() {
+        return fs::rename(&fresh, dest).with_context(|| format!("Could not write {}", dest.display()));
+    }
+    let retired = tempfile::Builder::new().prefix(".retired-").tempdir_in(parent)?;
+    let old = retired.path().join("tree");
+    fs::rename(dest, &old).with_context(|| format!("Could not replace {}", dest.display()))?;
+    if let Err(error) = fs::rename(&fresh, dest) {
+        let _ = fs::rename(&old, dest);
+        return Err(error).with_context(|| format!("Could not write {}", dest.display()));
+    }
+    Ok(())
+}
+
+/// Collect the installer's own entries from the folder about to be replaced. A managed entry is
+/// not collected: the shipped folder carries it, and the ones its author retired disappear.
+fn preserved_entries(existing: &Path, rel: &[String], found: &mut Vec<(PathBuf, Vec<String>)>) -> Result<()> {
+    for entry in sorted(existing)? {
+        let mut child = rel.to_vec();
+        child.push(entry.file_name().to_string_lossy().into_owned());
+        let path = entry.path();
+        if ownership(&child) == Ownership::Preserved {
+            found.push((path, child));
+            continue;
+        }
+        let metadata = entry.metadata().with_context(|| format!("Could not read {}", path.display()))?;
+        if metadata.is_dir() {
+            preserved_entries(&path, &child, found)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy one preserved entry, a file or a whole folder, into the folder replacing its old home.
+fn copy_entry(from: &Path, to: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(from).with_context(|| format!("Could not read {}", from.display()))?;
+    ensure!(!metadata.file_type().is_symlink(), "{} is a link in this profile; move it before updating", from.display());
+    if metadata.is_dir() {
+        fs::create_dir_all(to)?;
+        for entry in sorted(from)? {
+            copy_entry(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(to.parent().context("A profile path has no parent")?)?;
+    fs::copy(from, to).with_context(|| format!("Could not write {}", to.display()))?;
     Ok(())
 }
 

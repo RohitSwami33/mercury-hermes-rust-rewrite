@@ -125,7 +125,18 @@ mod tests {
         for (path, body) in [
             (
                 "distribution.yaml",
-                "name: research\nversion: 1.0.0\ndescription: Research agent\nauthor: Ada\nhermes_requires: \">=0.12.0\"\nsource: /srv/research\nenv_requires:\n  - name: OPENAI_API_KEY\n    description: Model access\n  - name: SERPAPI_KEY\n    required: false\n",
+                r#"name: research
+version: 1.0.0
+description: Research agent
+author: Ada
+hermes_requires: ">=0.12.0"
+source: /srv/research
+env_requires:
+  - name: OPENAI_API_KEY
+    description: Model access
+  - name: SERPAPI_KEY
+    required: false
+"#,
             ),
             ("SOUL.md", soul),
             ("config.yaml", "model: one\n"),

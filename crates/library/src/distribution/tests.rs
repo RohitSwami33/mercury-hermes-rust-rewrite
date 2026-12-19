@@ -49,12 +49,26 @@ fn manifest(name: &str) -> String {
     format!("name: {name}\nversion: 1.0.0\n")
 }
 
+const FULL: &str = r#"name: research-agent
+version: 2.1.0
+description: Research
+hermes_requires: ">=0.12.0"
+author: Ada
+license: MIT
+env_requires:
+  - name: OPENAI_API_KEY
+    description: Model access
+  - name: SERPAPI_KEY
+    required: false
+    default: ""
+distribution_owned:
+  - SOUL.md
+  - skills/research/
+"#;
+
 #[test]
 fn a_manifest_reads_its_declared_fields_and_the_defaults_it_inherits() {
-    let full = Manifest::parse(
-        "name: research-agent\nversion: 2.1.0\ndescription: Research\nhermes_requires: \">=0.12.0\"\nauthor: Ada\nlicense: MIT\nenv_requires:\n  - name: OPENAI_API_KEY\n    description: Model access\n  - name: SERPAPI_KEY\n    required: false\n    default: \"\"\ndistribution_owned:\n  - SOUL.md\n  - skills/research/\n",
-    )
-    .unwrap();
+    let full = Manifest::parse(FULL).unwrap();
     assert_eq!((full.name.as_str(), full.version.as_str(), full.author.as_str(), full.license.as_str()), ("research-agent", "2.1.0", "Ada", "MIT"), "declared fields");
     assert_eq!(full.hermes_requires, ">=0.12.0");
     assert_eq!(
@@ -380,6 +394,123 @@ fn an_update_can_take_the_authors_configuration_when_asked() {
     assert!(report.kept.is_empty(), "nothing is kept");
     assert!(report.written.contains(&"config.yaml".to_owned()));
     assert_eq!(fs::read_to_string(home.join("config.yaml")).unwrap(), "model: two\n");
+}
+
+/// The author refreshes the skill, keeping a manifest that spells one owned root in another case.
+fn authored_with_case_folded_config(root: &Path, owned: &str) {
+    authored_second(root);
+    let mut body = fs::read_to_string(root.join("distribution.yaml")).unwrap();
+    body.push_str(owned);
+    fs::write(root.join("distribution.yaml"), body).unwrap();
+}
+
+#[test]
+fn an_update_keeps_the_installers_own_files_inside_a_skill() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    write_files(
+        &home,
+        &[
+            ("skills/arxiv/.env", "OPENAI_API_KEY=fixture-value-never-reported\n"),
+            ("skills/arxiv/references/.env", "SERPAPI_KEY=fixture-value-never-reported\n"),
+        ],
+    );
+    authored_second(&source);
+
+    let report = library.update_distribution("research-agent", false).unwrap();
+    assert_eq!(
+        fs::read_to_string(home.join("skills/arxiv/.env")).unwrap(),
+        "OPENAI_API_KEY=fixture-value-never-reported\n",
+        "the installer's credential store inside a shipped skill survives the update"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("skills/arxiv/references/.env")).unwrap(),
+        "SERPAPI_KEY=fixture-value-never-reported\n",
+        "the installer's entries below the skill's first level survive too"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("skills/arxiv/SKILL.md")).unwrap(),
+        "---\nname: arxiv\n---\nSearch papers and cite them.\n",
+        "the authored file beside it is refreshed"
+    );
+    assert!(!home.join("skills/arxiv/references/guide.md").exists(), "a managed file the author retired still disappears");
+    assert!(report.kept.contains(&"skills/arxiv/.env".to_owned()), "the report names the entry it kept: {:?}", report.kept);
+    assert!(report.kept.contains(&"skills/arxiv/references/.env".to_owned()), "{:?}", report.kept);
+    assert!(report.written.contains(&"skills/arxiv/SKILL.md".to_owned()), "{:?}", report.written);
+    assert!(!report.written.contains(&"skills/arxiv/.env".to_owned()), "a credential store is never written: {:?}", report.written);
+}
+
+#[test]
+fn a_root_declared_in_another_case_keeps_the_operators_configuration() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let declared = "distribution_owned:\n  - SOUL.md\n  - CONFIG.YAML\n";
+    let mut body = fs::read_to_string(source.join("distribution.yaml")).unwrap();
+    body.push_str(declared);
+    fs::write(source.join("distribution.yaml"), body).unwrap();
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    assert_eq!(fs::read_to_string(home.join("config.yaml")).unwrap(), "model: one\n", "the shipped configuration lands");
+    fs::write(home.join("config.yaml"), "model: tuned\napproval: ask\n").unwrap();
+    authored_with_case_folded_config(&source, declared);
+
+    let report = library.update_distribution("research-agent", false).unwrap();
+    assert_eq!(
+        fs::read_to_string(home.join("config.yaml")).unwrap(),
+        "model: tuned\napproval: ask\n",
+        "a root declared in another case is the same file, so the operator's value is the one kept"
+    );
+    assert_eq!(report.kept, vec!["config.yaml".to_owned()], "{:?}", report.kept);
+}
+
+#[test]
+fn a_declared_root_takes_the_spelling_the_distribution_ships() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let mut body = fs::read_to_string(source.join("distribution.yaml")).unwrap();
+    body.push_str("distribution_owned:\n  - soul.md\n  - Skills/Arxiv\n");
+    fs::write(source.join("distribution.yaml"), body).unwrap();
+    let library = Library::open(temporary.path().join("library")).unwrap();
+
+    let report = install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    assert!(home.join("SOUL.md").is_file(), "the file the distribution ships");
+    assert!(report.written.iter().any(|path| path == "SOUL.md"), "the report names the shipped spelling: {:?}", report.written);
+    assert!(
+        !report.written.iter().any(|path| path == "soul.md"),
+        "the manifest's spelling never reaches a write: {:?}",
+        report.written
+    );
+    assert!(home.join("skills/arxiv/SKILL.md").is_file());
+    assert!(report.written.iter().any(|path| path == "skills/arxiv/SKILL.md"), "{:?}", report.written);
+    assert!(report.written.iter().any(|path| path == "SOUL.md"), "{:?}", report.written);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_declared_root_that_names_two_shipped_files_is_refused() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    write_files(
+        &source,
+        &[
+            ("distribution.yaml", "name: agent\ndistribution_owned:\n  - CONFIG.YAML\n"),
+            ("config.yaml", "one\n"),
+            ("Config.yaml", "two\n"),
+        ],
+    );
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    let error = format!("{:#}", library.install_distribution(&source.to_string_lossy(), None).unwrap_err());
+    assert!(error.contains("more than one name for CONFIG.YAML"), "{error}");
+    assert!(error.contains("config.yaml, Config.yaml"), "{error}");
+    assert!(!library.root().join("profiles").join("agent").exists(), "a refused payload publishes nothing");
 }
 
 #[test]
