@@ -27,7 +27,7 @@
     "crates/desktop/src/lib.rs#fmt": 176,
     "crates/desktop/src/lib.rs#palette_command": 27,
     "crates/desktop/src/lib.rs#tab_action": 56,
-    "crates/desktop/src/lib.rs#update_message": 578,
+    "crates/desktop/src/lib.rs#update_message": 550,
     "crates/desktop/src/local_gateway.rs#update": 40,
     "crates/desktop/src/messaging.rs#update": 94,
     "crates/desktop/src/messaging.rs#view": 30,

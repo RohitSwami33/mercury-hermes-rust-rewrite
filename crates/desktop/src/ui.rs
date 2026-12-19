@@ -934,8 +934,13 @@ impl Mercury {
 
     pub(super) fn banner_view<'a>(&self, banner: &'a Banner) -> Element<'a, Message> {
         let p = palette(self.dark);
-        container(row![text(&banner.text).size(12).color(if banner.error { hex(0xcf222e) } else { p.muted }).width(Fill),
-            icon_button("close", tr("Dismiss"), Message::Dismiss, p)].spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
+        let mut actions = row![text(&banner.text).size(12).color(if banner.error { hex(0xcf222e) } else { p.muted }).width(Fill)];
+        if let Some(undo) = crate::archive_undo::available(self) {
+            actions = actions.push(button(text(tr("Undo")).size(12))
+                .on_press(Message::UndoArchive(undo.token.clone())).style(quiet_button));
+        }
+        container(actions.push(icon_button("close", tr("Dismiss"), Message::Dismiss, p))
+            .spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
             .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
     }
 

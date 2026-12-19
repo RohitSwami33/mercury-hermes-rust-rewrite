@@ -107,6 +107,10 @@ When using the [whole-profile importer](../crates/library/README.md#review-messa
 
 Desktop keeps earlier local settings intact. [Messaging notices](first-chat.md#check-a-messaging-connection) never start connections or show old enabled flags as live status.
 
+## Undo archiving a chat
+
+After a chat is archived, its notice offers **Undo**. The Undo archive shortcut defaults to Command+Z on macOS and Ctrl+Z elsewhere. Text fields keep their own Undo. The action restores the archived flag in the same profile and gateway, and leaves the current draft open. Dismissing the notice clears its Undo action. Archived empty chats are excluded when choosing a reusable draft.
+
 ## Choose an SSH profile
 
 In **Settings → Gateways → SSH**, leave **Remote profile** blank to use the remote machine's default selection. Enter a profile ID to launch that profile with the stock CLI's profile flag. An explicit **default** selects its default home. Both save actions check the name. The launch trims spaces and converts ASCII letters to lowercase. Use 1–64 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. The CLI reserves **hermes**, **test**, **tmp**, **root** and **sudo**.
