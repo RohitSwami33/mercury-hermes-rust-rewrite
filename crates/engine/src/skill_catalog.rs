@@ -27,7 +27,8 @@ fn read(root:&Path)->Result<Store>{
     }
 }
 const BUILTIN_PREFIX: &str = "NousResearch/hermes-agent/skills/";
-fn is_builtin(id:&str)->bool{id.starts_with(BUILTIN_PREFIX) && DOCUMENTS.contains_key(id)}
+/// Whether Mercury ships this document as a default skill.
+pub fn is_builtin(id:&str)->bool{id.starts_with(BUILTIN_PREFIX) && DOCUMENTS.contains_key(id)}
 pub fn can_install(id:&str)->bool{DOCUMENTS.contains_key(id)||raw_url(id).is_some()}
 
 /// One row of the published skills snapshot (`docs/api/skills.json`).
