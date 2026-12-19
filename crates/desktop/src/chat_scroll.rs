@@ -13,6 +13,68 @@ use iced::{
     widget::scrollable::AbsoluteOffset,
 };
 
+use mercury_engine::{Entry, Turn};
+use std::ops::Range;
+
+// A bounded window keeps Markdown parsing, widget layout and scroll
+// measurement independent of the number of archived turns.
+const PAGE_TURNS: usize = 8;
+const PAGE_BYTES: usize = 24 * 1024;
+const PAGE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Direction {
+    Earlier,
+    Newer,
+    Latest,
+}
+
+/// Keep a prompt, its tool groups and its reply together, even for a single
+/// oversized turn. Long answers and tool runs need smaller pages.
+fn page_len<'a>(turns: impl Iterator<Item = &'a Turn>) -> usize {
+    let mut count = 0;
+    let mut bytes = 0;
+    let mut entries = 0;
+    for turn in turns.take(PAGE_TURNS) {
+        entries += turn.entries.len();
+        bytes += turn.prompt.len();
+        for entry in &turn.entries {
+            bytes += match entry {
+                Entry::User { text } | Entry::Assistant { text, .. } => text.len(),
+                Entry::Tool { result, .. } => result.len(),
+            };
+        }
+        if count > 0 && (bytes > PAGE_BYTES || entries > PAGE_ENTRIES) {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
+pub(super) fn latest(turns: &[Turn]) -> Range<usize> {
+    turns.len() - page_len(turns.iter().rev())..turns.len()
+}
+
+// Keep the adjacent page for continuity. The opposite edge is evicted so
+// reading a whole archive never leaves every turn mounted at once.
+pub(super) fn adjacent(turns: &[Turn], old: Range<usize>, direction: Direction) -> Option<(Range<usize>, usize)> {
+    let current = &turns[old.clone()];
+    match direction {
+        Direction::Earlier if old.start > 0 => {
+            let start = old.start - page_len(turns[..old.start].iter().rev());
+            let end = old.start + page_len(current.iter());
+            Some((start..end, old.start - 1))
+        }
+        Direction::Newer if old.end < turns.len() => {
+            let start = old.end - page_len(current.iter().rev());
+            let end = old.end + page_len(turns[old.end..].iter());
+            Some((start..end, old.end))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Anchor {
     pub turn: usize,
@@ -33,11 +95,11 @@ pub(super) fn turn_id(hud: bool, turn: usize) -> Id {
 }
 
 /// Measure which turn is currently at the top of the active transcript's viewport.
-pub(super) fn measure_anchor(hud: bool, turn_count: usize) -> Task<Option<Anchor>> {
-    if turn_count == 0 {
+pub(super) fn measure_anchor(hud: bool, visible: Range<usize>) -> Task<Option<Anchor>> {
+    if visible.is_empty() {
         return Task::none();
     }
-    let turn_ids = (0..turn_count).map(|i| turn_id(hud, i)).collect();
+    let turn_ids = visible.map(|i| (turn_id(hud, i), i)).collect();
     widget::operate(MeasureAnchor {
         scroll_id: Id::new(scroll_id(hud)),
         turn_ids,
@@ -64,7 +126,7 @@ pub(super) fn resolve_anchor(
 
 struct MeasureAnchor {
     scroll_id: Id,
-    turn_ids: Vec<Id>,
+    turn_ids: std::collections::HashMap<Id, usize>,
     viewport: Option<(f32, f32)>, // (content_top, scroll_y)
     turns: Vec<(usize, f32, f32)>, // (turn_index, bounds.y, bounds.height)
 }
@@ -89,7 +151,7 @@ impl Operation<Option<Anchor>> for MeasureAnchor {
 
     fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
         let Some(id) = id else { return };
-        if let Some(index) = self.turn_ids.iter().position(|candidate| candidate == id) {
+        if let Some(&index) = self.turn_ids.get(id) {
             self.turns.push((index, bounds.y, bounds.height));
         }
     }
@@ -181,7 +243,7 @@ mod tests {
         let main_scroll = Id::new(scroll_id(false));
         let mut measure = MeasureAnchor {
             scroll_id: main_scroll.clone(),
-            turn_ids: (0..20).map(|i| turn_id(false, i)).collect(),
+            turn_ids: (8..20).map(|i| (turn_id(false, i), i)).collect(),
             viewport: None,
             turns: Vec::new(),
         };

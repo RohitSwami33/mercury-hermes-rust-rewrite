@@ -206,7 +206,7 @@ fn desktop_learning_stages_reviews_preserves_arguments_and_replays_a_lost_reply(
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }).await.unwrap();
-            drop(app.gateway_update(remote::Update::Snapshot(snapshot)));
+            drop(app.gateway_update(remote::Update::snapshot(snapshot)));
             let history = app.history.clone();
             app.composer = text_editor::Content::with_text("/refine --skill procedure keep the sorting step");
             let task = app.update(Message::Send);
