@@ -1493,19 +1493,23 @@ impl Shared {
     fn claim_pending_locked(
         &self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>, source: QueueClaimSource,
     ) -> Result<Option<Claim>> {
-        let sid = lock(&session.summary).id.clone();
+        // Summary preparation and session reads take summary before view. Snapshot
+        // it once so neither queue settlement nor the claim reverses that order.
+        let summary = lock(&session.summary).clone();
+        let sid = &summary.id;
         let mut view = lock(&session.view);
         let report_failure = matches!(source, QueueClaimSource::Worker);
         self.settle_unavailable_hosted_queue(session, &mut view).inspect_err(|error| {
             if report_failure {
-                self.emit_locked(session, &sid, &mut view, "error",
+                self.emit_locked(session, sid, &mut view, "error",
                     json!({"message":format!("Could not claim queued turn: {error:#}")}));
             }
         })?;
         if view.running || !self.is_accepting_work() {
             return Ok(None);
         }
-        self.settle_unadmitted_queue(session, &mut view)?;
+        let admits = |receipt: &Receipt| self.submitter_admits(&summary, receipt);
+        Self::settle_unadmitted_queue(&session.writer, &mut view, &admits)?;
         let mut next = view.authority.clone();
         if let Some((key, permissions)) = channel {
             let Some(head) = next.receipts.iter_mut().find(|receipt| receipt.status != "terminal") else {
@@ -1522,13 +1526,11 @@ impl Shared {
         }
         let mut catalog = None;
         let drain = !matches!(source, QueueClaimSource::Connector);
-        let summary = lock(&session.summary).clone();
-        let admits = |receipt: &Receipt| self.submitter_admits(&summary, receipt);
         let Some(claim) = next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, drain, || {
             // Archive takes the opposite lock order. A busy catalog leaves the
             // loop queued for the scheduler to retry.
             catalog = self.catalog_edits.try_lock().ok();
-            catalog.is_some() && self.library.session(&sid).is_ok_and(|summary| !summary.archived)
+            catalog.is_some() && self.library.session(sid).is_ok_and(|summary| !summary.archived)
         }, &admits) else {
             return Ok(None);
         };
@@ -1545,7 +1547,7 @@ impl Shared {
                     payload["group_round_id"] = json!(group.round);
                 }
                 if report_failure {
-                    self.emit_scoped_locked(session, &sid, &mut view, "error", payload.clone(), EventScope::Session);
+                    self.emit_scoped_locked(session, sid, &mut view, "error", payload.clone(), EventScope::Session);
                 }
                 if retain_failure {
                     view.queued_claim_failure = Some(payload);
