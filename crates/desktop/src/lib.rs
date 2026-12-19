@@ -109,7 +109,7 @@ use mercury_engine::{CancellationToken, Config, Entry, History, ProviderKind, Se
 use mercury_library::{ArchiveFilter, Library, Project, SessionQuery, SessionSource, SessionSummary};
 use iced::{Element, Subscription, Task, Theme, keyboard, widget::{self, markdown, text_editor}};
 use serde::{Deserialize, Serialize};
-use std::{fmt, path::{Path, PathBuf}, sync::Arc};
+use std::{fmt, ops::Range, path::{Path, PathBuf}, sync::Arc};
 
 const SCROLL_ID: &str = "conversation";
 const COMPOSER_ID: &str = "composer";
@@ -477,7 +477,7 @@ enum Message {
     ArchiveResults(ArchiveScope, Result<serde_json::Value, String>), DismissArchiveResults, OpenPluginPage(plugin_pages::Page), OpenPluginLink(String), Updates(updates::Action), MachineVersions(machine_versions::Action),
     FolderChosen(u64, Result<Option<PathBuf>, String>), Dismiss, DismissRecovery,
     RenameStart, RenameChanged(String), RenameSave, Copy(String), Link(String),
-    Scrolled(bool, bool, widget::scrollable::AbsoluteOffset), JumpToLatest, ChatAnchorMeasured(bool, Option<chat_scroll::Anchor>), RestoreChatScroll(u64), ApplyChatScroll(u64, bool, Option<widget::scrollable::AbsoluteOffset>), FinishChatScrollRestore(u64),
+    Scrolled(bool, bool, widget::scrollable::AbsoluteOffset), HistoryPage(u64, chat_scroll::Direction), ChatAnchorMeasured(bool, Option<chat_scroll::Anchor>), RestoreChatScroll(u64), ApplyChatScroll(u64, bool, Option<widget::scrollable::AbsoluteOffset>), FinishChatScrollRestore(u64),
     Files(files::Action), Git(git::GitMessage), Import(imports::Message), Close,
     SystemTheme(iced::theme::Mode), SystemThemePoll, ToggleSidebar, ToggleChatSearch, FlipPanes, ToggleLayout, ToggleAttach, DragWindow,
     SettingsView(settings::View), ToggleSettingsNavigation, HandoffTick,
@@ -538,7 +538,7 @@ impl fmt::Debug for Message {
             Self::BrowseWorkspace => "BrowseWorkspace", Self::FolderChosen(..) => "FolderChosen", Self::ProjectDiscovery(_) => "ProjectDiscovery",
             Self::Dismiss | Self::DismissRecovery => "Dismiss", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
             Self::RenameSave => "RenameSave", Self::Copy(_) => "Copy", Self::Link(_) => "Link",
-            Self::Scrolled(..) => "Scrolled", Self::JumpToLatest => "JumpToLatest", Self::ChatAnchorMeasured(..) => "ChatAnchorMeasured", Self::RestoreChatScroll(_) => "RestoreChatScroll", Self::ApplyChatScroll(..) => "ApplyChatScroll", Self::FinishChatScrollRestore(_) => "FinishChatScrollRestore",
+            Self::Scrolled(..) => "Scrolled", Self::HistoryPage(..) => "HistoryPage", Self::ChatAnchorMeasured(..) => "ChatAnchorMeasured", Self::RestoreChatScroll(_) => "RestoreChatScroll", Self::ApplyChatScroll(..) => "ApplyChatScroll", Self::FinishChatScrollRestore(_) => "FinishChatScrollRestore",
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
             Self::SystemTheme(_) => "SystemTheme", Self::SystemThemePoll => "SystemThemePoll", Self::ToggleSidebar => "ToggleSidebar", Self::ToggleChatSearch => "ToggleChatSearch", Self::FlipPanes => "FlipPanes",
             Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
@@ -586,7 +586,8 @@ struct Mercury {
     library: Option<Library>, sessions: Vec<SessionSummary>, current: Option<SessionSummary>,
     project: Option<Project>, projects: Vec<Project>,
     session: Option<Arc<tokio::sync::Mutex<Session>>>, history: History,
-    rendered: Vec<Vec<Option<markdown::Content>>>, composer: text_editor::Content,
+    mounted_turns: Range<usize>,
+    rendered: Vec<MarkdownRow>, composer: text_editor::Content,
     config: Config, screen: Screen, search: String, workspace_path: String,
     workspace_rename: Option<(String, String)>,
     archive_results: Option<(ArchiveScope, Vec<(String, String)>)>,
@@ -653,7 +654,7 @@ impl Mercury {
         let mut app = Self {
             intro_width: 960.0, backdrop: Session::default_dir().ok().is_some_and(|dir|backdrop::enabled(&dir)), backdrop_image:None, portal_connected:portal::is_available(), draft_revision:0, draft_save_pending:false, draft_epoch:0,
             library: None, sessions: vec![], current: None, project: None, projects: vec![],
-            session: None, history: History::default(), rendered: vec![], composer: text_editor::Content::new(),
+            session: None, history: History::default(), mounted_turns: 0..0, rendered: vec![], composer: text_editor::Content::new(),
             config: Preferences::load(), screen: Screen::Chat, search: String::new(), workspace_path: String::new(),
             workspace_rename: None,
             archive_results: None,
@@ -1007,38 +1008,6 @@ impl Mercury {
         // Discarded callbacks cannot release their slots in the next draft.
         self.draft_files.pending = 0;
         self.draft_files.picking = None;
-    }
-    fn rebuild_markdown(&mut self) {
-        self.rendered = self.history.turns.iter().map(|turn| turn.entries.iter().map(|entry| match entry {
-            Entry::Assistant { text, .. } => Some(markdown::Content::parse(text)), _ => None,
-        }).collect()).collect();
-    }
-    // Published engine snapshots only append to this turn. Session changes go
-    // through open_chat and rebuild the full cache once.
-    fn accept_snapshot(&mut self,history:History) {
-        let previous=&self.history.turns;
-        let next=&history.turns;
-        let first=previous.len().saturating_sub(1).min(next.len());
-        for (turn_index,turn) in next.iter().enumerate().skip(first) {
-            if self.rendered.len()<=turn_index {self.rendered.push(Vec::new());}
-            let items=&mut self.rendered[turn_index];
-            for (entry_index,entry) in turn.entries.iter().enumerate(){
-                let old=previous.get(turn_index).and_then(|turn|turn.entries.get(entry_index));
-                if items.len()<=entry_index {items.push(None);}
-                let slot=&mut items[entry_index];
-                match (entry,old,slot.as_mut()){
-                    (Entry::Assistant{text,..},Some(Entry::Assistant{text:old,..}),Some(content))=>{
-                        if let Some(suffix)=text.strip_prefix(old){if !suffix.is_empty(){content.push_str(suffix);}}
-                        else{*slot=Some(markdown::Content::parse(text));}
-                    }
-                    (Entry::Assistant{text,..},_,_)=>*slot=Some(markdown::Content::parse(text)),
-                    _=>*slot=None,
-                }
-            }
-            items.truncate(turn.entries.len());
-        }
-        self.rendered.truncate(next.len());
-        self.history=history;
     }
     fn visible_session(&self, summary: &SessionSummary) -> bool {
         !hides_as_draft(self.fresh_draft, self.chat.is_remote(),
@@ -1445,9 +1414,6 @@ impl Mercury {
     }
     fn hud_transcript_active(&self) -> bool {
         self.hud.on && self.hud.window.is_some()
-    }
-    fn active_scroll_id(&self) -> &'static str {
-        chat_scroll::scroll_id(self.hud_transcript_active())
     }
     fn schedule_chat_scroll_restore(&mut self) -> Task<Message> {
         self.pending_scroll_restore = true;
@@ -2005,34 +1971,12 @@ impl Mercury {
                 if url.starts_with("https://") || url.starts_with("http://") { if let Err(error) = open_url(&url) { self.error(error); } }
                 else { self.note(tr("Only HTTP and HTTPS links can be opened from a response.")); }
             }
-            Message::Scrolled(is_hud, bottom, offset) => {
-                if self.pending_scroll_restore || is_hud != self.hud_transcript_active() {
-                    return Task::none();
-                }
-                let resumed = bottom && !self.follow_stream;
-                self.follow_stream = bottom;
-                self.chat_scroll = Some(offset);
-                if bottom {
-                    self.chat_anchor = None;
-                    // A drag or wheel leaves an absolute offset, which new lines grow past; snapping
-                    // anchors the view to the end again, as Jump to latest does.
-                    if resumed { return widget::operation::snap_to_end(chat_scroll::scroll_id(is_hud)); }
-                } else {
-                    return chat_scroll::measure_anchor(is_hud, self.history.turns.len())
-                        .map(move |anchor| Message::ChatAnchorMeasured(is_hud, anchor));
-                }
-            }
+            Message::Scrolled(is_hud, bottom, offset) => return self.scrolled(is_hud, bottom, offset),
+            Message::HistoryPage(epoch, direction) => return self.show_page(epoch, direction),
             Message::ChatAnchorMeasured(is_hud, anchor) => {
                 if !self.pending_scroll_restore && !self.follow_stream && is_hud == self.hud_transcript_active() {
                     self.chat_anchor = anchor;
                 }
-            }
-            Message::JumpToLatest => {
-                self.follow_stream = true;
-                self.chat_scroll = None;
-                self.chat_anchor = None;
-                self.pending_scroll_restore = false;
-                return widget::operation::snap_to_end(self.active_scroll_id());
             }
             Message::RestoreChatScroll(epoch) => return self.restore_chat_scroll(epoch),
             Message::ApplyChatScroll(epoch, is_hud, offset) => {
@@ -2537,6 +2481,122 @@ fn paste_image_event(event: iced::Event, _status: iced::event::Status, window: i
 /// sidebar, and the row is the only way back to it.
 fn hides_as_draft(fresh_draft: bool, remote: bool, current: bool) -> bool {
     fresh_draft && !remote && current
+}
+
+type MarkdownRow = Vec<Option<markdown::Content>>;
+
+fn update_row(row: &mut MarkdownRow, old: Option<&mercury_engine::Turn>, turn: &mercury_engine::Turn) {
+    row.resize_with(turn.entries.len(), || None);
+    for (index, (slot, entry)) in row.iter_mut().zip(&turn.entries).enumerate() {
+        let Entry::Assistant { text, .. } = entry else {
+            *slot = None;
+            continue;
+        };
+        if let Some(content) = slot.as_mut()
+            && let Some(Entry::Assistant { text: previous, .. }) = old.and_then(|t| t.entries.get(index))
+            && let Some(suffix) = text.strip_prefix(previous)
+        {
+            content.push_str(suffix);
+        } else {
+            *slot = Some(markdown::Content::parse(text));
+        }
+    }
+}
+
+impl Mercury {
+    fn visible_turns(&self) -> Range<usize> {
+        if self.mounted_turns.is_empty() { chat_scroll::latest(&self.history.turns) } else { self.mounted_turns.clone() }
+    }
+
+    // Reuse overlapping rows by their absolute turn, never by a page-relative
+    // position. A correction can replace previously completed text.
+    fn mount_turns(&mut self, range: Range<usize>, previous: Option<&History>) {
+        let old_start = self.mounted_turns.start;
+        let mut rows = std::mem::take(&mut self.rendered);
+        self.rendered = range.clone().map(|index| {
+            let mut row = index.checked_sub(old_start)
+                .and_then(|i| rows.get_mut(i))
+                .map(std::mem::take)
+                .unwrap_or_default();
+            let old = previous.unwrap_or(&self.history).turns.get(index);
+            update_row(&mut row, old, &self.history.turns[index]);
+            row
+        }).collect();
+        self.mounted_turns = range;
+    }
+
+    fn rebuild_markdown(&mut self) {
+        self.rendered.clear();
+        self.mount_turns(chat_scroll::latest(&self.history.turns), None);
+    }
+
+    fn accept_snapshot(&mut self, history: History) {
+        let visible = self.visible_turns();
+        let previous = std::mem::replace(&mut self.history, history);
+        if visible.end > self.history.turns.len() {
+            self.follow_stream = true;
+            self.chat_anchor = None;
+            self.chat_scroll = None;
+        }
+        let next = if self.follow_stream || visible.is_empty() {
+            chat_scroll::latest(&self.history.turns)
+        } else {
+            visible
+        };
+        self.mount_turns(next, Some(&previous));
+    }
+
+    fn streaming_parts(&mut self) -> Option<(&mut mercury_engine::Turn, Option<&mut MarkdownRow>)> {
+        let at_end = self.visible_turns().end == self.history.turns.len();
+        let turn = self.history.turns.last_mut().filter(|t| t.status == mercury_engine::Status::Running)?;
+        Some((turn, self.rendered.last_mut().filter(|_| at_end)))
+    }
+
+    fn show_page(&mut self, epoch: u64, direction: chat_scroll::Direction) -> Task<Message> {
+        if epoch != self.run_id {
+            return Task::none();
+        }
+        if matches!(direction, chat_scroll::Direction::Latest) { return self.jump_to_latest(); }
+        let Some((range, turn)) = chat_scroll::adjacent(&self.history.turns, self.visible_turns(), direction) else {
+            return Task::none();
+        };
+        self.mount_turns(range, None);
+        self.follow_stream = false;
+        self.chat_anchor = Some(chat_scroll::Anchor { turn, fraction: 0.0 });
+        self.schedule_chat_scroll_restore()
+    }
+
+    fn jump_to_latest(&mut self) -> Task<Message> {
+        self.mount_turns(chat_scroll::latest(&self.history.turns), None);
+        self.follow_stream = true;
+        self.chat_scroll = None;
+        self.chat_anchor = None;
+        self.schedule_chat_scroll_restore()
+    }
+
+    fn follow_submission(&mut self) -> Task<Message> {
+        if self.follow_stream { Task::none() } else { self.jump_to_latest() }
+    }
+
+    fn scrolled(&mut self, hud: bool, bottom: bool, offset: widget::scrollable::AbsoluteOffset) -> Task<Message> {
+        if self.pending_scroll_restore || hud != self.hud_transcript_active() {
+            return Task::none();
+        }
+        let visible = self.visible_turns();
+        let following = bottom && visible.end == self.history.turns.len();
+        let resumed = following && !self.follow_stream;
+        self.follow_stream = following;
+        self.chat_scroll = Some(offset);
+        if !following {
+            return chat_scroll::measure_anchor(hud, visible)
+                .map(move |anchor| Message::ChatAnchorMeasured(hud, anchor));
+        }
+        self.chat_anchor = None;
+        if resumed {
+            return widget::operation::snap_to_end(chat_scroll::scroll_id(hud));
+        }
+        Task::none()
+    }
 }
 
 fn expand_path(value: &str) -> PathBuf {

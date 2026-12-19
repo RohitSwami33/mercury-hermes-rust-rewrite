@@ -50,9 +50,6 @@ const POLICY_INVALID: &str = "Gateway permission changed";
 fn resume_error(error: ClientError) -> String {
     if matches!(error.reason(), Some("permission_denied" | "policy_changed")) { POLICY_INVALID.into() } else { error.to_string() }
 }
-/// `<method>: <message>` plus the gateway's own refusal detail. The stock dispatcher answers
-/// `invalid_params` and puts the offending keys in `data.fields`/`data.field`/`data.detail`, so the
-/// banner alone never says which key it refused.
 /// Only a remote route that has not already switched dialects has an alternate shape to try.
 fn can_replay(remote: bool, polling: bool) -> bool {
     remote && !polling
@@ -73,6 +70,26 @@ fn unknown_method(error: &ClientError) -> bool {
     }
 }
 fn describe_error(method: &str, error: &ClientError) -> String {
+    request_notice(method, error, &mut std::io::stderr())
+}
+
+fn request_notice(method: &str, error: &ClientError, diagnostics: &mut impl std::io::Write) -> String {
+    // Transport errors have fixed client-side descriptions. Never send an RPC
+    // payload, refusal message or request arguments to the diagnostic stream.
+    let notice = match error {
+        ClientError::Timeout => tr("The gateway did not respond in time. Check whether the request went through before trying again."),
+        ClientError::NotConnected => tr("Gateway disconnected"),
+        ClientError::Unauthorized => tr("The gateway session expired. Sign in again in Settings › Gateways."),
+        ClientError::Cancelled => tr("The request was cancelled."),
+        ClientError::Transport(reason) => reason,
+        ClientError::Rpc { .. } => return refusal_detail(method, error),
+    };
+    let _ = writeln!(diagnostics, "{method}: {error}");
+    notice.to_owned()
+}
+
+// The stock dispatcher names refused keys in fields, field or detail.
+fn refusal_detail(method: &str, error: &ClientError) -> String {
     let mut text = format!("{method}: {error}");
     if let ClientError::Rpc { data, .. } = error {
         for key in ["fields", "field", "detail"] {
@@ -904,7 +921,7 @@ impl Connection {
                         let stock = self.is_stock();
                         let mut runtime = if stock { snap["session_id"].as_str().unwrap_or(&sid).to_owned() } else { sid.clone() };
                         let mut watermark = snap["last_sequence"].as_u64().unwrap_or(0);
-                        if out.send(Update::Snapshot(snap)).await.is_err() {
+                        if out.send(prepare_snapshot(snap).await).await.is_err() {
                             return;
                         }
                         loop {
@@ -980,7 +997,7 @@ impl Connection {
                                         }
                                         watermark =
                                             snap["last_sequence"].as_u64().unwrap_or(watermark);
-                                        if out.send(Update::Snapshot(snap)).await.is_err() {
+                                        if out.send(prepare_snapshot(snap).await).await.is_err() {
                                             return;
                                         }
                                     }
@@ -1011,7 +1028,7 @@ impl Connection {
 
 #[derive(Clone)]
 pub(super) enum Update {
-    Snapshot(Value),
+    Snapshot { fields: Value, history: Result<Box<History>, String> },
     Event(Value),
     Deltas(Vec<Value>),
     Offline(String),
@@ -1028,6 +1045,30 @@ pub(super) enum Update {
     Configured(u64, Result<Value, String>),
     HeldProviderPushed(Result<Value, String>),
     HeldSettingsApplied(bool),
+}
+
+// Await preparation in the watcher so a streamed correction or a delta
+// cannot overtake its snapshot. The existing run ID still guards delivery.
+async fn prepare_snapshot(snapshot: Value) -> Update {
+    tokio::task::spawn_blocking(move || Update::snapshot(snapshot))
+        .await
+        .unwrap_or_else(|_| Update::Offline(tr("Gateway disconnected").into()))
+}
+
+impl Update {
+    pub(super) fn snapshot(mut fields: Value) -> Self {
+        let history = history(&fields).map(Box::new);
+        // Drop the wire transcript on the worker. Preserve the presence of the
+        // native key, which determines whether the gateway owns terminal status.
+        if let Some(map) = fields.as_object_mut() {
+            map.remove("messages");
+            map.remove("inflight");
+            if let Some(native) = map.get_mut("native_history") {
+                *native = Value::Null;
+            }
+        }
+        Self::Snapshot { fields, history }
+    }
 }
 
 // Only UI state lives under this directory. Remote strings never become literal paths.
@@ -1186,7 +1227,7 @@ fn admit_hidden_heartbeat(history: &mut History, snapshot: &Value, model: &str, 
 
 pub(super) fn history(snapshot: &Value) -> Result<History, String> {
     if let Some(native) = snapshot.get("native_history") {
-        return serde_json::from_value(native.clone())
+        return serde::Deserialize::deserialize(native)
             .map_err(|e| crate::tr_format!("Invalid gateway history: {e}", "网关历史记录无效：{e}", "閘道歷史紀錄無效：{e}"));
     }
     let rows = snapshot["messages"]

@@ -1191,7 +1191,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "cron.cancel", "cron.recover", "cron.status", "cron.submit",
         "worker.register", "worker.adopt", "worker.persist",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
-        "config.get", "config.set", "tools.configure", "connectors.policy.set",
+        "config.get", "config.set", "tools.configure", "connectors.policy.set", "memory.notes", // profile::notes
         "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
         "projects.add_folder", "projects.remove_folder", "projects.set_primary", "projects.record_repos",
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
