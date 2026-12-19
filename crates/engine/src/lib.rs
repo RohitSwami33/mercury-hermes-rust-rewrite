@@ -1216,16 +1216,20 @@ impl Session {
                         _ => {}
                     }
                 }
-                match reply {
-                    Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
+                if !streamed && !retried {
+                    if let Err(error) = &reply && context::is_overflow(error) {
+                        retried = true;
                         // The window is smaller than it was thought to be, or the body is larger
                         // in bytes than the provider takes. Fit this request and send it again.
                         hosted_effects::check()?;
-                        let budget = context::overflow_budget(&provider, request_size, &error);
+                        let budget = context::overflow_budget(&provider, request_size, error);
                         self.fit_model_messages(
                             index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(), events, controls.restricted,
                         ).await?;
+                        continue;
                     }
+                }
+                match reply {
                     Err(error) if !streamed && provider::can_fallback(&error) => {
                         fallbacks.set_tools(!advertised.is_empty());
                         fallbacks.set_images(messages_have_images(&messages));
