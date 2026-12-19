@@ -1,3 +1,5 @@
+mod interactive;
+
 use super::Language;
 use super::operator::Target;
 use crate::client::{ClientMessage, ConnectionState, DEFAULT_REQUEST_TIMEOUT, GatewayClient};
@@ -11,9 +13,16 @@ pub(super) fn help(language: Language) -> String {
     [
         language.select("Usage: ", "用法：", "用法："),
         "mercury-gateway chat [TARGET] [--title TITLE] [--model MODEL] MESSAGE
+       mercury-gateway chat [TARGET] --stdin [--session ID]
+       mercury-gateway chat [TARGET] --interactive [--session ID]
        mercury-gateway chat [TARGET] --session ID [--expected-route-generation N] MESSAGE
        mercury-gateway chat [TARGET] --session ID --resume [--after N [--epoch E]]
        mercury-gateway chat [TARGET] --session ID --respond PROMPT_ID --generation N --choice once|deny [--after N [--epoch E]]\n\n",
+        language.select(
+            "Pipe one UTF-8 message to --stdin. In --interactive use :help for owner commands and :quit to detach.\n",
+            "使用 --stdin 输入一条 UTF-8 消息。交互模式下，输入 :help 查看网关命令，输入 :quit 断开连接。\n",
+            "使用 --stdin 輸入一則 UTF-8 訊息。互動模式下，輸入 :help 查看閘道命令，輸入 :quit 中斷連線。\n",
+        ),
         language.select("Target: ", "目标：", "目標："),
         "--data-dir PATH [--profile NAME]",
         language.select(" or ", " 或 ", " 或 "),
@@ -46,8 +55,8 @@ enum Action {
 }
 
 impl Chat {
-    fn parse(args: Vec<String>) -> Result<Option<Self>> {
-        let (mut session, mut message, mut title, mut model) = (None, None, None, None);
+    fn parse(args: Vec<String>, mut message: Option<String>) -> Result<Option<Self>> {
+        let (mut session, mut title, mut model) = (None, None, None);
         let (mut after, mut epoch, mut prompt, mut generation, mut choice) = (None, None, None, None, None);
         let mut expected_route_generation = None;
         let mut resume = false;
@@ -119,8 +128,29 @@ impl Chat {
     }
 }
 
+const INPUT_LIMIT: usize = crate::MAX_PROMPT_BYTES;
+
+fn request_id() -> String {
+    crate::new_id()
+}
+
 pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
-    let Some(chat) = Chat::parse(args)? else {
+    use io::IsTerminal;
+    let mut args = args.into_iter().peekable();
+    let mut message = None;
+    match args.peek().map(String::as_str) {
+        Some("--interactive") => {
+            args.next();
+            return interactive::run(target, args.collect()).await;
+        }
+        Some("--stdin") => {
+            args.next();
+            let input = io::stdin();
+            message = Some(interactive::read_prompt(input.lock(), input.is_terminal())?);
+        }
+        _ => {}
+    }
+    let Some(chat) = Chat::parse(args.collect(), message)? else {
         println!("{}", help(Language::detect()));
         return Ok(());
     };
@@ -132,7 +162,7 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
     } else {
         let Action::Submit { title, model, .. } = &chat.action else { unreachable!("validated new chat") };
         client.request("session.create", json!({
-            "request_id":crate::new_id(), "source":"cli", "title":title, "model":model,
+            "request_id":request_id(), "source":"cli", "title":title, "model":model,
         })).await.context("session.create")?
     };
     let session = snapshot["session_id"].as_str().context("Missing owner session ID")?.to_owned();
@@ -142,7 +172,7 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
     let follow = match chat.action {
         Action::Submit { text, expected_route_generation, .. } => {
             let mut params = json!({
-                "session_id":stream.session, "submission_id":crate::new_id(), "text":text,
+                "session_id":stream.session, "submission_id":request_id(), "text":text,
             });
             if let Some(generation) = expected_route_generation {
                 params["expected_route_generation"] = json!(generation);

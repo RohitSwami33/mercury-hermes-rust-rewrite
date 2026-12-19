@@ -1801,6 +1801,7 @@ async fn deliver(
             continue;
         }
         if !pending.planned {
+            db(scope.store.read(|db| super::approval_card::settle(db, &mut pending.intent)))?;
             if scope.capabilities().editing && matches!(pending.intent.body, DeliveryBody::Reply(_))
             {
                 pending.intent.edit_target = db(scope

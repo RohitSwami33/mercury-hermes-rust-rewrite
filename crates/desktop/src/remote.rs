@@ -1105,6 +1105,85 @@ pub(super) fn scoped_sessions(sessions: Vec<mercury_library::SessionSummary>, sc
 
 mod inflight;
 
+/// Whether a stored row that draws nothing starts a turn of its own. A hidden prompt (a heartbeat,
+/// a muted notice's wake, a goal control, a widget intent) is its own admitted turn, so the reply
+/// before it never folds into the work that follows. A `[System:` recovery nudge, and a prompt that
+/// continues a stopped reply, go on with the turn they are in: neither starts a boundary. Mirrors
+/// the upstream desktop's hidden-turn.ts.
+fn starts_hidden_turn(text: &str, stopped: bool) -> bool {
+    !text.trim_start().starts_with("[System:") && !stopped
+}
+
+/// A hidden prompt that draws no row opens its own turn: a private prompt and no user entry, so the
+/// reply before it never folds into the work that follows. A `[System:` recovery nudge, and a prompt
+/// that continues a stopped reply, open nothing. Mirrors the upstream desktop's hidden-turn.ts.
+fn admit_hidden_prompt(history: &mut History, row: &Value, model: &str, open_hidden: &mut Option<String>) {
+    let text = row["text"].as_str().or_else(|| row["content"].as_str()).unwrap_or_default();
+    let stopped = history.turns.last().is_some_and(|turn| turn.status == Status::Interrupted);
+    if starts_hidden_turn(text, stopped) {
+        history.turns.push(Turn {
+            message_times: vec![],
+            context: String::new(),
+            attachments: vec![],
+            prompt: String::new(),
+            model: row["model"].as_str().unwrap_or(model).into(),
+            entries: vec![],
+            status: Status::Complete,
+        });
+        *open_hidden = inflight::submission(row);
+    }
+}
+
+/// A stored user row opens a turn, continues the saved prompt's turn, or - when it is a hidden
+/// prompt - admits a background turn. Extracted so history() stays within the complexity ceiling.
+fn admit_user_row(history: &mut History, row: &Value, text: &str, hidden: bool, saved_prompt: Option<usize>, index: usize, model: &str, open_hidden: &mut Option<String>) {
+    if hidden {
+        admit_hidden_prompt(history, row, model, open_hidden);
+        return;
+    }
+    if saved_prompt.is_some_and(|prompt| index > prompt) {
+        if let Some(turn) = history.turns.last_mut() { turn.entries.push(Entry::User { text: text.into() }); }
+        return;
+    }
+    history.turns.push(Turn {
+        message_times: vec![],
+        context: String::new(),
+        attachments: vec![],
+        prompt: text.into(),
+        model: row["model"].as_str().unwrap_or(model).into(),
+        entries: vec![],
+        status: Status::Complete,
+    });
+}
+
+/// A live hidden heartbeat is the unfinished submission. A recovery nudge and a prompt continuing a
+/// stopped reply go on with the turn they are in, so their streamed prefix is reconciled onto it
+/// instead of opening a second turn. A fresh heartbeat matches the turn its saved row opened by its
+/// submission ID when present - a second heartbeat does not reuse the first one's completed turn -
+/// and when its row is not stored yet it gets a promptless target so the running flag and the next
+/// delta land on it instead of the prior visible answer. Without a submission ID a promptless turn
+/// is the target only while it has no answer, so a new heartbeat does not fold into an answered one.
+fn admit_hidden_heartbeat(history: &mut History, snapshot: &Value, model: &str, open_hidden: Option<&str>) {
+    let Some(live) = (snapshot["running"] == true).then_some(&snapshot["inflight"])
+        .filter(|live| live["display_kind"] == "hidden")
+        .filter(|live| live["corrections"].as_array().is_none_or(|items| items.is_empty()))
+    else { return };
+    let text = live["user"].as_str().or_else(|| live["content"].as_str()).unwrap_or_default();
+    let stopped = history.turns.last().is_some_and(|turn| turn.status == Status::Interrupted);
+    if !starts_hidden_turn(text, stopped) {
+        let matched = !history.turns.is_empty();
+        inflight::restore(history, live, "", matched, model);
+        return;
+    }
+    let live_id = inflight::submission(live);
+    let matched = match live_id.as_deref() {
+        Some(id) => open_hidden == Some(id) && history.turns.last().is_some_and(|turn| turn.prompt.is_empty()),
+        None => history.turns.last().is_some_and(|turn| turn.prompt.is_empty()
+            && !turn.entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if !text.trim().is_empty()))),
+    };
+    inflight::restore(history, live, "", matched, model);
+}
+
 pub(super) fn history(snapshot: &Value) -> Result<History, String> {
     if let Some(native) = snapshot.get("native_history") {
         return serde_json::from_value(native.clone())
@@ -1115,6 +1194,7 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
         .ok_or(tr("The gateway returned no session history"))?;
     let mut history = History::default();
     let model = snapshot["info"]["model"].as_str().unwrap_or_default();
+    let mut open_hidden: Option<String> = None;
     let live = (snapshot["running"] == true).then_some(&snapshot["inflight"])
         .filter(|live| live["display_kind"] != "hidden")
         .and_then(|live| Some((live, live["user"].as_str().filter(|s| !s.is_empty())?)));
@@ -1127,18 +1207,7 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
             .unwrap_or_default()
             .to_owned();
         match row["role"].as_str() {
-            Some("user") if !hidden && saved_prompt.is_some_and(|prompt| index > prompt) => {
-                if let Some(turn) = history.turns.last_mut() { turn.entries.push(Entry::User { text }); }
-            }
-            Some("user") if !hidden => history.turns.push(Turn {
-                message_times: vec![],
-                context: String::new(),
-                attachments: vec![],
-                prompt: text,
-                model: row["model"].as_str().unwrap_or(model).into(),
-                entries: vec![],
-                status: Status::Complete,
-            }),
+            Some("user") => admit_user_row(&mut history, row, &text, hidden, saved_prompt, index, model, &mut open_hidden),
             Some("assistant") => {
                 if let Some(turn) = history.turns.last_mut() {
                     let metadata = &row["display_metadata"];
@@ -1191,6 +1260,7 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
     if let Some((live, prompt)) = live {
         inflight::restore(&mut history, live, prompt, saved_prompt.is_some(), model);
     }
+    admit_hidden_heartbeat(&mut history, snapshot, model, open_hidden.as_deref());
     if let Some(last) = history.turns.last_mut() {
         if snapshot["running"] == true {
             last.status = Status::Running;

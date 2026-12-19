@@ -515,6 +515,32 @@ impl Shared {
         Ok(json!({"repos": rows, "discovery_policy": policy, "accepted": true}))
     }
 
+    pub(super) async fn visible_project_for_folder(
+        &self, folder: PathBuf, peer: &Peer,
+    ) -> std::result::Result<Option<Project>, RpcError> {
+        let library = self.library.clone();
+        let found = blocking(move || library.project_for_cwd(&folder)).await?;
+        // A folder can change owners between the first policy check and lookup.
+        if let Some(actor) = peer.member
+            && !found.as_ref().is_some_and(|p| self.member_views_project(&actor, &p.id))
+        {
+            return Err(crate::teams::denied());
+        }
+        Ok(found)
+    }
+
+    /// A private client can select a specific checkout within its project.
+    /// Discovery never grants a member access to a new working directory.
+    pub(crate) async fn pins_project_folder(
+        &self, peer: &Peer, project: Option<&str>, cwd: Option<&Path>,
+    ) -> std::result::Result<bool, RpcError> {
+        let (true, None, Some(id), Some(cwd)) = (peer.local_native, peer.member, project, cwd) else {
+            return Ok(false);
+        };
+        let owner = self.visible_project_for_folder(cwd.to_owned(), peer).await?;
+        Ok(owner.is_some_and(|owner| owner.id == id))
+    }
+
     pub(super) async fn projects_folder_mutator(&self, method: &str, params: &Value) -> RpcResult {
         let id = required_string(params, "id")?.to_owned();
         let known = {

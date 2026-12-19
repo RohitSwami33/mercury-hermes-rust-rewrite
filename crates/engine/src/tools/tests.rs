@@ -21,6 +21,8 @@ fn idle_context_allows_deletion_and_refuses_replaced_workspace() {
 use super::*;
 use tempfile::TempDir;
 
+mod edits;
+
 fn workspace() -> (TempDir, Context) {
     let directory = tempfile::tempdir().unwrap();
     let context = Context::new(directory.path()).unwrap();
@@ -115,7 +117,7 @@ fn approved_file_writes_keep_a_restorable_checkpoint() {
 #[test]
 fn registry_has_mercury_names_and_closed_json_schemas() {
     let specs = tool_specs();
-    assert_eq!(specs.len(), 8);
+    assert_eq!(specs.len(), 9);
     for spec in &specs {
         assert_eq!(spec["type"], "function");
         assert_eq!(spec["function"]["parameters"]["type"], "object");
@@ -129,6 +131,7 @@ fn registry_has_mercury_names_and_closed_json_schemas() {
         "read_file",
         "search_files",
         "write_file",
+        "patch",
         "skills_list",
         "skill_view",
         "skill_manage",

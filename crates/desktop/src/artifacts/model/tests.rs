@@ -403,7 +403,7 @@ fn imported_lineage_retains_original_timestamp_and_cwd_then_adds_native_continua
         .unwrap();
     assert_eq!(report.timestamp, 1700000001000.0);
     assert_eq!(
-        local_path(report).unwrap(),
+        policy::requested(&report.value, &report.base_dir, None).unwrap(),
         upstream_cwd.join("./report.pdf")
     );
     let continuation = index
@@ -412,8 +412,8 @@ fn imported_lineage_retains_original_timestamp_and_cwd_then_adds_native_continua
         .find(|artifact| artifact.value == "./new.md")
         .unwrap();
     assert_eq!(
-        local_path(continuation).unwrap(),
-        std::fs::canonicalize(native_cwd).unwrap().join("./new.md")
+        policy::requested(&continuation.value, &continuation.base_dir, None).unwrap(),
+        policy::unprefixed(std::fs::canonicalize(native_cwd).unwrap()).join("./new.md")
     );
 }
 
@@ -446,7 +446,7 @@ fn native_written_files_use_owner_workspace_and_global_index_ignores_selected_pr
     for artifact in &index.artifacts {
         assert_eq!(artifact.value, "./report.md");
         assert!(
-            local_path(artifact)
+            policy::requested(&artifact.value, &artifact.base_dir, None)
                 .unwrap()
                 .ends_with(format!("{}/report.md", artifact.session_title))
         );

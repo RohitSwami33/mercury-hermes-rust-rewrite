@@ -166,9 +166,9 @@ fn load_plugins(state: &mut State, root: &std::path::Path) {
 /// Refresh the plugin catalog and apply plugin updates when the app starts. The gateway does the
 /// same when it starts, but it may still be running from an earlier launch.
 pub(super) fn at_launch(app: &Mercury) -> Task<Message> {
-    let Some(root) = app.library.as_ref().map(|library| library.root().to_owned()) else { return Task::none() };
+    let Some(profile) = app.library.clone() else { return Task::none() };
     if !app.profile_settings.saved.plugin_auto_update { return Task::none(); }
-    Task::perform(async move { mercury_engine::plugins::updates::run(&root).await.map_err(|e| format!("{e:#}")) },
+    Task::perform(async move { mercury_engine::plugins::updates::run(profile).await.map_err(|e| format!("{e:#}")) },
         |result| pressed(Action::LaunchPluginsChecked(result)))
 }
 
@@ -302,12 +302,12 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             }
         },
         Action::PluginSignIn(name) => {
-            let Some(root) = root else { return Task::none() };
+            let Some(profile) = app.library.clone() else { return Task::none() };
             if !state.plugin_busy.insert(name.clone()) { return Task::none(); }
             state.notice = Some(tr("Finish signing in in your browser…").into()); state.error = None;
             let target = name.clone();
             return Task::perform(async move {
-                mercury_engine::plugins::sign_in(&root, &target, |url: &str| { let _ = super::open_url(url); }).await.map_err(|e| format!("{e:#}"))
+                mercury_engine::plugins::sign_in(&profile, &target, |url: &str| { let _ = super::open_url(url); }).await.map_err(|e| format!("{e:#}"))
             }, move |r| pressed(Action::PluginSignedIn(name.clone(), r)));
         }
         Action::PluginSignedIn(name, result) => {
@@ -321,7 +321,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         }
         Action::PluginReviewCancel => state.plugin_review = None,
         Action::PluginCheckCompatibility => {
-            let (Some(root), Some(review)) = (root, state.plugin_review.as_mut()) else { return Task::none() };
+            let (Some(profile), Some(review)) = (app.library.clone(), state.plugin_review.as_mut()) else { return Task::none() };
             if matches!(review.check, Compatibility::Checking | Compatibility::Checked(Ok(_))) {
                 return Task::none();
             }
@@ -329,7 +329,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             let id = review.id;
             let entry = review.plugin.entry.clone();
             return Task::perform(async move {
-                tokio::task::spawn_blocking(move || mercury_engine::plugins::review_catalog_plugin(&root, &entry)
+                tokio::task::spawn_blocking(move || mercury_engine::plugins::review_catalog_plugin(&profile, &entry)
                     .map(std::sync::Arc::new).map_err(|error| format!("{error:#}")))
                     .await.unwrap_or_else(|error| Err(error.to_string()))
             }, move |result| pressed(Action::PluginCompatibilityChecked(id, result)));
@@ -342,12 +342,12 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             }
         }
         Action::PluginConfirm(id) => {
-            let (Some(root), Some(review)) = (root, state.plugin_review.as_ref().filter(|review| review.id == id))
+            let (Some(profile), Some(review)) = (app.library.clone(), state.plugin_review.as_ref().filter(|review| review.id == id))
                 else { return Task::none() };
             let name = review.plugin.name.clone();
             if state.plugin_busy.contains(&name) { return Task::none(); }
             // A refresh can change the source, revision or disclosure of the reviewed item.
-            state.plugin_catalog = mercury_engine::plugins::updates::catalog(&root);
+            state.plugin_catalog = mercury_engine::plugins::updates::catalog(profile.root());
             let plugin = match recheck(&state.plugin_catalog, &review.plugin) {
                 Recheck::Reviewed(plugin) => plugin,
                 Recheck::Moved(plugin) => {
@@ -369,7 +369,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             state.plugin_busy.insert(name.clone());
             state.error = None; state.notice = Some(crate::tr_format!("Installing {}…", "正在安装 {}…", "正在安裝 {}…", display(plugin)));
             return Task::perform(async move {
-                tokio::task::spawn_blocking(move || prepared.install(&root).map(|p| install_notice(&p))
+                tokio::task::spawn_blocking(move || prepared.install(&profile).map(|p| install_notice(&p))
                     .map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string()))
             }, move |result| pressed(Action::PluginInstalled(name.clone(), result)));
         }
@@ -381,10 +381,10 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             if succeeded{return refresh_runtime_plugins(app);}
         }
         Action::PluginsCheck => {
-            let Some(root) = root else { return Task::none() };
+            let Some(profile) = app.library.clone() else { return Task::none() };
             if state.plugin_checking { return Task::none(); }
             state.plugin_checking = true; state.error = None; state.notice = Some(tr("Checking for plugin updates…").into());
-            return Task::perform(async move { mercury_engine::plugins::updates::run(&root).await.map_err(|e| format!("{e:#}")) },
+            return Task::perform(async move { mercury_engine::plugins::updates::run(profile).await.map_err(|e| format!("{e:#}")) },
                 |result| pressed(Action::PluginsChecked(result)));
         }
         Action::PluginsChecked(result) => {
@@ -408,19 +408,19 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 return refresh_runtime_plugins(app);
             }
         }
-        Action::PluginEnable(name, on) => if let Some(root) = &root {
-            if let Err(e) = mercury_engine::plugins::set_enabled(root, &name, on) { state.error = Some(format!("{e:#}")); }
-            load_plugins(state, root);
+        Action::PluginEnable(name, on) => if let Some(profile) = &app.library {
+            if let Err(e) = mercury_engine::plugins::set_enabled(profile, &name, on) { state.error = Some(format!("{e:#}")); }
+            load_plugins(state, profile.root());
             return refresh_runtime_plugins(app);
         },
         Action::PluginRemove(name) => {
-            let Some(root) = root else { return Task::none() };
+            let Some(profile) = app.library.clone() else { return Task::none() };
             if !state.plugin_busy.insert(name.clone()) { return Task::none(); }
             state.error = None; state.notice = Some(tr("Removing the plugin…").into());
             let removed = name.clone();
             // Windows may have to wait for the plugin to stop.
             return Task::perform(async move {
-                tokio::task::spawn_blocking(move || mercury_engine::plugins::uninstall(&root, &removed).map(|()| tr("Plugin removed.").to_owned()).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string()))
+                tokio::task::spawn_blocking(move || mercury_engine::plugins::uninstall(&profile, &removed).map(|()| tr("Plugin removed.").to_owned()).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string()))
             }, move |result| pressed(Action::PluginInstalled(name.clone(), result)));
         }
         #[cfg(feature = "warlock")]
@@ -429,8 +429,8 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::WarlockManual => state.warlock_manual = !state.warlock_manual,
         #[cfg(feature = "warlock")]
         Action::WarlockEnable(_) | Action::WarlockUseMcp(_) | Action::WarlockSaveBundle => {
-            let Some(root) = root else { return Task::none() };
-            let update = ProfileSettings::update_warlock(&root, |warlock| match action {
+            let Some(profile) = &app.library else { return Task::none() };
+            let update = ProfileSettings::update_warlock(profile, |warlock| match action {
                 Action::WarlockEnable(enabled) => warlock.enabled = enabled,
                 Action::WarlockUseMcp(use_mcp) => warlock.use_mcp = use_mcp,
                 Action::WarlockSaveBundle => {
@@ -445,9 +445,9 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             }
         }
         Action::Toolset(key, on) => {
-            let Some(root) = root else { return Task::none() };
+            let Some(profile) = &app.library else { return Task::none() };
             let mut changes = serde_json::Map::new(); changes.insert(key.into(), json!(on));
-            match ProfileSettings::update(&root, &changes) { Ok(saved) => app.profile_settings.saved = saved, Err(e) => state.error = Some(format!("{e:#}")) }
+            match ProfileSettings::update(profile, &changes) { Ok(saved) => app.profile_settings.saved = saved, Err(e) => state.error = Some(format!("{e:#}")) }
         }
         Action::DiscoverSkills => {
             let Some(path) = workspace else { state.local.clear(); return Task::none() };
@@ -462,9 +462,9 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Url(s) => { state.url = s; state.tools.clear(); state.revision = state.revision.wrapping_add(1); state.busy = false; }
         Action::Token(s) => { state.tools.clear(); state.token = s; state.revision = state.revision.wrapping_add(1); state.busy = false; }
         Action::Save(clear) => {
-            let Some(root) = root else { return Task::none() };
+            let Some(profile) = &app.library else { return Task::none() };
             let url = if clear { "" } else { &state.url };
-            match connector::save(&root, url, &state.token, clear) {
+            match profile.with_profile_write(|root| connector::save(root, url, &state.token, clear)) {
                 Ok(info) => { state.saved_url.clone_from(&info.url); state.url = info.url; state.token.clear(); state.environment = info.environment; state.has_token = info.has_token; state.tools.clear(); state.error = None;
                     state.notice = Some(if clear { tr("Disconnected the MCP server.").into() } else { tr("MCP server settings saved.").into() }); }
                 Err(e) => state.error = Some(e.to_string()),
@@ -1262,6 +1262,52 @@ mod catalog_tests {
             let _ = update(&mut app, Action::PluginSignedIn("kit".into(), Ok(2)));
             assert!(app.capabilities.plugin_busy.is_empty());
             assert_eq!(app.capabilities.notice.as_deref(), Some("Signed in to 2 servers."));
+        });
+    }
+
+    #[test]
+    fn catalog_controls_schedule_refreshes_only_when_requested() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            app.profile_settings.saved.plugin_auto_update = false;
+            assert_eq!(at_launch(&app).units(), 0);
+            app.profile_settings.saved.plugin_auto_update = true;
+            assert!(at_launch(&app).units() > 0);
+            app.capabilities.plugin_catalog.clear();
+            let _ = update(&mut app, Action::LaunchPluginsChecked(Ok(Default::default())));
+            assert!(!app.capabilities.plugin_catalog.is_empty());
+
+            // Inspect the tasks without polling a network future.
+            assert!(update(&mut app, Action::PluginsCheck).units() > 0);
+            assert!(app.capabilities.plugin_checking);
+            assert_eq!(update(&mut app, Action::PluginsCheck).units(), 0);
+            assert!(update(&mut app, Action::PluginRemove("kit".into())).units() > 0);
+            assert!(app.capabilities.plugin_busy.contains("kit"));
+            assert!(update(&mut app, Action::PluginSignIn("other".into())).units() > 0);
+            assert!(app.capabilities.plugin_busy.contains("other"));
+        });
+    }
+
+    #[test]
+    fn a_window_keeps_its_opened_profile_for_tool_and_plugin_edits() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let registry = app.library.as_ref().unwrap().registry().unwrap();
+            let home = registry.create_profile("work").unwrap().path;
+            app.library = Some(mercury_library::Library::open(&home).unwrap());
+            let _ = update(&mut app, Action::Toolset("clock_tools", false));
+            assert!(!ProfileSettings::load(&home).unwrap().clock_tools);
+            registry.rename_profile("work", "office").unwrap();
+            registry.create_profile("work").unwrap();
+            let _ = update(&mut app, Action::Toolset("clock_tools", false));
+            assert!(ProfileSettings::load(&home).unwrap().clock_tools);
+            app.capabilities.error = None;
+            let _ = update(&mut app, Action::PluginEnable("kit".into(), false));
+            assert!(app.capabilities.error.as_deref().unwrap().contains("created again"));
+            app.capabilities.error = None;
+            let _ = update(&mut app, Action::Save(true));
+            assert!(app.capabilities.error.as_deref().unwrap().contains("created again"));
+            assert!(!home.join("plugins").exists());
         });
     }
 

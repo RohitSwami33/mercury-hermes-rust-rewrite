@@ -242,6 +242,12 @@ pub fn tool_specs() -> Vec<Value> {
             &["path", "content"],
         ),
         spec(
+            "patch",
+            "After approval, edit 1 to 8 existing workspace files fully read in this session. Supply ordered non-overlapping hunks against original line numbers. Use exact remove rows, insert [] for deletion, and optional adjacent before/after context ignoring trailing spaces and tabs. Omit line endings. Arguments and each resulting file are limited to 64 KiB. All targets are checked before saving, then replaced individually. Check files and failed_path for partial results.",
+            patch::properties(),
+            &["files"],
+        ),
+        spec(
             "skills_list",
             "Discover workspace SKILL.md files and return their names, descriptions, paths and unique IDs. Searches the workspace, including skills/, .agents/skills/, .codex/skills/ and .mercury/skills/, with bounded traversal. Use skill_view to read instructions.",
             json!({
@@ -266,6 +272,7 @@ pub fn tool_specs() -> Vec<Value> {
 }
 
 mod catalog;
+mod patch;
 pub use catalog::{builtin_tool_spec, builtin_tool_specs, tool_spec};
 
 fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -339,6 +346,10 @@ pub fn validate(name: &str, args: &Value, context: &Context) -> Result<Approval>
                 true,
             )
         }
+        Operation::Patch(targets) => {
+            let paths = targets.iter().map(|(path, _)| display(path)).collect::<Vec<_>>();
+            (format!("Patch existing workspace files with individual saves: {paths:?}."), true)
+        }
         Operation::Skills { category } => (
             match category {
                 Some(category) => {
@@ -395,6 +406,7 @@ pub fn invoke(name: &str, args: &Value, context: &Context) -> Result<Value> {
             );
             write_file(context, &path, &content)
         }
+        Operation::Patch(targets) => apply_patch(context, prepare_patch(context, targets)?),
         Operation::Skills { category } => {
             let (skills, walk) = discover_skills(context)?;
             let skills: Vec<_> = skills
@@ -523,6 +535,7 @@ enum Operation {
         path: PathBuf,
         content: String,
     },
+    Patch(Vec<(PathBuf, patch::File)>),
     Skills {
         category: Option<String>,
     },
@@ -608,6 +621,7 @@ fn parse(name: &str, args: &Value, context: &Context) -> Result<Operation> {
                 content: args.content,
             })
         }
+        "patch" => Ok(Operation::Patch(patch_targets(context, args)?)),
         "skills_list" | "list_skills" => {
             let args: SkillsArgs = decode(args)?;
             if let Some(category) = &args.category {
@@ -1218,7 +1232,7 @@ fn search_files(context: &Context, path: &Path, args: &SearchArgs) -> Result<Val
     }))
 }
 
-fn ensure_parent(context: &Context, path: &Path) -> Result<Dir> {
+fn ensure_parent(context: &Context, path: &Path, create_missing: bool) -> Result<Dir> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut prefix = PathBuf::new();
     for part in parent.components() {
@@ -1231,7 +1245,7 @@ fn ensure_parent(context: &Context, path: &Path) -> Result<Dir> {
                 !metadata.file_type().is_symlink() && metadata.is_dir(),
                 "Parent must be a workspace directory without symbolic links"
             ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if create_missing && error.kind() == io::ErrorKind::NotFound => {
                 context
                     .dir
                     .create_dir(&prefix)
@@ -1262,7 +1276,9 @@ impl Drop for TempWrite<'_> {
     }
 }
 
-fn write_file(context: &Context, path: &Path, content: &str) -> Result<Value> {
+type ExistingFile = (Vec<u8>, cap_std::fs::Permissions);
+
+fn current_file(context: &Context, path: &Path) -> Result<Option<ExistingFile>> {
     check_path(context, path, true)?;
     let existing = match context.dir.symlink_metadata(path) {
         Ok(metadata) => {
@@ -1271,8 +1287,12 @@ fn write_file(context: &Context, path: &Path, content: &str) -> Result<Value> {
                 "Destination is not a regular file"
             );
             let observed = observed_version(context, path)?;
-            if context.redact_secrets && crate::privacy::contains_secret(std::str::from_utf8(&observed)?){
-                anyhow::bail!("The existing file contains masked credentials. Edit it manually to preserve its original values.");
+            if context.redact_secrets
+                && crate::privacy::contains_secret(std::str::from_utf8(&observed)?)
+            {
+                anyhow::bail!(
+                    "The existing file contains masked credentials. Edit it manually to preserve its original values."
+                );
             }
             ensure!(
                 read_text(context, path)?.as_bytes() == observed,
@@ -1283,11 +1303,126 @@ fn write_file(context: &Context, path: &Path, content: &str) -> Result<Value> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
+    Ok(existing)
+}
+
+fn write_file(context: &Context, path: &Path, content: &str) -> Result<Value> {
+    let existing = current_file(context, path)?;
     let checkpoint = if let Some(store) = &context.checkpoints {
-        let before = existing.as_ref().map(|(bytes, _)| std::str::from_utf8(bytes)).transpose()?;
+        let before = existing
+            .as_ref()
+            .map(|(bytes, _)| std::str::from_utf8(bytes))
+            .transpose()?;
         Some(store.capture(&context.root, path, before, Some(content))?)
-    } else { None };
-    let directory = ensure_parent(context, path)?;
+    } else {
+        None
+    };
+    save_file(context, path, content, existing, checkpoint)
+}
+
+struct PlannedEdit {
+    path: PathBuf,
+    original: ExistingFile,
+    content: String,
+    checkpoint: Option<crate::checkpoint::Token>,
+}
+
+fn patch_targets(context: &Context, args: &Value) -> Result<Vec<(PathBuf, patch::File)>> {
+    ensure!(
+        serde_json::to_vec(args)?.len() <= MAX_WRITE_BYTES,
+        "Patch arguments exceed 64 KiB"
+    );
+    let request: patch::Request = decode(args)?;
+    request.validate()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut targets = Vec::new();
+    for file in request.files {
+        let path = relative_path(context, &file.path)?;
+        ensure!(
+            !path
+                .components()
+                .any(|part| part.as_os_str().eq_ignore_ascii_case(".git")),
+            "Git metadata is protected"
+        );
+        check_regular_file(context, &path)?;
+        let identity = crate::checkpoint::path_identity(&context.dir, &path)?
+            .context("Missing patch target")?;
+        ensure!(
+            seen.insert(identity),
+            "Duplicate patch target: {}",
+            display(&path)
+        );
+        targets.push((path, file));
+    }
+    Ok(targets)
+}
+
+fn prepare_patch(
+    context: &Context,
+    targets: Vec<(PathBuf, patch::File)>,
+) -> Result<Vec<PlannedEdit>> {
+    ensure!(
+        context.write_approved,
+        "patch requires explicit approval for this call"
+    );
+    let mut edits = Vec::new();
+    for (path, file) in targets {
+        let original = current_file(context, &path)?.context("Patch target no longer exists")?;
+        let before = std::str::from_utf8(&original.0)?;
+        let content = file
+            .apply(before)
+            .with_context(|| format!("Cannot patch {}", display(&path)))?;
+        ensure!(
+            content.len() <= MAX_WRITE_BYTES,
+            "Patched file exceeds the 64 KiB write limit"
+        );
+        let checkpoint = context
+            .checkpoints
+            .as_ref()
+            .map(|store| store.capture_patch(&context.root, &path, before, &content))
+            .transpose()?;
+        edits.push(PlannedEdit {
+            path,
+            original,
+            content,
+            checkpoint,
+        });
+    }
+    Ok(edits)
+}
+
+// Reserve every enabled checkpoint before writing. Each rename is individually
+// atomic. A later conflict must never roll back over a concurrent editor.
+fn apply_patch(context: &Context, edits: Vec<PlannedEdit>) -> Result<Value> {
+    let mut files = Vec::new();
+    for edit in edits {
+        let path = &edit.path;
+        match save_file(
+            context,
+            path,
+            &edit.content,
+            Some(edit.original),
+            edit.checkpoint,
+        ) {
+            Ok(receipt) => files.push(receipt),
+            Err(error) => {
+                return Ok(json!({
+                    "error":format!("{error:#}"), "failed_path":display(path), "verified":false, "files":files
+                }));
+            }
+        }
+    }
+    Ok(json!({"verified":true, "files":files}))
+}
+
+fn save_file(
+    context: &Context,
+    path: &Path,
+    content: &str,
+    existing: Option<ExistingFile>,
+    checkpoint: Option<crate::checkpoint::Token>,
+) -> Result<Value> {
+    let directory = ensure_parent(context, path, existing.is_none())?;
     let destination = path.file_name().context("Destination must name a file")?;
     let mut temporary = None;
     for _ in 0..16 {

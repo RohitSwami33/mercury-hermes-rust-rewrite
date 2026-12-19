@@ -122,8 +122,7 @@ async fn live_capture_admits_two_current_speakers_and_fences_old_or_muted_audio(
         &ingress,
     );
     let (sink, source) = mpsc::channel(96);
-    let link = Arc::new(AudioLink::new(Driver::new(Config::default())));
-    link.refresh(true);
+    let link = FixtureCall::new_link();
     let binding = {
         let mut state = crate::lock(&voice.state);
         let call = state.calls.get_mut(&8).unwrap();

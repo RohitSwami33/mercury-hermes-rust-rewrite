@@ -53,7 +53,11 @@ The report is read-only. It counts regular `web-` files strictly older than seve
 
 Webhook subscriptions live per profile in `webhooks.json` (`Library::webhooks`, `create_webhook`, `rotate_webhook_secret`, `set_webhook_enabled`, `delete_webhook`). Each route pins a `SignatureScheme` (`generic` timestamped V2 / Standard Webhooks by default, or `github`, `gitlab`, `linear`), optional declarative `filters`, and optional entity `coalesce` settings. Obsolete body-only generic V1 signatures are rejected.
 
-Every named profile records a random id in `mercury-profile-identity.json`, minted the first time anything opens a profile that predates the record. Loading `SOUL.md` for editing and saving it or a plugin's settings run under the profile mutation lock, the same lock creation, rename, deletion and import take. A save refuses a home that no longer exists or records another id and asks the user to reopen the profile. Creation and import record a fresh id. Opening a retired home is refused.
+Every named profile records a random id in `mercury-profile-identity.json`. Opening an older profile creates its first id. Creating or importing a profile always assigns a fresh id.
+
+Keep the opened `Library` when queuing a settings edit, plugin operation or catalog refresh. A path alone cannot identify the owner of a reused name. The engine's [profile write guard](../engine/src/profile_home.rs) checks the original id under the same registry lock used for creation, rename, deletion and import. The lock covers the local edit, including directory creation. Editing `SOUL.md` and saving plugin configuration use the same registry lock. If the profile is gone, has a different id or is being deleted, reopen the intended profile before retrying.
+
+Catalog requests and dependency downloads run outside the registry lock. The installer stages downloads outside the profile and checks the handle again before publishing. A late refresh cannot write a catalog or a success or failure status into a retired home or its replacement. Browser sign-in and background token refresh also recheck the profile before saving. Plugin startup checks the same identity before opening an installation lock or writing host files.
 
 Named profile exports and imports omit the stock dashboard migration record and its backup directory at the profile root. Those files describe the source machine and can contain its launch environment. Files with the same names inside a project remain portable.
 
@@ -77,6 +81,12 @@ provenance and never automatically grants execution access. A selected native
 conversation supplies its own workspace, so desktop and gateway share history
 without depending on process cwd. The catalog lock is never kept for a model
 turn. The engine separately rejects two owners opening the same conversation.
+
+`Library::project_for_cwd` checks attached folders first, including secondary
+folders. Outside those folders it follows a linked checkout only when the
+nearest Git marker, the main repository's `.git/worktrees` entry and both
+backlinks agree. A nested repository stops the search. The lookup does not
+register a new folder or change the project's primary folder.
 
 The gateway checks every project chat under the catalog lock before deleting
 a project. Move chats that still use its workspace or memory first. Restore
@@ -132,11 +142,25 @@ For a workspace repair, the gateway holds the chat writer and calls `Library::mo
 
 ## Roster transcripts
 
+New bots get a profile ID before they appear in the roster. When opening a session for an older bot, `Library::bot_session_profile` checks its roster entry, directory and any recorded ownership before adding a missing ID. A legacy roster with no owner and no marker can start plugins. Removing that bot still retains the directory. Only a marker that matches the recorded owner permits deletion.
+
+For a bot inside a named profile, plugin, roster and settings writes lock the outer registry before the bot registry. A parent rename waits for local writes to finish. Opening a missing bot cannot recreate its parent. Restoring a parent archive replaces existing nested profile IDs before publication, so a writer from before the restore must reopen the bot.
+
+Once the roster records a pending bot deletion, Mercury refuses new opens and writes for that bot even if its directory is still present. Retry deletion from the Bots page to finish cleanup.
+
 Creating a named profile reports an occupied name when another profile owns the destination. A storage failure such as denied write access includes the operating system error.
 
 The catalog keeps canonical Bot Chat and Group Chat transcripts under their existing session IDs. `registered_bots` returns stable registrations. Renaming a bot's display name leaves its registration unchanged. `roster_audience(session_id)` reads the original bot registration and profile name or durable group ID from the session record. Existing active roster chats derive the binding from the current registry and persist it on their next open.
 
 A deleted bot or group leaves its transcript archived for the owner. The record keeps the original roster audience for source maintenance. Detached backups imported into another profile keep their history and receive a new local session ID. Their former scope stays outside the receiving profile's member policy until the host can establish ownership.
+
+## Retry a native backup
+
+Call `Library::review_native_backup` with the archive path, show the summary and pass that request to `Library::restore_native_backup` after confirmation. The [restore code](src/native_backup/restore.rs) binds the operation to the inspected bytes and the resolved destination. It checks the profile again as it publishes the chats. Two profiles can review the same archive independently.
+
+If the worker stops, reopen the destination and review the same file again. The catalog lock serializes restores across windows and processes. A reservation records the new chat directories before staging starts. A retry removes unfinished copies and starts that operation again. Publication saves the chat list and its receipt together. If the reply or completion file is lost, the receipt supplies the original count and recovery directory, even after a different backup was imported.
+
+A retry reports the original operation. It does not bring back a chat you subsequently deleted. The separate `import_native_backup` API starts a fresh import, counts only the missing conversations and retains earlier recovery files. The [restart tests](src/native_backup/restore/tests.rs) exercise both sides of publication.
 
 ## Manual Hermes import
 

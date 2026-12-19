@@ -490,3 +490,27 @@ fn ids_with_underscores_install_apart_from_their_hyphenated_twin() {
     }
 
 }
+
+#[test]
+fn a_profile_replaced_while_dependencies_download_never_receives_the_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = super::profile_tests::NamedProfile::open(temp.path());
+    let home = temp.path().join("profiles/work");
+    let source = temp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("plugin.yaml"), "name: tiny\npython_dependencies: [tiny==1.0]\n").unwrap();
+    fs::write(source.join("__init__.py"), "").unwrap();
+    let pin = entry(&"9".repeat(40), "");
+    let identity = PluginSource::from_catalog(&pin).unwrap();
+    policy(&home, &repo_approval(&identity, &["tiny==1.0"]));
+    let error = install_checkout(&profile, &pin, &source, None, |stage, _| {
+        assert!(!stage.starts_with(&home));
+        profile.replace();
+        fs::write(stage.join("marker"), "download complete")?;
+        Ok(())
+    }).unwrap_err();
+    assert!(format!("{error:#}").contains("created again"), "{error:#}");
+    assert!(!home.join("plugins/tiny").exists());
+    assert!(!home.join("plugins/installed.json").exists());
+    assert!(!home.join("plugin-data").exists());
+}

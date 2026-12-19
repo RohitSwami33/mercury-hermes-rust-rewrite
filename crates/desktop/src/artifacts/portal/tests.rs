@@ -239,8 +239,56 @@ fn downloading_an_image_path_that_is_a_directory_fails() {
 
     let error = save_with(&artifact, |_, _| Ok(Some(source.clone()))).unwrap_err();
 
-    assert!(error.contains("Only regular files"), "{error}");
+    assert_eq!(error, "The path points to a folder, not a file.");
     assert!(source.is_dir());
+}
+
+#[test]
+fn a_sensitive_file_is_neither_opened_decoded_nor_downloaded_but_an_ordinary_one_is() {
+    let directory = tempfile::tempdir().unwrap();
+    let secret = directory.path().join(".env");
+    let ordinary = directory.path().join("render.png");
+    for path in [&secret, &ordinary] { std::fs::write(path, b"fixture").unwrap(); }
+    let refused = item(Kind::File, secret.to_str().unwrap());
+    let allowed = item(Kind::File, ordinary.to_str().unwrap());
+    let index = model::Index { artifacts: vec![refused.clone(), allowed.clone()], ..Default::default() };
+    let mut library = Artifacts { index: Some(index.into()), ..Default::default() };
+    let blocked = ".env files are blocked because they commonly contain secrets.";
+
+    match update(&mut library, Msg::OpenItem(refused.id.clone())).1 {
+        Some(Effect::Notice(text, true)) => assert_eq!(text, format!("Open failed: {blocked}")),
+        _ => panic!("a sensitive file must not be opened"),
+    }
+    match update(&mut library, Msg::OpenItem(allowed.id.clone())).1 {
+        Some(Effect::OpenFile(path)) => assert_eq!(path.canonicalize().unwrap(), ordinary.canonicalize().unwrap()),
+        _ => panic!("an ordinary file opens"),
+    }
+    assert_eq!(image_bytes(&item(Kind::Image, secret.to_str().unwrap())).unwrap_err(), blocked);
+    assert_eq!(image_bytes(&item(Kind::Image, ordinary.to_str().unwrap())).unwrap(), b"fixture");
+    assert_eq!(save_with(&refused, |_, _| panic!("no save dialog for a refused file")).unwrap_err(), blocked);
+}
+
+#[test]
+fn an_unresolved_data_root_blocks_open_thumbnails_download_and_preview_alike() {
+    // The data root comes from the process environment, and an empty one cannot be resolved.
+    if !crate::interaction_tests::in_profile_with(&[("MERCURY_DATA_DIR", "")]) {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let ordinary = directory.path().join("render.png");
+    std::fs::write(&ordinary, b"fixture").unwrap();
+    let file = item(Kind::File, ordinary.to_str().unwrap());
+    let index = model::Index { artifacts: vec![file.clone()], ..Default::default() };
+    let mut library = Artifacts { index: Some(index.into()), ..Default::default() };
+    let unchecked = "Protected locations could not be checked, so this file is blocked.";
+
+    match update(&mut library, Msg::OpenItem(file.id.clone())).1 {
+        Some(Effect::Notice(text, true)) => assert_eq!(text, format!("Open failed: {unchecked}")),
+        _ => panic!("no file opens while the protected locations are unknown"),
+    }
+    assert_eq!(image_bytes(&item(Kind::Image, ordinary.to_str().unwrap())).unwrap_err(), unchecked);
+    assert_eq!(save_with(&file, |_, _| panic!("no save dialog for a blocked file")).unwrap_err(), unchecked);
+    assert_eq!(super::super::preview(&file).err().unwrap(), unchecked);
 }
 
 #[test]

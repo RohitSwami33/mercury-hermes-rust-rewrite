@@ -6,12 +6,12 @@ mod runner;
 mod schedule;
 mod script;
 mod store;
-pub use runner::{assistant_output, execute, prepare_job};
+pub use runner::{assistant_output, could_be_quiet_reply, execute, is_quiet_reply, prepare_job, quiet_turn, replies};
 pub use script::{Preflight, has_preflight, preflight, preflight_with_cancel};
 pub use schedule::{Schedule, instant, stamp};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
-pub use store::{ExternalFire, ExternalReceipt, ExternalTicket, Store, export};
+pub use store::{DraftConflict, DraftExpired, draft_key_expired, is_draft_key, ExternalFire, ExternalReceipt, ExternalTicket, Store, export};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Repeat {

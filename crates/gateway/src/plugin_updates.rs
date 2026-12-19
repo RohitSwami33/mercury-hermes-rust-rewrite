@@ -29,7 +29,7 @@ pub(super) fn start(shared: Arc<Shared>) -> JoinHandle<()> {
             if !std::mem::take(&mut started) && !updates::due(&updates::status(&root), chrono::Utc::now().timestamp()) { continue; }
             tokio::select! {
                 _ = shared.shutdown.cancelled() => break,
-                result = updates::run(&root) => match result {
+                result = updates::run(shared.library.clone()) => match result {
                     Ok(status) => if let Some(line) = updates::summary(&status.outcomes) { eprintln!("plugin updates: {line}"); },
                     Err(error) => eprintln!("plugin updates: {error:#}"),
                 },
