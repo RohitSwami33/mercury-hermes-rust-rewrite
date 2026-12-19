@@ -9,6 +9,7 @@ pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL
 pub use channel_context::{ChannelContext, ChannelContextSource, ChannelHistoryMessage, ChannelQuote};
 pub mod environment;
 pub mod language;
+pub mod text;
 pub mod herdr;
 mod history;
 pub mod native_root;
@@ -129,6 +130,8 @@ pub enum TurnCorrection {
 
 #[derive(Default)]
 pub struct TurnControls {
+    /// Connections offered by the submitting local client for this turn only.
+    pub client_mcp: Vec<connector::ClientMcp>,
     pub corrections: Option<async_channel::Receiver<TurnCorrection>>,
     pub clarify: bool,
     pub channel_tools: bool,
@@ -266,11 +269,17 @@ impl Session {
     /// launches) to a new workspace root. History, memory and checkpoint
     /// stores are unaffected, so an idle session keeps its conversation.
     pub fn set_workspace_root(&mut self, workspace: &Path) -> Result<()> {
-        self.tools.set_workspace_root(workspace)?;
+        self.adopt_workspace(&tools::Context::new(workspace)?);
+        Ok(())
+    }
+
+    /// Publish a pre-opened workspace to this session without another fallible
+    /// filesystem lookup. The gateway can switch a chat and its members together.
+    pub fn adopt_workspace(&mut self, opened: &tools::Context) {
+        self.tools.adopt_workspace(opened);
         if let Some(registry) = self.processes.as_mut() {
             registry.set_cwd(self.tools.workspace_root());
         }
-        Ok(())
     }
     fn delegates(&self) -> bool {
         self.input == SessionInput::Native
@@ -767,7 +776,8 @@ impl Session {
             SessionInput::TextOnly if controls.restricted => "restricted",
             SessionInput::TextOnly => "text",
         };
-        let snapshot_key = prompt_snapshot::scope(&self.directory, &self.profile_root, scope);
+        let surface = connector::snapshot_surface(scope, &controls.client_mcp);
+        let snapshot_key = prompt_snapshot::scope(&self.directory, &self.profile_root, surface);
         let channel_attachments = channel_policy.and_then(|policy| policy.attachments.as_ref());
         let attachment_tool = allow_tools && channel_attachments.is_some()
             && self.settings.tool_enabled(channel_attachments::TOOL);
@@ -823,7 +833,7 @@ impl Session {
         };
         let mut memory_results = Vec::new();
         let mut python_results = Vec::new();
-        let mut mcp = Vec::new();
+        let mut mcp = connector::client_servers(&controls.client_mcp, &self.profile_root, native_contributions, allow_tools).await?;
         if allow_tools && self.settings.connect_profile_mcp() {
             match connector::connect_all(&self.profile_root).await {
                 Ok((connected, failed)) => {
@@ -1221,15 +1231,20 @@ impl Session {
                         _ => {}
                     }
                 }
-                match reply {
-                    Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
-                        // The window is smaller than it was thought to be. Fit this request and send it again.
+                if !streamed && !retried {
+                    if let Err(error) = &reply && context::is_overflow(error) {
+                        retried = true;
+                        // The window is smaller than it was thought to be, or the body is larger
+                        // in bytes than the provider takes. Fit this request and send it again.
                         hosted_effects::check()?;
-                        let budget = context::note_overflow(&provider, request_size);
+                        let budget = context::overflow_budget(&provider, request_size, error);
                         self.fit_model_messages(
                             index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(), events, controls.restricted,
                         ).await?;
+                        continue;
                     }
+                }
+                match reply {
                     Err(error) if !streamed && provider::can_fallback(&error) => {
                         fallbacks.set_tools(!advertised.is_empty());
                         fallbacks.set_images(messages_have_images(&messages));
@@ -1823,30 +1838,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     Ok((true, value))
 }
 
-/// Combine bounded workspace discovery, the existing catalog, and profile-owned
-/// managed skills at the one service boundary used by every engine caller.
-fn merge_skills(profile: &Path, name: &str, args: &Value, local: Result<Value>) -> Result<Value> {
-    if name == "skill_view" && args["name"].as_str().is_some_and(|id| id.starts_with("managed:")) {
-        return managed_skill_tool::read(profile, args);
-    }
-    let value = match skill_catalog::merge(profile, name, args, local) {
-        // Models often name an approved skill without its `managed:` prefix.
-        Err(error) if name == "skill_view" && error.is::<tools::WorkspaceSkillNotFound>() => {
-            return managed_skill_tool::read_by_name(profile, args).unwrap_or(Err(error));
-        }
-        value => value?,
-    };
-    let mut value = managed_skill_tool::merge(profile, name, args, value)?;
-    if name == "skills_list" && let Some(rows) = value["skills"].as_array_mut() {
-        let limit = managed_skills::description_limit(profile);
-        for row in rows {
-            if let Some(description) = row["description"].as_str() {
-                row["description"] = managed_skills::clip_description(description, limit).into();
-            }
-        }
-    }
-    Ok(value)
-}
+use skill_catalog::merge_skills;
 
 /// Record the original native read once the fitted, transformed page carries content.
 fn record_delivered_skill_page(

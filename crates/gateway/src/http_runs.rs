@@ -1,4 +1,5 @@
 //! Full-profile HTTP access to the owner's run authority.
+use super::run_projection::{Run, http_peer};
 use super::*;
 use axum::extract::{
     DefaultBodyLimit, FromRequestParts, Path,
@@ -6,11 +7,28 @@ use axum::extract::{
 };
 use axum::http::request::Parts;
 
+mod discovery;
+mod events;
+mod jobs;
+mod keys;
+mod public;
+
 const MAX_BODY: usize = 1024 * 1024;
 
 pub(super) fn routes() -> Router<Arc<Shared>> {
     Router::new()
+        .merge(discovery::routes())
+        .merge(public::routes())
+        .merge(jobs::routes())
         .route("/api/sessions/{session_id}/runs", post(submit))
+        .route(
+            "/api/sessions/{session_id}/runs/{admission_id}/events",
+            get(events::native),
+        )
+        .route(
+            "/api/sessions/{session_id}/runs/{admission_id}/stop",
+            post(stop),
+        )
         .route(
             "/api/sessions/{session_id}/runs/{admission_id}",
             get(snapshot),
@@ -133,10 +151,7 @@ fn check_profile(shared: &Shared, profile: Option<&str>) -> Result<(), Response>
     Ok(())
 }
 fn revoked(access: &auth::Access) -> bool {
-    access
-        .revoked
-        .as_ref()
-        .is_some_and(|token| token.is_cancelled())
+    access.inactive()
 }
 fn result(result: RpcResult, success: StatusCode, access: &auth::Access) -> Response {
     if revoked(access) {
@@ -152,7 +167,9 @@ fn result(result: RpcResult, success: StatusCode, access: &auth::Access) -> Resp
         Err(error) => {
             let reason = error.data["reason"].as_str().unwrap_or("");
             let status = match reason {
-                "owner_draining" | "shutdown" => StatusCode::SERVICE_UNAVAILABLE,
+                "owner_draining" | "shutdown" | "storage_unavailable" => {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
                 "permission_denied" | "unsupported_profile" | "forbidden" => StatusCode::FORBIDDEN,
                 "not_found" => StatusCode::NOT_FOUND,
                 "invalid_params" | "unsupported_control" => StatusCode::BAD_REQUEST,
@@ -162,7 +179,13 @@ fn result(result: RpcResult, success: StatusCode, access: &auth::Access) -> Resp
                 _ if error.code == -32603 => StatusCode::INTERNAL_SERVER_ERROR,
                 _ => StatusCode::CONFLICT,
             };
-            reply(status, json!({"error":error.value()}))
+            let mut response = reply(status, json!({"error":error.value()}));
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+            }
+            response
         }
     }
 }
@@ -216,7 +239,9 @@ async fn submit(
     }
     let mut params = serde_json::to_value(input).map_err(|_| invalid("Invalid JSON body"))?;
     params["session_id"] = json!(session_id);
-    let response = shared.submit_http(&params, access.verified_identity().cloned()).await;
+    let response = shared
+        .submit_http(&params, access.verified_identity().cloned())
+        .await;
     let status = match &response {
         Ok(receipt)
             if matches!(
@@ -300,5 +325,17 @@ async fn clarification(
             &access.effect_actor(),
         )
         .await;
+    Ok(result(response, StatusCode::OK, &access))
+}
+
+async fn stop(
+    RunAccess(access): RunAccess,
+    State(shared): State<Arc<Shared>>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    q: Result<Query<ProfileQuery>, QueryRejection>,
+) -> Result<Response, Response> {
+    check_profile(&shared, query(q)?.profile.as_deref())?;
+    let (session, admission) = route_path(path)?;
+    let response = Run { session, admission }.cancel(&shared, &access).await;
     Ok(result(response, StatusCode::OK, &access))
 }

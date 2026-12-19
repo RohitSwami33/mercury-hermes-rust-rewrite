@@ -338,6 +338,7 @@ fn a_failed_file_inspection_is_distinct_from_an_absent_file() -> Result<()> {
     assert!(metadata(invalid).is_err());
     assert!(profile_files(invalid).is_err());
     assert!(config_bytes(invalid).is_err());
+    assert!(check_root(&ordinary).is_err());
     assert!(profile_files(&ordinary).is_err());
     assert!(config_bytes(&ordinary).is_err());
     assert!(config_bytes(dir.path())?.is_none());

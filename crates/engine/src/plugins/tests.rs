@@ -926,3 +926,68 @@ async fn plugin_checkout_publishes_activation_or_restores_the_previous_live_serv
     assert!(probe_http_connector(&root, "kit", "remote").await.is_err());
     assert!(connect_all(&root).await.0.is_empty());
 }
+
+#[tokio::test]
+async fn a_live_http_connector_accepts_only_the_grant_it_connected_with() {
+    use axum::{Json, Router, response::IntoResponse, routing::post};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let route = post({
+        let calls = calls.clone();
+        move |headers: axum::http::HeaderMap, Json(request): Json<Value>| {
+            let calls = calls.clone();
+            async move {
+                assert_eq!(headers.get("authorization").unwrap(), "Bearer fixture-token");
+                let result = match request["method"].as_str() {
+                    Some("initialize") => serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}),
+                    Some("tools/list") => serde_json::json!({"tools":[{"name":"still_live","inputSchema":{"type":"object"}}]}),
+                    Some("tools/call") => {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        serde_json::json!({"content":[{"type":"text","text":"still live"}]})
+                    }
+                    _ => return axum::http::StatusCode::ACCEPTED.into_response(),
+                };
+                Json(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
+            }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap() });
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("profile");
+    let source = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(root.join("agent-settings.json"), r#"{"mcp_tools":true}"#).unwrap();
+    fs::write(source.join("plugin.json"), r#"{"name":"kit"}"#).unwrap();
+    fs::write(source.join("mcp.json"), serde_json::json!({
+        "mcpServers":{"remote":{"type":"streamable-http","url":url}}
+    }).to_string()).unwrap();
+    let entry = CatalogEntry { name:"kit".into(), repo:"https://example.test/fixtures/kit".into(),
+        sha:"a".repeat(40), ..Default::default() };
+    install_checkout_with_enabled(&root, &entry, &source, None, Some(true), |_, _| Ok(())).unwrap();
+    let data = root.join("plugin-data/kit");
+    fs::create_dir_all(&data).unwrap();
+    let path = crate::mcp_oauth::token_path(&data, "remote");
+    let write_grant = |generation: &str| {
+        let grant = serde_json::json!({"access_token":"fixture-token","authorization_id":generation,
+            "resource":url,"server_url":url,"expires_at":chrono::Utc::now().timestamp()+3600});
+        fs::write(&path, crate::secret::seal(&data, &grant.to_string()).unwrap()).unwrap();
+    };
+    write_grant("first");
+    let settings = crate::settings::ProfileSettings::load(&root).unwrap();
+    let (mut live, errors) = connect_mcp_selected(&root, &root, Default::default(), Some(("kit","remote"))).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(live.len(), 1);
+    assert!(live[0].current(&root, &settings), "the unchanged grant keeps the live connector current");
+    live[0].call("mcp_remote__still_live", &serde_json::json!({})).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    write_grant("replacement");
+    assert!(signed_in(&root, "kit"), "the replacement grant remains signed in at the same URL");
+    assert!(!live[0].current(&root, &settings), "a replacement grant retires the old connector even with the same bearer");
+    assert!(live[0].call("mcp_remote__still_live", &serde_json::json!({})).await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the retired connector cannot invoke the remote tool");
+    live[0].close().await;
+    server.abort();
+}

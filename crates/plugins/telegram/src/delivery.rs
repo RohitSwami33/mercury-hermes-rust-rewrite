@@ -175,8 +175,24 @@ fn voice_for(ingress: &Ingress, intent: &DeliveryIntent) -> Result<bool, Gateway
 /// Split on Unicode boundaries and keep code fenced in independently rendered messages.
 fn split(text: &str) -> Vec<String> {
     let mut pieces = Pieces::default();
-    for line in text.split_inclusive('\n') {
-        pieces.add_line(line);
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        if pieces.fence.is_none()
+            && let Some(table) =
+                mercury_gateway_core::messaging::tables::take(line, &mut lines, MAX_TEXT)
+        {
+            // More than MAX_PARTS nonempty blocks will reject the whole plan.
+            for (index, block) in table.take(MAX_PARTS + 1).enumerate() {
+                if !pieces.part.is_empty()
+                    && (index != 0 || pieces.size + block.encode_utf16().count() > MAX_TEXT)
+                {
+                    pieces.break_piece();
+                }
+                pieces.add_text(&block);
+            }
+        } else {
+            pieces.add_line(line);
+        }
     }
     pieces.finish()
 }
@@ -991,6 +1007,19 @@ mod tests {
         let adapter = crate::settings::configure(std::path::Path::new(""), json!({"bot_id":42})).unwrap().factory;
         let declared = adapter.descriptor().capabilities.prompt_text;
         assert_eq!((declared.limit, declared.escaped), (4_000, false));
+    }
+
+    #[test]
+    fn table_segments_preserve_cells_and_retry_identity() {
+        mercury_gateway_core::messaging::test_support::check_table_delivery(
+            MAX_TEXT,
+            Room {
+                kind: RoomKind::Group,
+                chat: "-301".into(),
+                thread: Some("thread:302".into()),
+            },
+            prepare,
+        );
     }
 
     #[test]
