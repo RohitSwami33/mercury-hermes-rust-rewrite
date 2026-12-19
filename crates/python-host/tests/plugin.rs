@@ -80,6 +80,14 @@ impl Host {
         reply
     }
 
+    fn expand(&mut self, key: &str, target: &str) -> Value {
+        self.request("hermes/context.reference", json!({"key":key,"target":target}))
+    }
+
+    fn command(&mut self, name: &str) -> Value {
+        self.request("hermes/command", json!({"name":name}))
+    }
+
     fn expect_exit(&mut self) {
         drop(self.child.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -430,6 +438,72 @@ fn fixture_command(dir: &tempfile::TempDir, plugin: &Path) -> Command {
 }
 
 #[test]
+fn legacy_helpers_load_and_run_through_the_registration_contract() {
+    let (_fixture, mut host) = launch_plugin(r#"
+from agent.context_references import ContextCompletionItem, ContextReferenceProvider
+from agent.memory_provider import is_trivial_prompt
+from tools.registry import tool_result, tool_error
+
+class Notes(ContextReferenceProvider):
+    prefix = "notes"
+    async def autocomplete(self, query, *, limit=10):
+        return [ContextCompletionItem(query, meta="saved")][:limit]
+    async def expand(self, target):
+        item, = await self.autocomplete(target)
+        return item.display + " " + item.meta
+
+def check(args):
+    if "error" in args:
+        return tool_error(args["error"], retry=False)
+    if "payload" in args:
+        return tool_result(args["payload"])
+    return tool_result(skip=[is_trivial_prompt(text) for text in args["prompts"]])
+
+def register(ctx):
+    ctx.register_context_reference(Notes())
+    ctx.register_tool("check", "legacy", {"name":"check", "parameters":{"type":"object"}}, check)
+"#, false);
+    let init = host.request("initialize", json!({}));
+    assert!(init["result"].is_object(), "{init}");
+    let expanded = host.expand("notes", "résumé");
+    assert_eq!(expanded["result"], "résumé saved");
+    let mut call = |args: Value| {
+        let reply = host.request("tools/call", json!({"name":"check","arguments":args}));
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str::<Value>(text).unwrap()
+    };
+    let prompts = json!([null, "  ", " /help more", "Thanks :)", "GO AHEAD…", "k8s", "no delay", "hi there"]);
+    assert_eq!(call(json!({"prompts":prompts})), json!({"skip":[true,true,true,true,true,false,false,false]}));
+    assert_eq!(call(json!({"payload":{"text":"Café"}})), json!({"text":"Café"}));
+    assert_eq!(call(json!({"payload":{}})), json!({}));
+    let boundary = "λ".repeat(2048);
+    assert_eq!(call(json!({"error":boundary})), json!({"error":boundary,"retry":false}));
+    assert_eq!(call(json!({"error":format!("{boundary}x")})),
+        json!({"error":format!("{boundary}… [truncated]"),"retry":false}));
+    host.expect_exit();
+}
+
+#[test]
+fn legacy_helpers_preserve_a_plugins_own_tools_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("fixture");
+    let packages = dir.path().join("packages");
+    std::fs::create_dir(&plugin).unwrap();
+    std::fs::create_dir_all(packages.join("tools")).unwrap();
+    std::fs::write(packages.join("tools/__init__.py"), "source = 'installed'").unwrap();
+    std::fs::write(plugin.join("__init__.py"), r#"
+from tools import source
+def register(ctx):
+    ctx.register_command("where", lambda raw: source)
+"#).unwrap();
+    let mut cmd = fixture_command(&dir, &plugin);
+    cmd.arg(packages);
+    let mut host = Host::spawn(cmd);
+    assert_eq!(host.command("where")["result"], "installed");
+    host.expect_exit();
+}
+
+#[test]
 fn plugin_contributions_have_typed_registration_and_owned_disposal() {
     let (_fixture, mut host) = launch_plugin(r#"
 class Memory:
@@ -468,8 +542,8 @@ def register(ctx):
     ]));
     let context = json!({"session_id":"chat-1234"});
     assert_eq!(host.request("hermes/prompt.section", json!({"key":"purpose","context":context}))["result"], "chat-1");
-    assert_eq!(host.request("hermes/context.reference", json!({"key":"docs","target":"guide"}))["result"], "fixture for guide");
-    assert_eq!(host.request("hermes/command", json!({"name":"dispose"}))["result"], "disposed");
+    assert_eq!(host.expand("docs", "guide")["result"], "fixture for guide");
+    assert_eq!(host.command("dispose")["result"], "disposed");
     assert!(host.request("hermes/context.reference", json!({"key":"docs","target":"guide"}))["error"].is_object());
     assert!(host.request("hermes/prompt.section", json!({"key":"purpose","context":context}))["error"].is_object());
     let after = host.request("hermes/describe", json!({}));

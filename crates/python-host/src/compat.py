@@ -593,6 +593,65 @@ def _module(name, **exports):
         setattr(sys.modules[parent], child, module)
 
 
+def _install_legacy_helpers():
+    """Temporary imports for existing plugins. Remove together when they use the SDK."""
+    from importlib.util import find_spec
+
+    def tool_result(data=None, **kwargs):
+        payload = kwargs if data is None else data
+        return json.dumps(payload, ensure_ascii=False)
+
+    def tool_error(message, **extra):
+        text = str(message)
+        limit = 2048
+        if len(text) > limit:
+            text = text[:limit] + "… [truncated]"
+        return tool_result({**extra, "error": text})
+
+    # An unrelated tools package in a plugin's dependencies must keep its imports.
+    if "tools" not in sys.modules and find_spec("tools") is None:
+        _module("tools", __path__=[])
+        _module("tools.registry", tool_result=tool_result, tool_error=tool_error)
+
+    greeting = re.compile(
+        r"(?:hi|hey|hello|yo|sup|yes|yep|yeah|y|no|nope|n|nah|ok|okay|k|sure|"
+        r"thanks|thank you|got it|cool|great|nice|lgtm|continue|go ahead|do it|"
+        r"proceed|next|done)[\s!?.:;,\"'~‘’“”—–…()\[\]{}<>*&^%$#@+=`]*",
+        re.IGNORECASE,
+    )
+
+    def is_trivial_prompt(text):
+        prompt = (text or "").strip()
+        return not prompt or prompt.startswith("/") or greeting.fullmatch(prompt) is not None
+
+    sys.modules["agent.memory_provider"].is_trivial_prompt = is_trivial_prompt
+
+    @dataclass
+    class ContextCompletionItem:
+        text: str
+        display: str = ""
+        meta: str = ""
+
+        def __post_init__(self):
+            if not self.display:
+                self.display = self.text
+
+    class ContextReferenceProvider(ABC):
+        prefix = ""
+        description = ""
+
+        @abstractmethod
+        async def autocomplete(self, query, *, limit=10):
+            """Return completion items for this prefix."""
+
+        @abstractmethod
+        async def expand(self, target):
+            """Return the prompt expansion or None."""
+
+    _module("agent.context_references", ContextReferenceProvider=ContextReferenceProvider,
+            ContextCompletionItem=ContextCompletionItem)
+
+
 def install(home):
     """Install the supported stock imports before executing the plugin package."""
     global _HOME, _PROFILE
@@ -636,3 +695,4 @@ def install(home):
     _module("plugins", __path__=[])
     _module("plugins.plugin_storage", plugin_data_dir=plugin_data_dir, plugin_db=plugin_db)
     _module("utils", atomic_json_write=atomic_json_write)
+    _install_legacy_helpers()
