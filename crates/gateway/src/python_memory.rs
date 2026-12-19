@@ -301,11 +301,11 @@ impl Shared {
                 "Choose an installed Python memory provider",
             ));
         }
-        let root = self.library.root().to_owned();
+        let profile = self.library.clone();
         let value = serde_json::to_value(&choice).map_err(RpcError::internal)?;
         tokio::task::spawn_blocking(move || {
             ProfileSettings::update(
-                &root,
+                &profile,
                 &serde_json::Map::from_iter([("memory_provider".into(), value)]),
             )
         })

@@ -88,6 +88,10 @@ impl Driver {
                 threads: true,
                 attachments: true,
                 interactive_prompts: true,
+                prompt_text: PromptText {
+                    limit: 4_000,
+                    escaped: false,
+                },
                 ..Capabilities::TEXT
             },
         };
@@ -2336,7 +2340,7 @@ async fn scheduler_recovers_only_committed_routine_results_after_handoff() {
         store.begin(&claim, now).unwrap();
         let run_session = gateway.shared.session(&run_chat.id).await.unwrap();
         let submission = format!("cron:{}", claim.run.id);
-        gateway.shared.submit_background(run_session.clone(), prompt.into(), submission.clone(), true, None)
+        gateway.shared.submit_background(run_session.clone(), prompt.into(), submission.clone(), true, None, None)
             .await.unwrap();
         timeout(LIMIT, async {
             loop {
@@ -2685,7 +2689,7 @@ async fn restart_publishes_a_completed_webhook_outside_the_display_log() {
     let session = gateway.shared.session(&summary.id).await.unwrap();
     library.record_delivery_checked(&hook.name,&hook.secret,Delivery {id:Some("first".into()),status:"received".into(),..Default::default()},Some(summary.id)).unwrap();
     let id = "webhook:recover:first";
-    gateway.shared.submit_background(session.clone(), "durable reply".into(), id.into(), true, None).await.unwrap();
+    gateway.shared.submit_background(session.clone(), "durable reply".into(), id.into(), true, None, None).await.unwrap();
     timeout(LIMIT, async {
         while !gateway.shared.submission_receipt(&session,id).is_some_and(|r| r["status"]=="terminal") {
             sleep(Duration::from_millis(20)).await;

@@ -261,7 +261,6 @@ async fn plugin_inventory_reports_revocation_and_keeps_the_saved_enablement() {
     assert_eq!(row["provenance"]["state"], "revoked");
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn deleting_a_bot_releases_its_embedded_python_file_lock() {
     use super::client::{ClientOptions, GatewayClient};
@@ -311,6 +310,8 @@ def register(ctx):
     assert!(statuses[0].issue.is_none(), "{:?}", statuses[0].issue);
     let held = home.join("plugin-data/hold-file/held.txt");
     assert!(held.is_file());
+    // Unix permits unlinking an open file. Only Windows can assert the sharing violation.
+    #[cfg(windows)]
     assert!(fs::remove_file(&held).is_err(), "the plugin must hold the file open");
 
     let client = GatewayClient::new(ClientOptions::default());

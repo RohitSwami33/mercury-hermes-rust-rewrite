@@ -20,7 +20,7 @@ pub(super) enum Source {
     Environment,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct ProviderState {
     pub config: Config,
     /// The native route saved for the active Go endpoint, if one was chosen.
@@ -34,11 +34,11 @@ fn store(root: &Path) -> Result<EndpointStore> {
 
 /// The saved provider for this profile, if one was configured.
 pub(super) fn load(root: &Path) -> Result<Option<(Config, NativeRoute)>> {
-    let store = store(root)?;
-    let Some(profile) = store.list()?.into_iter().find(|endpoint| endpoint.id == ACTIVE) else {
+    let snapshot = store(root)?.snapshot()?;
+    let Some(profile) = snapshot.profiles().into_iter().find(|endpoint| endpoint.id == ACTIVE) else {
         return Ok(None);
     };
-    Ok(Some((store.config(ACTIVE)?, profile.native.unwrap_or_default())))
+    Ok(Some((snapshot.config(ACTIVE)?, profile.native.unwrap_or_default())))
 }
 
 /// The provider a fresh gateway boots with: the saved active record when
@@ -53,7 +53,13 @@ pub(super) fn load(root: &Path) -> Result<Option<(Config, NativeRoute)>> {
 pub(super) fn boot_provider(root: &Path, fallback: Config) -> Result<(Config, NativeRoute, Source)> {
     Ok(match load(root)? {
         Some((config, route)) => (config, route, Source::Profile),
-        None => (fallback, NativeRoute::default(), Source::Environment),
+        None => {
+            // Imported module settings carry their origin alongside the key.
+            // A second profile read here could observe a different selection.
+            let imported = fallback.cliproxyapi.as_ref().and_then(|options| options.imported.as_ref());
+            let source = if imported.is_some() { Source::Profile } else { Source::Environment };
+            (fallback, NativeRoute::default(), source)
+        }
     })
 }
 
@@ -274,12 +280,7 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
     }
 
     let vault = store(shared.library.root()).map_err(invalid)?;
-    vault
-        .save(Some(ACTIVE), ACTIVE_NAME, &config)
-        .map_err(invalid)?;
-    vault
-        .set_route(ACTIVE, (!route.is_empty()).then_some(&route))
-        .map_err(invalid)?;
+    vault.save_with_route(ACTIVE, ACTIVE_NAME, &config, &route).map_err(invalid)?;
     let (old, _, catalog_changed) = shared.replace_provider(config.clone(), route.clone(), Source::Profile);
     for session in sessions.values() {
         // Match the lock order used by info(): settings, config, view.

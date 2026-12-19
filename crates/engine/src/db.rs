@@ -116,6 +116,16 @@ CREATE TABLE skill_revision_files (
 );
 ";
 
+/// The digest recorded with each of those copies, checked before a rollback reads one back.
+const SKILL_INTEGRITY_SCHEMA: &str = "
+CREATE TABLE skill_revision_integrity (
+    name TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    PRIMARY KEY (name, revision)
+);
+";
+
 /// The profile a chat directory belongs to, and the chat's name in that profile's database.
 pub(crate) fn place(directory: &Path) -> (PathBuf, String) {
     if let (Some(parent), Some(name)) = (directory.parent(), directory.file_name())
@@ -169,6 +179,8 @@ pub fn open_existing(root: &Path) -> Result<Option<Connection>> {
         .context("Could not set up managed skill history")?;
     ensure_extension(&mut db, "skill_revision_files", SKILL_FILES_SCHEMA)
         .context("Could not set up managed skill history")?;
+    ensure_extension(&mut db, "skill_revision_integrity", SKILL_INTEGRITY_SCHEMA)
+        .context("Could not set up managed skill history")?;
     Ok(Some(db))
 }
 
@@ -189,6 +201,8 @@ pub fn open(root: &Path) -> Result<Connection> {
     ensure_extension(&mut db, "skill_proposal_sources", SKILL_SCHEMA)
         .context("Could not set up managed skill history")?;
     ensure_extension(&mut db, "skill_revision_files", SKILL_FILES_SCHEMA)
+        .context("Could not set up managed skill history")?;
+    ensure_extension(&mut db, "skill_revision_integrity", SKILL_INTEGRITY_SCHEMA)
         .context("Could not set up managed skill history")?;
     Ok(db)
 }

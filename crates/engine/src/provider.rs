@@ -31,9 +31,11 @@ const MAX_STREAM_BYTES: usize = 16 * 1_048_576;
 const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
 
+mod audio;
 mod checkpoints;
 pub(crate) use checkpoints::RefitRequired;
 mod inference;
+mod dialing;
 pub(crate) use responses_reasoning::clear_replay;
 mod responses_reasoning;
 
@@ -1317,7 +1319,7 @@ fn transient(message: &'static str) -> anyhow::Error {
     ProviderFailure::new(FailureKind::Transient, message).into()
 }
 
-fn digest(fields: &[&str]) -> [u8; 32] {
+pub(crate) fn digest(fields: &[&str]) -> [u8; 32] {
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     for field in fields {
         digest.update(&(field.len() as u64).to_le_bytes());
@@ -1729,7 +1731,7 @@ impl Provider {
         let builder = if config.kind == ProviderKind::CliProxyApi {
             cliproxyapi::direct_client(builder, &config.base_url, &endpoint)?
         } else {
-            builder
+            dialing::apply(builder, &endpoint)
         };
         let client = builder.build().map_err(|error| {
             if let Some(path) = ca_bundle.as_deref() {
@@ -2002,6 +2004,11 @@ impl Provider {
             let protected = self.failed_credentials();
             let keys = protected.iter().map(String::as_str).collect::<Vec<_>>();
             crate::privacy::redact_known_credentials(&mut messages, &keys);
+        }
+        if messages.iter().any(crate::attachment::has_audio)
+            && let Some(reason) = self.audio_refusal().await
+        {
+            crate::attachment::omit_audio(&mut messages, reason);
         }
         let mut body = self.stream_body(&messages, tools)?;
         self.apply_generation_options(&mut body)?;
@@ -2541,7 +2548,7 @@ impl Provider {
         );
         let mut compact = checkpoints::Attempt::prepare(self, body, replay);
         if matches!(format, RequestFormat::Stream { checkpoint_required: true, .. })
-            && !compact.as_ref().is_some_and(|attempt| attempt.replayed)
+            && !compact.as_ref().is_some_and(checkpoints::Attempt::required)
         {
             return Err(RefitRequired::Unavailable.into());
         }
@@ -2710,6 +2717,7 @@ impl Provider {
         let mut responses = ResponsesStream {
             keep_items,
             aliases: self.aliases_reserved_tools(),
+            sealing: self.compaction.triggers(),
             ..ResponsesStream::default()
         };
         let mut committed = false;
@@ -2834,6 +2842,11 @@ fn responses_body_aliased(
                     Value::Array(parts) => parts.iter().filter_map(|part| match part["type"].as_str() {
                         Some("text") => Some(json!({"type":"input_text","text":part["text"]})),
                         Some("image_url") => Some(json!({"type":"input_image","image_url":part["image_url"]["url"]})),
+                        Some("input_audio") => {
+                            let media = if part["input_audio"]["format"] == "wav" { "audio/wav" } else { "audio/mpeg" };
+                            let data = part["input_audio"]["data"].as_str().unwrap_or_default();
+                            Some(json!({"type":"input_audio","audio_url":format!("data:{media};base64,{data}")}))
+                        }
                         _ => None,
                     }).collect(),
                     _ => vec![],
@@ -2882,6 +2895,8 @@ struct ResponsesStream {
     reasoning_summary: String,
     keep_items: bool,
     aliases: bool,
+    /// The request asked only for a checkpoint, so no answer is expected.
+    sealing: bool,
     items: Vec<Value>,
     // Track each output item independently when one arrives as deltas and another as a whole item.
     shown: BTreeMap<(u64, usize), usize>,
@@ -3020,7 +3035,7 @@ impl ResponsesStream {
         }
         // The same contract as the other protocols: a usable answer, and well-formed calls.
         ensure!(
-            !self.calls.is_empty() || self.content_bytes > 0,
+            self.sealing || !self.calls.is_empty() || self.content_bytes > 0,
             "Provider completed without returning a usable answer"
         );
         valid_calls(self.calls)
