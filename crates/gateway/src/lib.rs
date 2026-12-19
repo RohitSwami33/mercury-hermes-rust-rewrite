@@ -262,6 +262,7 @@ pub struct GatewayConfig {
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
+    pub worker_plugin: Option<stock_plugins::WorkerPlugin>,
     pub optimization_plugin: Option<OptimizationPlugin>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -291,6 +292,7 @@ impl GatewayConfig {
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
             teams_plugin: None,
+            worker_plugin: None,
             optimization_plugin: None,
             messaging_audio: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -638,6 +640,7 @@ impl Gateway {
             library,
             provider,
             optimization_plugin: config.optimization_plugin,
+            worker_plugin: config.worker_plugin,
             token: config.token,
             address,
             listen: bound,
@@ -865,6 +868,7 @@ pub use mercury_engine::prompt_cache::OptimizationPlugin;
 
 struct Shared {
     optimization_plugin: Option<OptimizationPlugin>,
+    worker_plugin: Option<stock_plugins::WorkerPlugin>,
     authority_epoch: u64,
     hosted_rooms: bool,
     profile_id: String,
@@ -2081,6 +2085,18 @@ impl Shared {
         self.auth.teams.installed() || !teams::METHODS.contains(&method)
     }
 
+    async fn worker_or_profile_method(
+        self: &Arc<Self>,
+        method: &str,
+        params: &Value,
+        peer: &Peer,
+    ) -> RpcResult {
+        match self.worker_plugin.filter(|p| p.methods.contains(&method)) {
+            Some(plugin) => self.worker_plugin_method(plugin, method, params, peer).await,
+            None => self.profile_method(method, params, peer).await,
+        }
+    }
+
     async fn submit(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let scope = client_scope(Some(peer), params, params["submission_id"].as_str())?;
         self.submit_chat(params, Some(peer), peer.verified_identity.clone(), scope).await
@@ -2157,6 +2173,7 @@ impl Shared {
                     .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
                     .map(str::to_owned)
                     .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
+                    .chain(self.worker_methods(peer).iter().copied().map(str::to_owned))
                     .filter(|method| peer.advertises(method)).filter(|method| self.allows_method(peer, method)).collect();
                 Ok(json!({"implementation":"mercury","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
                     "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
@@ -2596,7 +2613,7 @@ impl Shared {
             "session.account_usage" => self.account_usage(params).await,
             _ => {
                 let Some((adapter, operation)) = self.messaging.stock_method(method) else {
-                    return self.profile_method(method, params, peer).await;
+                    return Box::pin(self.worker_or_profile_method(method, params, peer)).await;
                 };
                 if operation == "list" {
                     let connections = self.messaging.stock_connections(adapter).await.map_err(RpcError::internal)?;

@@ -601,6 +601,30 @@ Mercury keeps the readable transcript and tool outputs. A later request can resu
 
 An attached private client's `session.compress` asks the same subscription to seal an idle conversation at once. The request repeats the conversation's pinned instructions and tools, carries the conversation through its newest finished reply and ends in one `compaction_trigger`. Work the model has not answered (tool results without a reply, or a message alone) stays out of the request and is sent again after the checkpoint on the next turn. Mercury accepts only a completed response that carries a checkpoint the conversation does not already hold, attaches it to that finished reply and keeps every readable turn, so the reply reports `checkpoint: true` and no summary replaces earlier messages. The request is bound to the signed-in grant: if renewal returns another account, or the route no longer qualifies, nothing is sent. A conversation with no finished reply, a refusal, an unfinished or repeated response, a timeout and every other route fall back to the local summary with `checkpoint: false`. Tool calls in the response are never run.
 
+## Kanban workers
+
+Enable the bundled queue for one profile by creating an empty regular file at `plugin-data/kanban/enabled` under that profile's data directory. Use a private owner connection to the running gateway. Desktop can stay closed. Removing the marker hides the methods and stops new board operations. Already admitted turns keep their native receipts. The plugin opens `plugin-data/kanban/boards.sqlite3` on demand.
+
+The following requests illustrate one board. Each line gives an RPC method and its parameters.
+
+```text
+kanban.board.create {"board":"docs","lanes":{"draft":1,"review":2}}
+kanban.card.create {"board":"docs","task_id":"intro","lane":"draft","title":"Write an introduction","attachments":{"notes.txt":"For new users"}}
+kanban.card.create {"board":"docs","task_id":"proof","lane":"review","title":"Review the introduction","dependencies":["intro"]}
+kanban.claim {"board":"docs","lane":"draft","worker":"writer","request_id":"pick-1"}
+```
+
+- Pass the returned `claim` object's `task_id`, `run_id` and `claim_lock` together with `board` to `kanban.run` or `kanban.cancel`. If the reply was lost, repeat the same claim request. Keep its lock private. An empty lane or one at capacity returns a null claim.
+- Use `kanban.list {"board":"docs"}` to reconcile outstanding receipts and read cards and the last 512 changes. Claiming also refreshes receipts. Once a session is bound, repeating a run only reads its native receipt. An uncertain outcome keeps the lane occupied. Check that session before taking further action.
+- To retry a failed, cancelled or misconfigured card, send `kanban.retry` with the board, task ID and run ID. You can supply a corrected `model` or `provider`. Claim the card again with a fresh request ID. A definitive terminal gateway `error` marks the card failed and releases its lane. A receipt with `result.unknown_execution` keeps the lane occupied for reconciliation. A temporary profile read error keeps the original claim available for `kanban.run`.
+- Supply a card's optional `provider` as `endpoint:<saved-id>` to select a saved endpoint. The optional `model` overrides its default. Leave both out to use the owning profile's turn settings. Text attachments are included in the prompt. The maximum combined prompt is 64 KiB. A board holds up to 256 cards and 4,096 issued claims, subject to its storage limit.
+
+### Optional pull request checks
+
+To hold dependent cards until a public GitHub check passes, include a requirement such as `"check":{"owner":"acme","repo":"example","pull":7,"context":"build","app_id":17}` when creating a card. After its worker completes, send `kanban.verify` with `board`, `task_id` and `run_id`. Only this explicit request contacts GitHub. The bundled `kanban-github` feature reads public data without credentials.
+
+Verification reads the [pull request head](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) around the [check runs](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) and [combined status](https://docs.github.com/en/rest/commits/statuses#get-the-combined-status-for-a-specific-reference). A legacy status can satisfy an unpinned requirement. With an App ID, a matching check run must show that App and the current head. A legacy status remains visible as unattributed. The card stays in `awaiting_check` if the integration is unavailable, the head changes, or a response exceeds one 100-item page. Retry verification after resolving the reported problem.
+
 ## Native slash commands
 
 Use `commands.catalog` to discover commands, aliases and argument hints for the current connection. `command.complete` accepts a `prefix` such as `"/cron "`. `command.resolve` accepts an exact `name` and returns its canonical name and metadata. All three accept an optional `session_id` to filter commands by the socket’s current attachment and session source.
