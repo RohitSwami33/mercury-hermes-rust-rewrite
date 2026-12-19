@@ -241,20 +241,21 @@ fn only_a_successful_restore_invalidates_an_existing_measurement() {
         }),
         ..Default::default()
     };
+    let request = backup.start(&lib, "Importing backup…").unwrap();
     let _ = backup.update(
-        Action::Imported(Err("Read error".into())),
+        Action::Imported(request, Err("Read error".into())),
         Some(lib.clone()),
         false,
     );
     assert!(!backup.busy);
     assert_eq!(backup.error.as_deref(), Some("Read error"));
     assert!(matches!(backup.storage, State::Ready(_)));
-    backup.begin("Importing backup…");
+    let request = backup.start(&lib, "Importing backup…").unwrap();
     let restored = mercury_library::NativeRestoreReport {
         sessions: 2,
         recovery_directory: tmp.path().join("recovery"),
     };
-    let _ = backup.update(Action::Imported(Ok(restored)), Some(lib), false);
+    let _ = backup.update(Action::Imported(request, Ok(restored)), Some(lib), false);
     assert!(!backup.busy && backup.error.is_none());
     assert!(backup.result.unwrap().contains("Imported 2 conversations"));
     assert!(matches!(backup.storage, State::Idle));

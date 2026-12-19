@@ -133,6 +133,7 @@ fn external(row: &Value) -> Metadata {
         max_output_tokens: number(&row["limit"]["output"]),
         supports_vision: modality(input, "image"),
         supports_pdf: modality(input, "pdf"),
+        supports_audio: modality(input, "audio"),
         supports_structured_output: row["structured_output"].as_bool(),
         supports_tools: row["tool_call"].as_bool(),
         supports_reasoning: row["reasoning"].as_bool(),
@@ -148,6 +149,7 @@ fn model_override(row: &Value) -> Metadata {
         max_output_tokens: number(&row["max_output_tokens"]),
         supports_vision: row["supports_vision"].as_bool(),
         supports_pdf: row["supports_pdf"].as_bool(),
+        supports_audio: row["supports_audio"].as_bool(),
         supports_structured_output: row["supports_structured_output"].as_bool(),
         supports_tools: row["supports_tools"].as_bool(),
         supports_reasoning: row["supports_reasoning"].as_bool().or_else(|| {

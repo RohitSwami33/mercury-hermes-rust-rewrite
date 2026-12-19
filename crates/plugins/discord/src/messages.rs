@@ -1,8 +1,8 @@
 use crate::messaging::{
     Advance, ConnectionFailure, DeferredInput, DeliveryResult, Disposition, EffectReceipt,
     GatewayError, Handoff, HandoffItem, InboundBody, InboundEvent, MediaSource, Message,
-    Preparation, PreparationPurpose, QuoteHydration, QuoteLookup, QuoteReference, ReceiptKind,
-    RoomKind, ScrollbackQuote, ScrollbackReference,
+    Preparation, PreparationPurpose, QuoteAuthor, QuoteHydration, QuoteLookup, QuoteReference,
+    ReceiptKind, RoomKind, ScrollbackQuote, ScrollbackReference,
     prepared_threads::ThreadPreparation,
     quotes::{MAX_SCROLLBACK_BYTES, MAX_SCROLLBACK_MESSAGE_BYTES},
     runtime::{blocking, db, now},
@@ -451,15 +451,15 @@ async fn hydrate(
                 };
                 let quote = if let Some(count) = manifest.scrollback {
                     let (messages, quote) = tokio::join!(
-                        read_scrollback(client, &manifest.channel, &requested.message_id, count),
-                        read_scrollback_quote(client, &manifest.channel, manifest.quote.clone()),
+                        read_scrollback(client, bot, &manifest.channel, &requested.message_id, count),
+                        read_scrollback_quote(client, bot, &manifest.channel, manifest.quote.clone()),
                     );
                     QuoteLookup::Scrollback {
                         messages,
                         quote: quote?,
                     }
                 } else {
-                    get_quote(client, &manifest.channel, requested).await?
+                    get_quote(client, bot, &manifest.channel, requested).await?
                 };
                 Ok(QuoteHydration {
                     message,
@@ -511,8 +511,11 @@ async fn media_body(
     .await
 }
 
+/// Messages before `before`, oldest first. The bot's own messages are marked
+/// verified; the gateway checks every other author.
 async fn read_scrollback(
     client: &DiscordClient,
+    bot: &str,
     channel: &str,
     before: &str,
     count: u8,
@@ -578,6 +581,7 @@ async fn read_scrollback(
             message_id: id.to_owned(),
             author_id: author.to_owned(),
             text: text.to_owned(),
+            verified: author == bot,
         });
     }
     messages.reverse();
@@ -586,14 +590,17 @@ async fn read_scrollback(
 
 async fn read_scrollback_quote(
     client: &DiscordClient,
+    bot: &str,
     channel: &str,
     quote: Option<QuoteReference>,
 ) -> Result<Option<ScrollbackQuote>, GatewayError> {
     let Some(reference) = quote else {
         return Ok(None);
     };
-    match get_quote(client, channel, reference).await? {
-        QuoteLookup::Found { source, text } => Ok(Some(ScrollbackQuote { source, text })),
+    match get_quote(client, bot, channel, reference).await? {
+        QuoteLookup::Found { source, text, author } => {
+            Ok(Some(ScrollbackQuote { source, text, author }))
+        }
         QuoteLookup::Unavailable => Ok(None),
         _ => Err(GatewayError::Invalid),
     }
@@ -601,6 +608,7 @@ async fn read_scrollback_quote(
 
 async fn get_quote(
     client: &DiscordClient,
+    bot: &str,
     channel: &str,
     requested: QuoteReference,
 ) -> Result<QuoteLookup, GatewayError> {
@@ -619,9 +627,15 @@ async fn get_quote(
             if text.trim().is_empty() || text.len() > 8 * 1024 {
                 return Ok(QuoteLookup::Unavailable);
             }
+            let author = match message.get("author").and_then(|user| read_id(user, "id")) {
+                Some(author) if author == bot => QuoteAuthor::Connection,
+                Some(author) => QuoteAuthor::Sender(author.to_owned()),
+                None => QuoteAuthor::Unknown,
+            };
             Ok(QuoteLookup::Found {
                 source: requested,
                 text: text.into(),
+                author,
             })
         }
         Ok(_) | Err(RestFailure::Missing | RestFailure::Forbidden) => Ok(QuoteLookup::Unavailable),

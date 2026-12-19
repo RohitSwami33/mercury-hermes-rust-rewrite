@@ -7,8 +7,8 @@ use super::{
 use mercury_gateway_core::messaging::{
     ActorKind, Advance, Command, Control, DeliveryBody, DeliveryIntent, DeliveryPart,
     DeliveryResult, Disposition, Effect, EffectOperation, GatewayError, InboundBody, InboundEvent,
-    Ingress, InvocationOutcome, Message, ModelMenuButton, PreparationFailure, Prompt, Response,
-    RetryScope, Room, RoomKind, SendAttempt, Sender, SpokenReplyMode,
+    Ingress, InvocationOutcome, Message, ModelMenuButton, PreparationFailure, Prompt, PromptText,
+    Response, RetryScope, Room, RoomKind, SendAttempt, Sender, SpokenReplyMode,
     runtime::{blocking, db, now},
     storage, voice_codec,
 };
@@ -39,6 +39,11 @@ CREATE INDEX IF NOT EXISTS messaging_telegram_prompt_message
 ";
 
 const MAX_TEXT: usize = 4_000;
+/// A prompt's plain text is sent in one message of at most `MAX_TEXT` units.
+pub(super) const PROMPT_TEXT: PromptText = PromptText {
+    limit: MAX_TEXT,
+    escaped: false,
+};
 const MAX_PARTS: usize = 128;
 const RETIRED_PROMPT_MS: i64 = 24 * 60 * 60 * 1_000;
 const VOICE_PART: &str = "telegram-voice-";
@@ -656,8 +661,12 @@ fn prompt_options(prompt: &Prompt) -> (&str, Vec<(&str, Response)>) {
             text,
             allow_session,
             allow_persistent,
+            deny_only,
         } => {
-            let mut choices = vec![("Approve once", Response::Approve)];
+            let mut choices = Vec::new();
+            if !*deny_only {
+                choices.push(("Approve once", Response::Approve));
+            }
             if *allow_session {
                 choices.push(("Approve for this session", Response::ApproveForSession));
             }
@@ -975,6 +984,30 @@ pub(super) async fn callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deny_only_card_offers_deny_alone() {
+        let responses = |prompt: &Prompt| -> Vec<Response> {
+            prompt_options(prompt).1.into_iter().map(|(_, response)| response).collect()
+        };
+        let approval = |deny_only| Prompt::Approval {
+            text: "card".into(),
+            allow_session: false,
+            allow_persistent: false,
+            deny_only,
+        };
+        assert_eq!(responses(&approval(false)), [Response::Approve, Response::Deny]);
+        assert_eq!(responses(&approval(true)), [Response::Deny]);
+        let text = "x".repeat(PROMPT_TEXT.limit);
+        assert_eq!(bounded(&text, MAX_TEXT), text);
+    }
+
+    #[test]
+    fn the_adapter_declares_the_prompt_limit_its_delivery_keeps() {
+        let adapter = crate::settings::configure(std::path::Path::new(""), json!({"bot_id":42})).unwrap().factory;
+        let declared = adapter.descriptor().capabilities.prompt_text;
+        assert_eq!((declared.limit, declared.escaped), (4_000, false));
+    }
 
     #[test]
     fn table_segments_preserve_cells_and_retry_identity() {

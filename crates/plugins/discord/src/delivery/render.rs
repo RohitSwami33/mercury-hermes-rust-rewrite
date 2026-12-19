@@ -1,6 +1,6 @@
 use crate::messaging::{
     DeliveryBody, DeliveryIntent, DeliveryPart, Effect, EffectDependency, EffectOperation, Message,
-    PreparationFailure, Prompt, ProvisionResource, ReceiptKind, RoomKind,
+    PreparationFailure, Prompt, PromptText, ProvisionResource, ReceiptKind, RoomKind,
     MAX_ATTACHMENT_PLAN_PARTS,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -9,6 +9,12 @@ use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) const CONTENT_LIMIT: usize = 2_000;
+const APPROVAL_HEADER: &str = "Approval requested\n";
+/// Approval text fits beside its header in one message.
+pub(crate) const PROMPT_TEXT: PromptText = PromptText {
+    limit: CONTENT_LIMIT - APPROVAL_HEADER.len(),
+    escaped: false,
+};
 const MAX_PARTS: usize = 128;
 const FILES_PER_MESSAGE: usize = 5;
 const MAX_FENCE_HEADER: usize = 96;
@@ -500,8 +506,12 @@ pub(super) fn prompt_payload(action: &str, prompt: &Prompt) -> Option<(String, V
             text,
             allow_session,
             allow_persistent,
+            deny_only,
         } => {
-            let mut buttons = vec![button(action, "once", "Approve once", 1)];
+            let mut buttons = Vec::new();
+            if !*deny_only {
+                buttons.push(button(action, "once", "Approve once", 1));
+            }
             if *allow_session {
                 buttons.push(button(action, "session", "Approve for session", 2));
             }
@@ -510,7 +520,7 @@ pub(super) fn prompt_payload(action: &str, prompt: &Prompt) -> Option<(String, V
             }
             buttons.push(button(action, "deny", "Deny", 4));
             (
-                format!("Approval requested\n{}", limit(text, CONTENT_LIMIT - 19)),
+                format!("{APPROVAL_HEADER}{}", limit(text, PROMPT_TEXT.limit)),
                 buttons,
             )
         }

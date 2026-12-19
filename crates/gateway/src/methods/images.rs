@@ -11,6 +11,13 @@
 //! is local-native only; the bytes variant and detach work for any peer
 //! that may attach files to the session (members included, behind the
 //! `attach_files` publication gate `file.attach` uses).
+//!
+//! Upstream `media.attach` / `media.attach_bytes` stage an audio clip the
+//! same way, beside the images and under the same route fence, member
+//! publication and caps, and `image.detach` removes a staged clip like any
+//! other snapshot. A clip is a WAV or MP3 the engine can measure. Its bytes
+//! decide its type and length; a name, extension or data-URL wrapper that
+//! says otherwise is refused. Video is not staged here.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -59,6 +66,7 @@ fn too_large(size: usize) -> RpcError {
 // point; `Attachment::capture_bytes` enforces it again at staging.
 enum PayloadError {
     Invalid(&'static str),
+    Empty,
     TooLarge(usize),
 }
 
@@ -84,7 +92,7 @@ fn decode_base64_payload(text: &str) -> std::result::Result<Vec<u8>, PayloadErro
         .decode(&cleaned)
         .map_err(|_| PayloadError::Invalid("data is not valid base64"))?;
     if data.is_empty() {
-        return Err(PayloadError::Invalid("image is empty"));
+        return Err(PayloadError::Empty);
     }
     if data.len() > cap {
         return Err(PayloadError::TooLarge(data.len()));
@@ -116,6 +124,7 @@ fn decode_image_base64(raw: &str) -> std::result::Result<Vec<u8>, RpcError> {
     }
     decode_base64_payload(text).map_err(|error| match error {
         PayloadError::Invalid(message) => RpcError::invalid(message),
+        PayloadError::Empty => RpcError::invalid("image is empty"),
         PayloadError::TooLarge(size) => too_large(size),
     })
 }
@@ -525,6 +534,137 @@ impl Shared {
         })
     }
 
+}
+
+fn clip_extension_media(ext: &str) -> Option<&'static str> {
+    match ext {
+        ".wav" => Some("audio/wav"),
+        ".mp3" => Some("audio/mpeg"),
+        _ => None,
+    }
+}
+
+/// The wrapper's declared type and the base64 text of a payload. A bare payload declares nothing.
+fn unwrap_data_url(raw: &str) -> std::result::Result<(Option<String>, &str), RpcError> {
+    let text = raw.trim();
+    if !text.get(..5).is_some_and(|head| head.eq_ignore_ascii_case("data:")) {
+        return Ok((None, text));
+    }
+    let invalid = || RpcError::invalid("data is not valid base64");
+    let (header, encoded) = text[5..].split_once(',').ok_or_else(invalid)?;
+    let header = header.to_ascii_lowercase();
+    let declared = header.strip_suffix(";base64").ok_or_else(invalid)?;
+    let subtype = declared.strip_prefix("audio/").ok_or_else(invalid)?;
+    if !subtype.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-')) {
+        return Err(invalid());
+    }
+    Ok((Some(declared.to_owned()), encoded))
+}
+
+/// The types a wrapper may call a clip of this media type.
+fn declares(declared: &str, media: &str) -> bool {
+    match media {
+        "audio/wav" => matches!(declared, "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave"),
+        "audio/mpeg" => matches!(declared, "audio/mpeg" | "audio/mp3"),
+        _ => false,
+    }
+}
+
+impl Shared {
+    /// The methods that stage an image or a clip for the next turn, or drop one.
+    pub(super) async fn staging_method(&self, method: &str, params: &Value, peer: &Peer) -> RpcResult {
+        match method {
+            "image.attach" => self.native_image_attach(params, peer).await,
+            "image.attach_bytes" => self.native_image_attach_bytes(params, peer).await,
+            "image.detach" => self.native_image_detach(params, peer).await,
+            "media.attach" => self.native_media_attach(params, peer).await,
+            _ => self.native_media_attach_bytes(params, peer).await,
+        }
+    }
+
+    /// Stage `data` as the clip `name`. `declared` is a type a wrapper claimed for it.
+    async fn stage_clip(&self, params: &Value, peer: &Peer, name: String, data: &[u8], declared: Option<&str>) -> RpcResult {
+        let invalid = |error: anyhow::Error| RpcError::invalid(error.to_string());
+        let media = Attachment::validate_bytes(&name, data).map_err(invalid)?;
+        if !media.starts_with("audio/") {
+            return Err(RpcError::invalid(format!("unsupported audio: {name}")));
+        }
+        let honest_name = extension_of(&name).is_none_or(|ext| clip_extension_media(&ext) == Some(media));
+        if !honest_name || declared.is_some_and(|declared| !declares(declared, media)) {
+            return Err(RpcError::invalid(format!("declared audio type does not match the clip: {name}")));
+        }
+        let preview = Attachment::preview_bytes(name.clone(), data).map_err(invalid)?;
+        let session = self.attached(params, peer).await?;
+        let _admissions = lock(&self.admissions);
+        self.require_admission()?;
+        let summary = lock(&session.summary).clone();
+        let (path, count, clip) = self.stage_image(&session, peer, &summary, &preview, || {
+            Attachment::capture_bytes(&session.dir, name.clone(), data).map_err(invalid)
+        })?;
+        Ok(json!({
+            "attached": true,
+            "kind": "audio",
+            "path": path,
+            "mime": media,
+            "name": name,
+            "count": count,
+            "bytes": data.len(),
+            "seconds": clip.clip_seconds(),
+            "remainder": "",
+        }))
+    }
+
+    /// Upstream `media.attach`: stage a clip from a file on this host, so only the local-native
+    /// peer may ask. The reply `path` is the staged snapshot, not the host path.
+    pub(super) async fn native_media_attach(&self, params: &Value, peer: &Peer) -> RpcResult {
+        image_params(params, &["session_id", "profile", "path"], &["session_id", "path"])?;
+        if peer.grant().is_some() || peer.member.is_some() || !peer.local_native {
+            return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
+        }
+        let raw = required_text(params, "path", "path required")?;
+        let source = Path::new(&raw);
+        if !source.is_file() {
+            return Err(RpcError::invalid(format!("audio not found: {raw}")));
+        }
+        let name = source.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
+        if extension_of(&name).and_then(|ext| clip_extension_media(&ext)).is_none() {
+            return Err(RpcError::invalid(format!("unsupported audio: {name}")));
+        }
+        let opened = std::fs::File::open(source).map_err(|error| RpcError::invalid(error.to_string()))?;
+        let data = Attachment::read_validated(&name, opened).map_err(|error| RpcError::invalid(error.to_string()))?;
+        self.stage_clip(params, peer, name, &data, None).await
+    }
+
+    /// Upstream `media.attach_bytes`: stage a clip uploaded as base64 (`content_base64` or the
+    /// `data` alias, with an optional `data:audio/...;base64,` wrapper), for any peer that may
+    /// attach files to the session. `filename` and `ext` only name the clip.
+    pub(super) async fn native_media_attach_bytes(&self, params: &Value, peer: &Peer) -> RpcResult {
+        image_params(params, &["session_id", "profile", "content_base64", "data", "filename", "ext"], &["session_id"])?;
+        let raw = [optional_string(params, "content_base64")?, optional_string(params, "data")?]
+            .into_iter()
+            .flatten()
+            .find(|value| !value.trim().is_empty())
+            .ok_or_else(|| RpcError::invalid("content_base64 required"))?;
+        let (declared, encoded) = unwrap_data_url(raw)?;
+        let data = decode_base64_payload(encoded).map_err(|error| match error {
+            PayloadError::Invalid(message) => RpcError::invalid(message),
+            PayloadError::Empty => RpcError::invalid("audio is empty"),
+            PayloadError::TooLarge(size) => RpcError::invalid(format!(
+                "audio too large ({size} bytes; cap is {} MiB)",
+                mercury_engine::MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            )),
+        })?;
+        let filename = optional_string(params, "filename")?.unwrap_or("").trim();
+        let ext = optional_string(params, "ext")?.unwrap_or("").trim().trim_start_matches('.').to_ascii_lowercase();
+        let name = match (filename.is_empty(), ext.is_empty()) {
+            (false, _) => sanitize_image_name(filename),
+            (true, false) => sanitize_image_name(&format!("audio.{ext}")),
+            // Unnamed: the bytes name it, and anything that is not a clip is refused below.
+            (true, true) if data.starts_with(b"RIFF") => "audio.wav".into(),
+            (true, true) => "audio.mp3".into(),
+        };
+        self.stage_clip(params, peer, name, &data, declared.as_deref()).await
+    }
 }
 
 #[cfg(test)]

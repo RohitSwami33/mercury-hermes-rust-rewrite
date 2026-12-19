@@ -16,10 +16,15 @@ permissions:
 env:
   MUTATION_WINDOWS_FILES: '**/*.windows.rs'
   MERCURY_CHINESE_PR: ${{ github.repository_id == '1468454330' && github.event.pull_request.number == 470 }}
-# Unrelated labels must neither cancel a run nor replace a required check with a skip.
+# Only main pushes and explicit PR checks share a group with older runs on the same ref.
 concurrency:
-  group: build-${{ github.event_name == 'pull_request' && github.event.label.name == 'run-ci' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.label.name == 'run-ci' }}
+  group: >-
+    build-${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+              (github.event_name == 'pull_request' && github.event.label.name == 'run-ci'))
+              && github.ref || github.run_id }}
+  cancel-in-progress: >-
+    ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name == 'pull_request' && github.event.label.name == 'run-ci') }}
 jobs:
   # Mercury is Rust: a change that brings in another language, package ecosystem or UI stack fails
   # here, and so does an upstream port PR with no Rust in it (scripts/check-rust-only.sh). The
@@ -645,10 +650,10 @@ jobs:
   # passed, so a job added here later is required without a settings change. List each new job.
   build-passed:
     name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}Build passed
-    # Still report failed jobs. A cancelled PR must release its concurrency slot.
+    # Report failures, but let superseded main and PR runs release their slot.
     if: >-
-      (github.event_name != 'pull_request' && always()) ||
-      (github.event.label.name == 'run-ci' && !cancelled())
+      (github.event_name != 'pull_request' || github.event.label.name == 'run-ci') &&
+      (!cancelled() || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     needs: [lint, build, build-macos, rust-only, bot-screen, mutants]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

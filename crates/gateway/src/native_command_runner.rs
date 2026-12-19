@@ -142,7 +142,12 @@ impl Shared {
             let session =
                 session.ok_or_else(|| RpcError::invalid("An attached conversation is required"))?;
             let result = self
-                .control_session_loop(session, command, optional_string(params, "request_id")?)
+                .control_session_loop(
+                    session,
+                    command,
+                    optional_string(params, "request_id")?,
+                    None,
+                )
                 .await?;
             return Ok(reply(action, args, with_note(result, note)));
         }
@@ -218,7 +223,7 @@ impl Shared {
             | Action::ApprovalManual
             | Action::ApprovalSmart
             | Action::ApprovalOff => {
-                let root = self.library.root().to_owned();
+                let profile = self.library.clone();
                 let mode = match action {
                     Action::ApprovalManual => Some("manual"),
                     Action::ApprovalSmart => Some("smart"),
@@ -229,9 +234,9 @@ impl Shared {
                     if let Some(mode) = mode {
                         let mut patch = serde_json::Map::new();
                         patch.insert("approval_mode".into(), json!(mode));
-                        ProfileSettings::update(&root, &patch)
+                        ProfileSettings::update(&profile, &patch)
                     } else {
-                        ProfileSettings::load(&root)
+                        ProfileSettings::load(profile.root())
                     }
                 })
                 .await

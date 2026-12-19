@@ -51,11 +51,11 @@ pub(super) enum Action {
     ChooseHost(HostChoice),
     Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), AgentPath(String), RemoteProfile(String),
     Save, TestRemote, TestSsh, ConnectSsh, SshConnected(uuid::Uuid, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed,
-    UseSaved(String), ConnectSaved(String), DisconnectSaved(String), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(String), TestSaved(String),
+    UseSaved(String), ConnectSaved(String), DisconnectSaved(String), ConnectedSaved(PathBuf, String, String, Result<(), String>), RemoveSaved(String), TestSaved(String),
     RenameStart(String), RenameInput(String), RenameCommit, RenameCancel,
     Filter(String),
     OpenLogs,
-    GatewaySignIn(String), GatewaySignedIn(uuid::Uuid, String, Result<(), String>), GatewaySignOut, GatewaySignedOut(String, Result<(), String>), CopyEnrollmentCode, HandoffUri(String), HandoffApprove, HandoffApproved(String, Result<(), String>), AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
+    GatewaySignIn(String), GatewaySignedIn(uuid::Uuid, String, Result<gateway_oauth::PendingSignIn, String>), GatewaySignOut, GatewaySignedOut(PathBuf, String, Result<(), String>), CopyEnrollmentCode, HandoffUri(String), HandoffApprove, HandoffApproved(String, Result<(), String>), AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
     CloudDiscover(Option<String>), CloudLoaded(u64, Result<mercury_engine::portal::CloudDiscovery, String>), CloudConnect(String), StockProfile(String),
     ProviderLoad, ProviderLoaded(u64, Result<serde_json::Value, String>),
     ProviderBaseUrl(String), ProviderModel(String), ProviderApiKey(String),
@@ -113,7 +113,7 @@ pub(super) struct State {
     draft_ssh: Ssh,
     manual_host: bool,
     draft_tls_ca: String,
-    route_attempt: Option<uuid::Uuid>,
+    route_attempt: Option<(uuid::Uuid, PathBuf)>,
     token: String, has_token: bool, name: String, dirty: bool,
     /// The saved gateway whose label is being edited in place: (id, draft label).
     renaming: Option<(String, String)>,
@@ -400,12 +400,53 @@ impl State {
         self.stock_profiles.clear();
         self.stock_profile = None;
     }
-    fn start_attempt(&mut self) -> uuid::Uuid {
+    fn start_attempt(&mut self, root: &Path) -> uuid::Uuid {
         self.cancel_attempt();
         let id = uuid::Uuid::new_v4();
-        self.route_attempt = Some(id);
+        self.route_attempt = Some((id, root.to_owned()));
         id
     }
+    fn current_attempt(&self, root: &Path, id: uuid::Uuid) -> bool {
+        self.route_attempt.as_ref().is_some_and(|(active, owner)| *active == id && owner == root)
+    }
+
+    /// Accept asynchronous results before touching pooled connections, Teams
+    /// state or saved credentials. Two stores can use the same URL or SSH alias.
+    pub(super) fn accept_reply(&self, root: Option<&Path>, mut action: Action) -> Option<Action> {
+        match &mut action {
+            Action::SshConnected(id, result) => {
+                let wrong_target = result.as_ref().is_ok_and(|tunnel| !tunnel.matches(&self.draft_ssh));
+                if !root.is_some_and(|root| self.current_attempt(root, *id)) || !self.connecting || wrong_target {
+                    if let Action::SshConnected(_, Ok(tunnel)) = action {
+                        std::thread::spawn(move || tunnel.close());
+                    }
+                    return None;
+                }
+            }
+            Action::GatewaySignedIn(id, url, result) => {
+                let root = root?;
+                if !self.current_attempt(root, *id) || !self.signing_in || self.draft_url != *url {
+                    return None;
+                }
+                if let Ok(exchange) = result && let Err(error) = exchange.save(root, url) {
+                    *result = Err(error);
+                }
+            }
+            Action::GatewaySignedOut(owner, ..) | Action::ConnectedSaved(owner, ..)
+                if Some(owner.as_path()) != root => return None,
+            _ => {}
+        }
+        Some(action)
+    }
+
+    pub(super) fn switches_gateway(&self, action: &Action) -> bool {
+        matches!(action, Action::Save | Action::UseSaved(_) | Action::StockProfile(_)
+            | Action::Mode(Mode::Local) | Action::GatewaySignedIn(_, _, Ok(_))
+            | Action::ResetUnreadableGatewaySignIns | Action::SshConnected(_, Ok(_)) | Action::DisconnectSsh)
+            || matches!(action, Action::GatewaySignedOut(_, url, Ok(()))
+                if url.trim().trim_end_matches('/') == self.config.url.trim().trim_end_matches('/'))
+    }
+
     fn cancel_attempt(&mut self) {
         self.route_attempt = None;
         self.signing_in = false;
@@ -600,9 +641,9 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                     Err(error) => { app.connections.result = Some(Err(error)); return Task::none(); }
                 };
                 let binding = route.view_key().unwrap_or_default();
-                let conn = app.pooled_gateway(root, route);
+                let conn = app.pooled_gateway(root.clone(), route);
                 let name = saved.label;
-                return Task::perform(async move { conn.request("session.list", serde_json::json!({"scope":"stored","limit":1})).await.map(|_| ()) }, move |result| Message::Connection(Action::ConnectedSaved(name.clone(), binding.clone(), result)));
+                return Task::perform(async move { conn.request("session.list", serde_json::json!({"scope":"stored","limit":1})).await.map(|_| ()) }, move |result| Message::Connection(Action::ConnectedSaved(root.clone(), name.clone(), binding.clone(), result)));
             }
             Mode::Ssh => {
                 // The tunnel is the connection here, so opening it also selects it.
@@ -633,7 +674,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         }
         return Task::none();
     }
-    if let Action::ConnectedSaved(_, binding, Err(error)) = &action && gateway_oauth::expired(error) {
+    if let Action::ConnectedSaved(_, _, binding, Err(error)) = &action && gateway_oauth::expired(error) {
         if let Some(route) = app.gateway_pool.keys().find(|route| route.view_key().as_ref() == Some(binding)).cloned() {
             return app.gateway_policy(route, true);
         }
@@ -666,6 +707,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::CloudLoaded(..) => changed = false,
         Action::StockProfile(profile) => {
             if state.stock_profiles.iter().any(|candidate| candidate.name == profile) {
+                state.cancel_attempt();
                 state.stock_profile = Some(profile);
             }
             return Task::none();
@@ -673,27 +715,21 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::CloudConnect(url) | Action::GatewaySignIn(url) => {
             // An agent's gateway is a remote gateway: point Remote at it and sign in
             // with its native OAuth flow (one browser approval, then it is silent).
-            let attempt = state.start_attempt();
+            let attempt = state.start_attempt(&root);
             state.selected_mode = Mode::Remote;
             state.draft_url = url.clone();
             state.signing_in = true;
             state.pending_enrollment = None;
             state.result = Some(Ok(tr("Approve the sign-in in your browser…").into()));
-            let (root, target) = (root.clone(), url.clone());
-            return Task::perform(async move {
-                let status = gateway_oauth::flows(&target).await?;
-                let flows = status["auth_flows"].as_array();
-                if flows.is_some_and(|f| f.iter().any(|v| v == "mercury_oauth")) { gateway_oauth::mercury_sign_in(root, target, None, false).await }
-                else if flows.is_some_and(|f| f.iter().any(|v| v == "native_pkce")) { gateway_oauth::sign_in(root, target).await }
-                else { Err("NO_NATIVE".to_owned()) }
-            }, move |r| Message::Connection(Action::GatewaySignedIn(attempt, url.clone(), r)));
+            return Task::perform(gateway_oauth::browser_sign_in(root, url.clone(), super::open_url),
+                move |r| Message::Connection(Action::GatewaySignedIn(attempt, url.clone(), r)));
         }
         Action::GatewaySignedIn(attempt, url, result) => {
-            if state.route_attempt != Some(attempt) { return Task::none(); }
+            if !state.current_attempt(&root, attempt) { return Task::none(); }
             state.cancel_attempt();
             changed = false;
             state.result = Some(match result {
-                Ok(()) => delete_token(&root, &url).and_then(|()| {
+                Ok(_) => delete_token(&root, &url).and_then(|()| {
                     state.token.clear();
                     state.has_token = false;
                     state.clear_stock_profiles();
@@ -709,10 +745,13 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             });
         }
         Action::GatewaySignOut => {
+            state.cancel_attempt();
             let url = state.draft_url.clone();
-            return Task::perform({ let url = url.clone(); async move { gateway_oauth::sign_out(&root, &url).await } }, move |r| Message::Connection(Action::GatewaySignedOut(url.clone(), r)));
+            let owner = root.clone();
+            return Task::perform({ let url = url.clone(); async move { gateway_oauth::sign_out(&root, &url).await } },
+                move |r| Message::Connection(Action::GatewaySignedOut(owner.clone(), url.clone(), r)));
         }
-        Action::GatewaySignedOut(url, result) => {
+        Action::GatewaySignedOut(_, url, result) => {
             changed = false;
             if result.is_ok() && url.trim().trim_end_matches('/') == state.config.url.trim().trim_end_matches('/') {
                 state.clear_stock_profiles();
@@ -741,6 +780,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         }
         Action::AskResetGatewaySignIns(ask) => { state.confirm_reset = ask; changed = false; }
         Action::ResetUnreadableGatewaySignIns => {
+            state.cancel_attempt();
             changed = false;
             state.confirm_reset = false;
             state.result = Some(gateway_oauth::reset_unreadable(&root)
@@ -787,7 +827,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             state.provider = ProviderForm::default();
             state.result = Some(state.adopt(&root, &id).map(|entry| crate::tr_format!("Using “{}”.", "正在使用“{}”。", "正在使用「{}」。", entry.label)));
         }
-        Action::ConnectedSaved(name, _, result) => {
+        Action::ConnectedSaved(_, name, _, result) => {
             changed = false;
             if let Err(error) = &result
                 && let Some(origin) = error.strip_prefix("TLS_CERT_REQUIRED:")
@@ -834,6 +874,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             state.result = Some(state.install_config(&root, config).and_then(|_| {
                 if state.renaming.as_ref().is_some_and(|(renaming, _)| *renaming == id) { state.renaming = None; }
                 if was_active {
+                    state.cancel_attempt();
                     state.selected_mode = Mode::Local;
                     state.draft_url.clear();
                     state.draft_ssh = Ssh::default();
@@ -892,7 +933,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 move |r| Message::Connection(Action::Tested(rev, r)));
         }
         Action::ConnectSsh => {
-            let attempt = state.start_attempt();
+            let attempt = state.start_attempt(&root);
             state.selected_mode = Mode::Ssh;
             state.connecting = true;
             state.result = Some(Ok(tr("Starting the agent on the remote machine…").into()));
@@ -902,7 +943,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         }
         Action::SshConnected(attempt, result) => {
             changed = false;
-            if state.route_attempt == Some(attempt) {
+            if state.current_attempt(&root, attempt) {
                 state.cancel_attempt();
                 state.result = Some(match result {
                     Ok(tunnel) => match state.save_selected(&root) {
@@ -1665,13 +1706,13 @@ mod tests {
             super::super::remote::Route::selected(dir.path(), &state),
             Ok(super::super::remote::Route::Remote { origin, .. }) if origin == "https://mercury.example.com"
         ));
-        let attempt = state.start_attempt();
+        let attempt = state.start_attempt(dir.path());
 
         // Switching back to Local immediately persists Local across restarts.
         state.select_mode(dir.path(), Mode::Local);
         assert_eq!(state.config.mode, Mode::Local);
         assert_eq!(state.selected_mode, Mode::Local);
-        assert_ne!(state.route_attempt, Some(attempt));
+        assert!(!state.current_attempt(dir.path(), attempt));
         assert_eq!(State::load(dir.path()).config.mode, Mode::Local);
     }
 
@@ -1822,3 +1863,5 @@ fn cloud_agents(state: &State, dark: bool) -> Element<'_, Message> {
 mod chat_owner;
 #[cfg(test)]
 mod registry_tests;
+#[cfg(test)]
+mod attempt_tests;

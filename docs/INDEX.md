@@ -1,6 +1,7 @@
 # Mercury documentation
 
 - [Run your first chat](first-chat.md) to connect an account and find your way around the desktop.
+- [Switch from Hermes Agent](migrate-to-mercury.md) to copy a chat and try Mercury alongside Hermes.
 - [简体中文入门](first-chat.zh-CN.md) · [繁體中文入門](first-chat.zh-TW.md)
 - [Contribute a change](../CONTRIBUTING.md) to run a focused test and get a working checkout.
 - [Find the code for a change](maintainer-map.md) by starting with the behavior you want to change.
@@ -25,6 +26,7 @@ Start with [the workflow tracker](https://github.com/itsflownium/mercury-hermes-
 
 ## References
 
+- [Configuration and build reference](configuration-reference.md) for providers, plugins, packaging and source builds.
 - [Gateway API and headless operations](../crates/gateway/README.md)
 - [Messaging adapter contract](../crates/gateway/ADAPTER_CONTRACT.md)
 - [Teams and gateway governance](teams-governance-spec-2026-12-02.md)
