@@ -12,6 +12,27 @@ use std::{
 
 const WORKSPACES: &str = "profile-export-workspaces";
 
+/// Run after link checks, before publishing. Only follow profile registries,
+/// never a workspace that happens to contain an identity file.
+pub(super) fn renew_nested_identities(home: &Path) -> Result<()> {
+    use mercury_engine::profile_home::{IDENTITY_FILE, is_named_home, write_identity};
+    let profiles = match fs::read_dir(home.join("profiles")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in profiles {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() && is_named_home(&path) {
+            // Legacy bots get their first ID only after the roster and ownership checks.
+            if path.join(IDENTITY_FILE).try_exists()? { write_identity(&path)?; }
+            renew_nested_identities(&path)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 struct WorkspaceBinding {
     private_path_sha256: String,
@@ -180,6 +201,13 @@ mod tests {
         let error = library.import_profile(&archive).unwrap_err();
         assert!(error.to_string().contains("mixes a database snapshot"), "{error:#}");
         assert!(!library.profile_path("work").unwrap().exists());
+    }
+
+    #[test]
+    fn an_unreadable_nested_registry_stops_the_restore() {
+        let profile = tempfile::tempdir().unwrap();
+        fs::write(profile.path().join("profiles"), "invalid registry").unwrap();
+        assert!(renew_nested_identities(profile.path()).is_err());
     }
 
     #[test]

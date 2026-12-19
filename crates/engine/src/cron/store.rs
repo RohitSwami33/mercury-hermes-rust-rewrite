@@ -55,6 +55,9 @@ struct Document {
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
+mod drafts;
+pub use drafts::{DraftConflict, DraftExpired, draft_key_expired, is_draft_key};
+
 mod imports;
 
 const DOCUMENT: &str = "routines";
@@ -391,6 +394,7 @@ impl Store {
                 .find(|job| job.id == id)
                 .context("Scheduled job not found")?;
             *job = build(draft, now, Some(job))?;
+            drafts::went_live(job);
             let updated = job.clone();
             external::revoke(document, id)?;
             Ok(updated)
@@ -424,6 +428,7 @@ impl Store {
             job.state = "scheduled".into();
             job.paused_at = None;
             job.next_run_at = Some(stamp(next));
+            drafts::went_live(job);
             Ok(())
         })
     }
@@ -433,6 +438,7 @@ impl Store {
                 document.jobs.iter().any(|job| job.id == id),
                 "Scheduled job not found"
             );
+            drafts::retire(document, id);
             document.jobs.retain(|job| job.id != id);
             external::revoke(document, id)?;
             for run in &mut document.runs {

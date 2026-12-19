@@ -62,12 +62,36 @@ impl fmt::Display for ModelUnavailable {
 }
 
 impl Speech {
+    /// Recognize speech, fetching the pinned model first when it is missing or damaged.
     pub async fn transcribe(
         &self,
         data: PathBuf,
         samples: Vec<i16>,
         locale: String,
         cancelled: CancellationToken,
+    ) -> Result<String> {
+        self.recognize(data, samples, locale, cancelled, true).await
+    }
+
+    /// Recognize speech with the model already on this computer. A missing or damaged file is
+    /// an error: nothing is downloaded, created or repaired.
+    pub async fn transcribe_installed(
+        &self,
+        data: PathBuf,
+        samples: Vec<i16>,
+        locale: String,
+        cancelled: CancellationToken,
+    ) -> Result<String> {
+        self.recognize(data, samples, locale, cancelled, false).await
+    }
+
+    async fn recognize(
+        &self,
+        data: PathBuf,
+        samples: Vec<i16>,
+        locale: String,
+        cancelled: CancellationToken,
+        fetch: bool,
     ) -> Result<String> {
         if samples.is_empty() || cancelled.is_cancelled() {
             return Ok(String::new());
@@ -82,9 +106,12 @@ impl Speech {
                 return Ok(String::new());
             }
             if recognizer.is_none() {
-                let dir = runtime
-                    .block_on(prepare_model(&data, &cancelled))
-                    .context(ModelUnavailable)?;
+                let dir = if fetch {
+                    runtime.block_on(prepare_model(&data, &cancelled))
+                } else {
+                    installed_model(&model_dir(&data), &cancelled)
+                }
+                .context(ModelUnavailable)?;
                 if cancelled.is_cancelled() {
                     return Ok(String::new());
                 }
@@ -117,19 +144,24 @@ fn assets_installed(dir: &Path) -> bool {
     })
 }
 
+/// The model directory, when every pinned file in it is present and intact.
+fn installed_model(dir: &Path, cancelled: &CancellationToken) -> Result<PathBuf> {
+    for asset in ASSETS {
+        ensure!(
+            valid(&dir.join(asset.name), asset, cancelled)?,
+            "Invalid or missing {} in {}",
+            asset.name,
+            dir.display()
+        );
+    }
+    Ok(dir.to_owned())
+}
+
 async fn prepare_model(data: &Path, cancelled: &CancellationToken) -> Result<PathBuf> {
     let dir = model_dir(data);
     let overridden = std::env::var_os("MERCURY_NATIVE_VOICE_MODEL").is_some();
     if overridden {
-        for asset in ASSETS {
-            ensure!(
-                valid(&dir.join(asset.name), asset, cancelled)?,
-                "Invalid or missing {} in {}",
-                asset.name,
-                dir.display()
-            );
-        }
-        return Ok(dir);
+        return installed_model(&dir, cancelled);
     }
     fs::create_dir_all(&dir)?;
     let lock = fs::OpenOptions::new()
@@ -278,6 +310,49 @@ mod tests {
         sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
     };
 
+    /// A same-size model that fails its checksum passes the cheap `installed` check. The
+    /// installed-only path refuses it and a missing model alike, and leaves both as it found
+    /// them: nothing is created, replaced or fetched.
+    #[tokio::test]
+    async fn installed_only_recognition_refuses_a_damaged_or_missing_model_without_touching_it() {
+        if std::env::var_os("MERCURY_NATIVE_VOICE_MODEL").is_some() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let dir = model_dir(home.path());
+        fs::create_dir_all(&dir).unwrap();
+        for asset in ASSETS {
+            File::create(dir.join(asset.name)).unwrap().set_len(asset.bytes).unwrap();
+        }
+        assert!(installed(home.path()));
+        let listing = |dir: &Path| {
+            let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let before = listing(&dir);
+        let speech = Speech::default();
+        let live = CancellationToken::new();
+        let error = speech
+            .transcribe_installed(home.path().to_owned(), vec![1, 2], String::new(), live.clone())
+            .await
+            .unwrap_err();
+        assert!(error.downcast_ref::<ModelUnavailable>().is_some(), "{error:#}");
+        assert!(format!("{error:#}").contains("Invalid or missing config.json"), "{error:#}");
+        assert_eq!(listing(&dir), before, "no lock, download or replacement appeared");
+        assert!(speech.0.lock().unwrap().is_none());
+
+        // The model is removed during a take: still no preview and no download.
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!installed(home.path()));
+        let error = speech
+            .transcribe_installed(home.path().to_owned(), vec![1, 2], String::new(), live)
+            .await
+            .unwrap_err();
+        assert!(error.downcast_ref::<ModelUnavailable>().is_some(), "{error:#}");
+        assert!(!dir.exists(), "the model folder is not recreated");
+    }
+
     #[test]
     fn installed_requires_every_asset_to_be_a_regular_file_of_the_pinned_size() {
         let home = tempfile::tempdir().unwrap();
@@ -324,6 +399,8 @@ mod tests {
         }
         let home = tempfile::tempdir()?;
         fs::write(home.path().join("speech-models"), b"blocked model directory")?;
+        // Setup itself fails: no model directory is reported for one that cannot exist.
+        assert!(prepare_model(home.path(), &CancellationToken::new()).await.is_err());
         let error = Speech::default()
             .transcribe(
                 home.path().to_path_buf(),

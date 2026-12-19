@@ -8,7 +8,7 @@ pub(crate) use feedback::TABLES as FEEDBACK_TABLES;
 pub use render::ReplyMode;
 #[cfg(test)]
 pub(crate) use render::prepare;
-pub(crate) use render::{DeliverySurface, PlanOptions, add_voice_note, prepare_with};
+pub(crate) use render::{DeliverySurface, PROMPT_TEXT, PlanOptions, add_voice_note, prepare_with};
 
 use super::{
     DiscordAdapter, DiscordClient, voice_note,

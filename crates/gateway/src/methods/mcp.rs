@@ -83,7 +83,7 @@ pub(super) fn catalog() -> Value {
     json!({"servers":[]})
 }
 
-pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
+pub(super) async fn add(profile: Library, params: &Value) -> RpcResult {
     let _profile = optional_string(params, "profile")?;
     let name = mcp_store::validate_name(required_string(params, "name")?)
         .map_err(|error| invalid_config(error.to_string()))?;
@@ -173,7 +173,7 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
     };
 
     let existing = blocking({
-        let root = root.clone();
+        let root = profile.root().to_owned();
         move || mercury_engine::connector::servers(&root)
     })
     .await?;
@@ -189,10 +189,12 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
     // Only the legacy default server has URL-scoped settings.
     let (named_tools, tools) = if name == mcp_store::DEFAULT_NAME { (None, tools) } else { (tools, None) };
     let entry = blocking({
-        let root = root.clone();
+        let profile = profile.clone();
         let name = name.clone();
         let canonical = canonical.clone();
-        move || mercury_engine::connector::add_server_with_tools(&root, &name, &canonical, headers, bearer.as_deref(), enabled, named_tools)
+        move || profile.with_profile_write(|root| {
+            mercury_engine::connector::add_server_with_tools(root, &name, &canonical, headers, bearer.as_deref(), enabled, named_tools)
+        })
     })
     .await
     .map_err(|error| {
@@ -208,9 +210,9 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
         // write fails after the store commit above, remove the just-added
         // entry again so the profile is not left half-configured.
         let write_tools = {
-            let root = root.clone();
+            let profile = profile.clone();
             let canonical = canonical.clone();
-            move || ProfileSettings::set_mcp_server_tools(&root, &canonical, tools)
+            move || ProfileSettings::set_mcp_server_tools(&profile, &canonical, tools)
         };
         if let Err(error) = blocking(write_tools).await {
             // Roll back only the entry this call just added: if it was
@@ -221,15 +223,15 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
             // lock as it deletes (`remove_server_matching`), so a replace
             // landing after this read still survives the rollback.
             let rollback = {
-                let root = root.clone();
+                let profile = profile.clone();
                 let name = name.clone();
                 let snapshot_url = entry.url.clone();
                 let snapshot_token = entry.token.clone();
-                move || {
-                    let current = mercury_engine::mcp_store::read(&root)?;
+                move || profile.with_profile_write(|root| {
+                    let current = mercury_engine::mcp_store::read(root)?;
                     if rollback_identity_matches(&current, &name, &snapshot_url, snapshot_token.as_deref()) {
                         mercury_engine::connector::remove_server_matching(
-                            &root,
+                            root,
                             &name,
                             &snapshot_url,
                             snapshot_token.as_deref(),
@@ -237,7 +239,7 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
                     } else {
                         Ok(false)
                     }
-                }
+                })
             };
             if let Err(rollback_error) = blocking(rollback).await {
                 eprintln!(
@@ -251,7 +253,7 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
     Ok(json!({"ok":true,"name":name,"server":summary_row(&entry)}))
 }
 
-pub(super) async fn remove(root: PathBuf, params: &Value) -> RpcResult {
+pub(super) async fn remove(profile: Library, params: &Value) -> RpcResult {
     let _profile = optional_string(params, "profile")?;
     let name = required_string(params, "name")?.trim().to_owned();
     if name.is_empty() {
@@ -262,9 +264,9 @@ pub(super) async fn remove(root: PathBuf, params: &Value) -> RpcResult {
     // a false here — including a removal that lost a race — is a 4064,
     // never a fabricated success.
     let removed = blocking({
-        let root = root.clone();
+        let profile = profile.clone();
         let name = name.clone();
-        move || mercury_engine::connector::remove_server(&root, &name)
+        move || profile.with_profile_write(|root| mercury_engine::connector::remove_server(root, &name))
     })
     .await?;
     if !removed {
@@ -273,7 +275,7 @@ pub(super) async fn remove(root: PathBuf, params: &Value) -> RpcResult {
     Ok(json!({"ok":true,"removed":true}))
 }
 
-pub(super) async fn set_api_key(root: PathBuf, params: &Value) -> RpcResult {
+pub(super) async fn set_api_key(profile: Library, params: &Value) -> RpcResult {
     let _profile = optional_string(params, "profile")?;
     let name = required_string(params, "name")?.trim().to_owned();
     if name.is_empty() {
@@ -289,7 +291,9 @@ pub(super) async fn set_api_key(root: PathBuf, params: &Value) -> RpcResult {
     // The engine re-checks existence under the store lock; a server that
     // vanished since any earlier look maps to the same 4064 as a name
     // that never existed.
-    let entry = blocking(move || mercury_engine::connector::set_server_api_key(&root, &key_name, &value))
+    let entry = blocking(move || profile.with_profile_write(|root| {
+        mercury_engine::connector::set_server_api_key(root, &key_name, &value)
+    }))
         .await
         .map_err(|error| {
             if error.message.contains("not found") {
