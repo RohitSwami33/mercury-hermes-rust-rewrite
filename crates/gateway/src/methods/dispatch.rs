@@ -424,6 +424,12 @@ impl Shared {
     }
 
     fn legacy_profile_read(method: &str, params: &Value, peer: &Peer) -> bool {
+        if crate::slash_commands::legacy_chat_commands(peer)
+            && (matches!(method, "complete.slash" | "command.complete" | "command.resolve" | "command.dispatch")
+                || (method == "session.compress" && params["action"].is_null()))
+        {
+            return true;
+        }
         // Stock Desktop probes readiness on its legacy connection before opening a chat.
         let startup_read = LEGACY_PROBES.contains(&method);
         // Token-authenticated stock clients open the agent and its saved
@@ -1652,7 +1658,11 @@ impl Shared {
     }
 
     async fn compress_session(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
-        let session = self.attached(params, peer).await?;
+        let session = if peer.canonical {
+            self.attached(params, peer).await?
+        } else {
+            self.command_chat(params, peer).await?
+        };
         let _foreground = self.skill_foreground();
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
         let (revision, generation, route) = {

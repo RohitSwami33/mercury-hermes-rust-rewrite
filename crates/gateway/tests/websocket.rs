@@ -2000,6 +2000,41 @@ async fn ticket_auth_is_single_use_and_boundaries_fail_closed() {
 }
 
 #[tokio::test]
+async fn mobile_chat_commands_are_limited_to_the_attached_profile_owner() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut owner = Client::legacy(&gateway).await;
+    let session = owner.ok("session.create", json!({"title":"Mobile commands"})).await;
+    let sid = session["session_id"].as_str().unwrap();
+    let mut completion = owner.ok("complete.slash", json!({"session_id":sid,"text":"/"})).await;
+    let items = completion["items"].as_array_mut().unwrap();
+    let mut names: Vec<_> = items.iter().map(|item| item["text"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["/compact", "/compress", "/status"]);
+
+    for name in ["status", "compact"] {
+        let result = owner.ok("command.dispatch", json!({"session_id":sid,"name":name})).await;
+        assert_eq!(result["type"], "exec");
+    }
+    let result = owner.ok("session.compress", json!({"session_id":sid})).await;
+    assert_eq!(result["status"], "noop");
+    for (method, params) in [
+        ("command.dispatch", json!({"session_id":sid,"name":"archive"})),
+        ("session.compress", json!({"session_id":sid,"action":"keep_alive"})),
+        ("session.compress", json!({"session_id":sid,"profile":"another"})),
+    ] {
+        assert!(owner.call(method, params).await.get("error").is_some(), "{method}");
+    }
+    let mut unattached = Client::legacy(&gateway).await;
+    let result = unattached.call("session.compress", json!({"session_id":sid})).await;
+    assert_eq!(result["error"]["data"]["reason"], "not_attached");
+    unattached.socket.close(None).await.unwrap();
+    owner.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn legacy_desktop_reads_readiness_before_opening_a_session() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
