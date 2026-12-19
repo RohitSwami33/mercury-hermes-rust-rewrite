@@ -172,6 +172,8 @@ Private local discovery advertises `session-authority-v1` for the running owner.
 
 `GET /health` reports listener liveness after checking the request boundary. Provider, messaging and session availability follow their own state and error responses.
 
+Mobile history rows include nullable provider fields so clients can decode the transcript without exposing private replay data. Session listings include metered call and token counts. Unavailable billing metadata and USD costs are null.
+
 The listener binds to loopback over HTTP by default. Local routes require the listener's Host and accept an absent Origin, the matching loopback HTTP or HTTPS origin, `file://`, or `app://hermes`. Requests for the local authority carrying forwarding headers are refused. Passing `--tls-cert` and `--tls-key` serves HTTPS and WSS on loopback as well.
 
 `--allow-remote` permits a non-loopback host and requires TLS. Remote peers never receive the local owner authority: they must use the deployment token or a password-derived session, and a supplied Origin must match the Host they addressed. Remote starts require a remote credential. There is no plaintext remote transport and no insecure-client opt-out.
