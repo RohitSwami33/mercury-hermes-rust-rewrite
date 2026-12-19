@@ -77,6 +77,7 @@ impl AdapterFactory for Factory {
                     durable_presentation: true,
                     ..Capabilities::TEXT.effects
                 },
+                prompt_text: delivery::PROMPT_TEXT,
                 ..Capabilities::TEXT
             },
         }

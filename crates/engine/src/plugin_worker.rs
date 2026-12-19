@@ -120,12 +120,7 @@ impl Worker {
         if let Some(admission) = &admission {
             admission.check()?;
         }
-        let mut child = tokio::process::Command::new(&spec.command)
-            .args(&spec.args)
-            .envs(spec.env)
-            .env_remove(crate::environment::legacy(crate::cliproxyapi::SETTINGS_ENV).unwrap())
-            .env_remove(crate::cliproxyapi::SETTINGS_ENV)
-            .current_dir(spec.cwd)
+        let mut child = spec.command()
             .stdin(Pipe::piped())
             .stdout(Pipe::piped())
             .stderr(Pipe::null())
@@ -590,6 +585,7 @@ mod tests {
                     ("MERCURY_TEST_WORKER_READY".into(), ready_path.to_string_lossy().into_owned()),
                 ],
                 cwd: directory.path().to_owned(),
+                inherit: crate::environment::Inherit::Plugin,
             },
             directory.path().to_owned(),
             None,

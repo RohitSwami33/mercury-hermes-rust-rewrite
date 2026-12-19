@@ -2,8 +2,8 @@ use crate::{common::MediaKind, intake::Source};
 use mercury_gateway_core::messaging::{
     AttachmentRef, Control, DeliveryBody, DeliveryIntent, DeliveryPart, DeliveryResult, Effect,
     EffectDependency, EffectIdentity, EffectObservation, EffectOperation, GatewayError, Ingress,
-    Message, PreparationFailure, Prompt, ProviderDeliveryState, ReceiptKind, Response, Room,
-    SendAttempt, SpokenReplyMode, UploadStep,
+    Message, PreparationFailure, Prompt, PromptText, ProviderDeliveryState, ReceiptKind, Response,
+    Room, SendAttempt, SpokenReplyMode, UploadStep,
     runtime::{blocking, db, now},
     storage, voice_codec,
 };
@@ -26,6 +26,13 @@ CREATE TABLE IF NOT EXISTS messaging_whatsapp_prompts (
 ";
 
 const TEXT_LIMIT: usize = 3_800;
+/// Prompt text, in characters, that fits an interactive body beside its choices.
+const PROMPT_CHARACTERS: usize = 940;
+/// Characters never outnumber UTF-16 units, so this limit keeps the text uncut.
+pub(crate) const PROMPT_TEXT: PromptText = PromptText {
+    limit: PROMPT_CHARACTERS,
+    escaped: false,
+};
 const MAX_PARTS: usize = 128;
 
 fn part(intent: &DeliveryIntent, body: DeliveryBody, operation: EffectOperation) -> DeliveryPart {
@@ -272,19 +279,18 @@ impl PromptPlan {
     }
 }
 
-pub(crate) fn prompt(
-    ingress: &Ingress,
-    attempt: &SendAttempt,
-    action: &str,
-    prompt: &Prompt,
-) -> Result<PromptPlan, GatewayError> {
-    let (text, options, clarification) = match prompt {
+fn options(prompt: &Prompt) -> (&str, Vec<(&str, Response)>, bool) {
+    match prompt {
         Prompt::Approval {
             text,
             allow_session,
             allow_persistent,
+            deny_only,
         } => {
-            let mut options = vec![("Approve once", Response::Approve)];
+            let mut options = Vec::new();
+            if !*deny_only {
+                options.push(("Approve once", Response::Approve));
+            }
             if *allow_session {
                 options.push(("Approve for session", Response::ApproveForSession));
             }
@@ -303,8 +309,17 @@ pub(crate) fn prompt(
                 .collect(),
             true,
         ),
-    };
-    let text = text.chars().take(940).collect();
+    }
+}
+
+pub(crate) fn prompt(
+    ingress: &Ingress,
+    attempt: &SendAttempt,
+    action: &str,
+    prompt: &Prompt,
+) -> Result<PromptPlan, GatewayError> {
+    let (text, options, clarification) = options(prompt);
+    let text = text.chars().take(PROMPT_CHARACTERS).collect();
     let choices = options
         .into_iter()
         .enumerate()
@@ -531,7 +546,29 @@ pub(crate) fn retry(after: Duration) -> DeliveryResult {
 
 #[cfg(test)]
 mod tests {
-    use super::format_text;
+    use super::{Prompt, Response, format_text, options};
+
+    #[test]
+    fn a_deny_only_card_offers_deny_alone() {
+        let approval = |deny_only| Prompt::Approval {
+            text: "card".into(),
+            allow_session: true,
+            allow_persistent: false,
+            deny_only,
+        };
+        let responses = |prompt: &Prompt| -> Vec<Response> {
+            options(prompt).1.into_iter().map(|(_, response)| response).collect()
+        };
+        assert_eq!(responses(&approval(false)), [Response::Approve, Response::ApproveForSession, Response::Deny]);
+        let denied = Prompt::Approval {
+            text: "card".into(),
+            allow_session: false,
+            allow_persistent: false,
+            deny_only: true,
+        };
+        assert_eq!(responses(&denied), [Response::Deny]);
+        assert!(!options(&denied).2);
+    }
 
     #[test]
     fn only_real_markdown_emphasis_is_rewritten_for_whatsapp() {

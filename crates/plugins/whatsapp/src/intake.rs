@@ -5,7 +5,8 @@ use crate::{
 use mercury_gateway_core::messaging::{
     AdapterFuture, AttachmentManifest, Command, Control, DeferredInput, Disposition, GatewayError,
     Handoff, HandoffItem, InboundBody, InboundEvent, Ingress, MediaPurpose, MediaSource, Message,
-    Preparation, PreparationPurpose, QuoteHydration, QuoteLookup, QuoteReference, Room,
+    Preparation, PreparationPurpose, QuoteAuthor, QuoteHydration, QuoteLookup, QuoteReference,
+    Room,
     media::{MAX_ADAPTER_FILE, MAX_ADAPTER_INPUT_BYTES, PreparedAudio, valid_name},
     runtime::{MAX_TEXT, blocking, db, now},
     storage, voice_codec,
@@ -431,12 +432,16 @@ async fn hydrate<M: MediaReader>(
                 client.signal(ingress, &saved, cancel).await;
                 let history = source_at(ingress, &reference.room, &reference.message_id)?;
                 let quote = match &history {
-                    Some(source) if !source.text.is_empty() => Some(source.text.clone()),
-                    _ => outbound::confirmed_text(ingress, &reference.room, &reference.message_id)?,
+                    Some(source) if !source.text.is_empty() => {
+                        Some((source.text.clone(), QuoteAuthor::Sender(source.actor.clone())))
+                    }
+                    _ => outbound::confirmed_text(ingress, &reference.room, &reference.message_id)?
+                        .map(|text| (text, QuoteAuthor::Connection)),
                 }
-                .map_or(QuoteLookup::Unavailable, |text| QuoteLookup::Found {
+                .map_or(QuoteLookup::Unavailable, |(text, author)| QuoteLookup::Found {
                     source: reference,
                     text: text.chars().take(3_500).collect(),
+                    author,
                 });
                 let message = read_media(ingress, client, &item, saved, history, cancel).await?;
                 Ok(QuoteHydration {

@@ -654,3 +654,88 @@ async fn a_caption_edit_is_refused_without_admitting_another_turn() {
     assert_eq!(model.requests().len(), 1);
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn expired_poll_coverage_reports_a_durable_gap_without_discarding_the_backlog() {
+    let (root, model, fixture, owner) = opening().await;
+    let first = message(301, 42, "before outage");
+    fixture.queue(vec![first.clone()]);
+    fixture.create(&owner, fixture.settings(false)).await;
+    wait_for_sent_replies(&owner, 1).await;
+    until(|| {
+        fixture
+            .requests("getUpdates")
+            .iter()
+            .any(|poll| poll["offset"] == 302)
+    })
+    .await;
+    assert_eq!(
+        owner.messaging_status().await.unwrap()["connections"][0]["gap"],
+        false
+    );
+    owner.shutdown().await.unwrap();
+
+    // Age the transport evidence, keeping the real message cursor and receipts.
+    let db = mercury_engine::db::open(root.path()).unwrap();
+    assert_eq!(db.execute(
+        r#"UPDATE messaging_checkpoints SET value='{"polled_at_ms":1}' WHERE value LIKE '{"polled_at_ms":%'"#,
+        [],
+    ).unwrap(), 1);
+    drop(db);
+
+    let calls = fixture.requests("getUpdates").len();
+    fixture.queue(vec![first, message(302, 42, "after outage")]);
+    let resumed = model.gateway(root.path(), vec![]).await;
+    wait_for_sent_replies(&resumed, 2).await;
+    assert_eq!(fixture.requests("getUpdates")[calls]["offset"], 302);
+    let connection = &resumed.messaging_status().await.unwrap()["connections"][0];
+    assert_eq!(connection["health"], "ready");
+    assert_eq!(connection["gap"], true);
+    assert_eq!(fixture.requests("sendMessage").len(), 2);
+    assert_eq!(model.requests().len(), 2);
+    resumed.shutdown().await.unwrap();
+
+    let again = model.gateway(root.path(), vec![]).await;
+    let state = status(&again, |s| s["connections"][0]["health"] == "ready").await;
+    assert_eq!(state["connections"][0]["gap"], true);
+    assert_eq!(model.requests().len(), 2);
+    again.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn empty_polls_prove_continuity_and_a_verified_webhook_ends_the_poll_interval() {
+    let (root, model, fixture, owner) = opening().await;
+    fixture.create(&owner, fixture.settings(false)).await;
+    until(|| fixture.requests("getUpdates").len() >= 2).await;
+    owner.shutdown().await.unwrap();
+    let checkpoint =
+        || {
+            let db = mercury_engine::db::open(root.path()).unwrap();
+            let value: String = db.query_row(
+            r#"SELECT value FROM messaging_checkpoints WHERE value LIKE '{"polled_at_ms":%'"#,
+            [], |row| row.get(0)
+        ).unwrap();
+            serde_json::from_str::<serde_json::Value>(&value).unwrap()["polled_at_ms"].clone()
+        };
+    assert!(checkpoint().as_i64().unwrap() > 0);
+
+    let owner = model.gateway(root.path(), vec![]).await;
+    status(&owner, |s| s["connections"][0]["health"] == "ready").await;
+    let saved = owner.adapter_settings().await.unwrap().remove(0);
+    let change = json!({"name":NAME,"revision":saved.revision,"settings":fixture.settings(true)});
+    dispatch(&owner, "messaging.profile.telegram.update", &change, true)
+        .await
+        .unwrap();
+    until(|| !fixture.requests("setWebhook").is_empty()).await;
+    let state = status(&owner, |s| s["connections"][0]["health"] == "ready").await;
+    assert_eq!(state["connections"][0]["gap"], false);
+    let first = message(55, 42, "push");
+    assert_eq!(
+        fixture.receive(&owner, &first, true).await,
+        StatusCode::NO_CONTENT
+    );
+    wait_for_sent_replies(&owner, 1).await;
+    owner.shutdown().await.unwrap();
+    assert!(checkpoint().is_null());
+    assert_eq!(model.requests().len(), 1);
+}

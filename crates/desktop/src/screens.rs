@@ -590,6 +590,12 @@ async fn hud_band_takes_clicks_and_typing() {
     app.hud.on = true;
     let id = iced::window::Id::unique();
     app.hud.window = Some(id);
+    {
+        let mut fonts = iced::advanced::graphics::text::font_system().write().unwrap();
+        for bytes in appearance::UI_FONT_FILES {
+            fonts.load_font(std::borrow::Cow::Borrowed(bytes));
+        }
+    }
     let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap();
     let size = iced::Size::new(super::hud::WIDTH, super::hud::HEIGHT);
     let mut cache = iced_runtime::user_interface::Cache::new();

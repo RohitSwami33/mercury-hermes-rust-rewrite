@@ -1305,6 +1305,38 @@ fn apply_pending(
     Ok(())
 }
 
+// A message callback can carry both the operation key and the final provider ID.
+// Neither may contradict a receipt we have already bound in this destination.
+// Group sends have independent per-recipient receipts and a shared parent ID.
+fn conflicting_message_receipt(
+    tx: &Connection,
+    connection: &str,
+    dest: &str,
+    id: &str,
+    ordinal: u32,
+    part: &DeliveryPart,
+    update: &EffectObservation,
+) -> Result<bool> {
+    let (EffectIdentity::OperationKey(_), Some(receipt)) = (&update.identity, &update.receipt)
+    else {
+        return Ok(false);
+    };
+    if !part.effect.recipients.is_empty()
+        || part.effect.operation.receipt_kind() != Some(ReceiptKind::Message)
+    {
+        return Ok(false);
+    }
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messaging_effect_identifiers
+           WHERE delivery=?1 AND ordinal=?2 AND kind='provider' AND value!=?3)
+         OR EXISTS(SELECT 1 FROM messaging_effect_identifiers
+           WHERE connection=?4 AND destination=?5 AND kind='provider' AND value=?3
+           AND (delivery!=?1 OR ordinal!=?2))",
+        params![id, ordinal, receipt, connection, dest],
+        |row| row.get(0),
+    )?)
+}
+
 fn apply_observation(
     tx: &Transaction<'_>,
     connection: &str,
@@ -1353,6 +1385,9 @@ fn apply_observation(
     if let Some(recipient) = &update.recipient
         && !part.effect.recipients.contains(recipient)
     {
+        return Ok(false);
+    }
+    if conflicting_message_receipt(tx, connection, dest, id, *ordinal, &part, update)? {
         return Ok(false);
     }
     store_provider_status(tx, id, *ordinal, update)?;

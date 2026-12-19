@@ -70,6 +70,63 @@ struct Document {
 #[derive(Clone)]
 pub struct EndpointStore {
     dir: PathBuf,
+    profile: Option<PathBuf>,
+}
+
+/// A single profile's endpoint records and provider-module output for one
+/// lookup. Names, routes and keys must come from the same observation.
+pub struct EndpointSnapshot {
+    saved: Document,
+    configured: Vec<crate::models::ConfiguredEndpoint>,
+}
+
+impl EndpointSnapshot {
+    pub fn profiles(&self) -> Vec<EndpointProfile> {
+        let mut endpoints: Vec<_> = self.saved.endpoints.iter().map(public).collect();
+        for entry in &self.configured {
+            if !endpoints.iter().any(|profile| profile.id == entry.id) {
+                endpoints.push(EndpointProfile {
+                    id: entry.id.clone(), name: entry.name.clone(), base_url: entry.config.base_url.clone(),
+                    model: entry.config.model.clone(), has_key: !entry.config.api_key.is_empty(),
+                    kind: entry.config.kind, protocol: None, native: None,
+                });
+            }
+        }
+        endpoints
+    }
+
+    /// Decrypt just the selected record. A native entry, even a cleared one,
+    /// shadows a module entry with the same ID.
+    pub fn config(&self, id: &str) -> Result<Config> {
+        if let Some(record) = self.saved.endpoints.iter().find(|record| record.id == id) {
+            return record.config();
+        }
+        self.configured.iter().find(|entry| entry.id == id)
+            .map(|entry| entry.config.clone()).context("Saved endpoint no longer exists")
+    }
+}
+
+impl Record {
+    fn config(&self) -> Result<Config> {
+        ensure!(
+            scope_for(&self.base_url, self.kind)? == self.scope,
+            "Saved credential scope does not match its endpoint"
+        );
+        Ok(Config {
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            api_key: crate::secret::unseal(&self.api_key)?,
+            kind: self.kind,
+            commandcode_env_zdr: None,
+            cliproxyapi: if self.cliproxyapi.is_empty() {
+                None
+            } else {
+                let json = crate::secret::unseal(&self.cliproxyapi)?;
+                Some(std::sync::Arc::new(serde_json::from_str(&json)
+                    .context("Saved CLIProxyAPI settings could not be read")?))
+            },
+        })
+    }
 }
 
 pub fn scope(base: &str) -> Result<String> {
@@ -94,11 +151,18 @@ impl EndpointStore {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
-        Ok(Self {
-            dir: dir.canonicalize()?,
-        })
+        // Canonicalization would turn a bare "providers" path into an
+        // implicit profile binding to the process working directory.
+        let canonical = dir.canonicalize()?;
+        let profile = dir.parent().filter(|home| !home.as_os_str().is_empty())
+            .and_then(|_| canonical.parent()).map(Path::to_owned);
+        Ok(Self { dir: canonical, profile })
     }
     pub fn list(&self) -> Result<Vec<EndpointProfile>> {
+        Ok(self.snapshot()?.profiles())
+    }
+
+    pub fn snapshot(&self) -> Result<EndpointSnapshot> {
         let _guard = self.lock()?;
         let mut doc = self.read()?;
         // Protect keys saved by versions that stored them as text.
@@ -111,51 +175,25 @@ impl EndpointStore {
         if changed {
             self.write(&doc)?;
         }
-        let mut endpoints: Vec<_> = doc.endpoints.iter().map(public).collect();
+        // Provider modules run outside the native file lock and only for the
+        // directory bound to this store. Never consult a default profile here.
         drop(_guard);
-        let configured = self.configured();
-        for entry in configured {
-            if !endpoints.iter().any(|profile| profile.id == entry.id) {
-                endpoints.push(EndpointProfile {
-                    id: entry.id, name: entry.name, base_url: entry.config.base_url,
-                    model: entry.config.model, has_key: !entry.config.api_key.is_empty(), kind: entry.config.kind,
-                    protocol: None, native: None,
-                });
-            }
-        }
-        Ok(endpoints)
+        Ok(EndpointSnapshot { saved: doc, configured: self.configured() })
     }
 
     fn configured(&self) -> Vec<crate::models::ConfiguredEndpoint> {
-        self.dir.parent().map_or_else(Vec::new, crate::models::configured_cliproxyapi)
+        self.profile.as_deref().map_or_else(Vec::new, crate::models::configured_cliproxyapi)
     }
 
     pub fn config(&self, id: &str) -> Result<Config> {
-        let _guard = self.lock()?;
+        let guard = self.lock()?;
         let doc = self.read()?;
-        let Some(record) = doc.endpoints.iter().find(|record| record.id == id) else {
-            drop(_guard);
-            return self.configured().into_iter().find(|entry| entry.id == id)
-                .map(|entry| entry.config).context("Saved endpoint no longer exists");
-        };
-        ensure!(
-            scope_for(&record.base_url, record.kind)? == record.scope,
-            "Saved credential scope does not match its endpoint"
-        );
-        Ok(Config {
-            base_url: record.base_url.clone(),
-            model: record.model.clone(),
-            api_key: crate::secret::unseal(&record.api_key)?,
-            kind: record.kind,
-            commandcode_env_zdr: None,
-            cliproxyapi: if record.cliproxyapi.is_empty() {
-                None
-            } else {
-                let json = crate::secret::unseal(&record.cliproxyapi)?;
-                Some(std::sync::Arc::new(serde_json::from_str(&json)
-                    .context("Saved CLIProxyAPI settings could not be read")?))
-            },
-        })
+        if let Some(record) = doc.endpoints.iter().find(|record| record.id == id) {
+            return record.config();
+        }
+        drop(guard);
+        self.configured().into_iter().find(|entry| entry.id == id)
+            .map(|entry| entry.config).context("Saved endpoint no longer exists")
     }
     pub(crate) fn pool_config(&self, id: &str) -> Result<Config> {
         let _guard = self.lock()?;
@@ -204,7 +242,8 @@ impl EndpointStore {
             return Ok((id.to_owned(), config, group.map(str::to_owned)));
         }
 
-        let mut profiles = self.list()?;
+        let snapshot = self.snapshot()?;
+        let mut profiles = snapshot.profiles();
         profiles.sort_by_key(|profile| std::cmp::Reverse(profile.id.len()));
         let mut known = None;
         let mut dynamic = None;
@@ -219,7 +258,7 @@ impl EndpointStore {
             } else {
                 continue;
             };
-            let config = self.config(&profile.id)?;
+            let config = snapshot.config(&profile.id)?;
             let recognized = group.is_none_or(|group| {
                 config.cliproxyapi.as_deref().is_some_and(|settings| settings.groups.contains_key(group))
                     || crate::models::cached_catalog(&config).is_some_and(|models| {
@@ -251,6 +290,17 @@ impl EndpointStore {
             .transpose()
     }
     pub fn save(&self, id: Option<&str>, name: &str, config: &Config) -> Result<EndpointProfile> {
+        self.save_inner(id, name, config, None)
+    }
+
+    /// Replace a provider and its native route in the same file commit.
+    /// An empty route explicitly clears the previous model's protocol.
+    pub fn save_with_route(&self, id: &str, name: &str, config: &Config, route: &NativeRoute) -> Result<EndpointProfile> {
+        route.validate()?;
+        self.save_inner(Some(id), name, config, Some(route))
+    }
+
+    fn save_inner(&self, id: Option<&str>, name: &str, config: &Config, route: Option<&NativeRoute>) -> Result<EndpointProfile> {
         config.validate()?;
         ensure!(
             !crate::portal::is_portal(&config.base_url),
@@ -304,8 +354,11 @@ impl EndpointStore {
                 _ => String::new(),
             },
             protocol: None,
-            native: doc.endpoints.iter().find(|record| record.id == id)
-                .and_then(Record::native_route),
+            native: match route {
+                Some(route) => (!route.is_empty()).then(|| route.clone()),
+                None => doc.endpoints.iter().find(|record| record.id == id)
+                    .and_then(Record::native_route),
+            },
         };
         let result = public(&record);
         if let Some(index) = doc.endpoints.iter().position(|existing| existing.id == id) {
@@ -635,6 +688,75 @@ mod tests {
         let document: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.path().join("endpoints.json")).unwrap()).unwrap();
         assert!(document["endpoints"][0].get("protocol").is_none());
         assert_eq!(document["endpoints"][0]["native"]["protocol"], "responses");
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_key_label_and_route_together_across_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let mut config = Config {
+            base_url: crate::OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "first-fixture".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        };
+        let route = NativeRoute { protocol: Some("responses".into()), ..Default::default() };
+        store.save_with_route("active", "First", &config, &route).unwrap();
+        let first = store.snapshot().unwrap();
+        config.api_key = "second-fixture".into();
+        let invalid = NativeRoute { protocol: Some("invalid protocol".into()), ..Default::default() };
+        assert!(store.save_with_route("active", "Invalid", &config, &invalid).is_err());
+        assert!(store.config("active").unwrap().api_key == "first-fixture");
+        store.save_with_route("active", "Second", &config, &NativeRoute::default()).unwrap();
+        let second = store.snapshot().unwrap();
+        let (id, selected, group) = store.model_route("active").unwrap();
+        assert_eq!(id, "active");
+        assert!(selected.api_key == "second-fixture");
+        assert!(group.is_none());
+        store.remove("active").unwrap();
+
+        let original = &first.profiles()[0];
+        assert_eq!(original.name, "First");
+        assert_eq!(original.native.as_ref(), Some(&route));
+        assert!(first.config("active").unwrap().api_key == "first-fixture");
+        assert!(first.config("other").is_err());
+        assert_eq!(second.profiles()[0].name, "Second");
+        assert!(second.profiles()[0].native.is_none());
+        assert!(second.config("active").unwrap().api_key == "second-fixture");
+        assert!(!serde_json::to_string(&second.profiles()).unwrap().contains("second-fixture"));
+        assert!(store.snapshot().unwrap().config("active").is_err());
+    }
+
+    #[test]
+    fn a_cleared_native_record_shadows_a_module_key_with_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let config = Config {
+            base_url: "https://example.test/v1".into(),
+            model: "fixture-model".into(),
+            api_key: "module-fixture".into(),
+            ..Default::default()
+        };
+        store.save_cleared("active", "Cleared", &config).unwrap();
+        let mut snapshot = store.snapshot().unwrap();
+        for id in ["active", "second"] {
+            snapshot.configured.push(crate::models::ConfiguredEndpoint {
+                id: id.into(), name: "Module".into(), config: config.clone(),
+                preferred: false, default_group: None,
+            });
+        }
+        let profiles = snapshot.profiles();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].name, "Cleared");
+        assert!(!profiles[0].has_key);
+        assert!(snapshot.config("active").unwrap().api_key.is_empty());
+        assert!(profiles[1].has_key);
+        assert!(snapshot.config("second").unwrap().api_key == "module-fixture");
+        assert!(snapshot.config("absent").is_err());
+        snapshot.saved.endpoints[0].scope = "https://different.test/v1".into();
+        assert!(snapshot.config("active").is_err());
     }
 
     #[test]

@@ -9,7 +9,7 @@ fn row_text(row: &Value) -> &str {
         .unwrap_or_default()
 }
 
-fn submission(row: &Value) -> Option<String> {
+pub(super) fn submission(row: &Value) -> Option<String> {
     let metadata = &row["display_metadata"];
     let decoded = metadata
         .as_str()

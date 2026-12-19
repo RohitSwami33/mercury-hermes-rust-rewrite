@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 /// Fake chat-completions endpoint answering one streamed chunk, capturing
 /// the last request body so tests can prove the snapshot reached the model.
-async fn btw_model(
+pub(super) async fn btw_model(
     axum::extract::State(captured): axum::extract::State<Arc<std::sync::Mutex<Value>>>,
     Json(body): Json<Value>,
 ) -> axum::response::Response {

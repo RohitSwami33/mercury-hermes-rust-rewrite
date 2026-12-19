@@ -176,6 +176,7 @@ impl AdapterFactory for Factory {
                     prepare_resources: true,
                     ..EffectCapabilities::default()
                 },
+                prompt_text: crate::outbound::PROMPT_TEXT,
                 ..Capabilities::TEXT
             },
         }
@@ -651,6 +652,10 @@ impl Connection {
                     })
             })
             .map(str::to_owned);
+        // Only a callback without an operation key can rely on the WAMID alone.
+        if receipt.get("biz_opaque_callback_data").is_some() && operation.is_none() {
+            return intake::refuse(ingress, &key, "invalid_operation_key");
+        }
         outbound::observe_status(
             ingress,
             common::room(&actor, false),
