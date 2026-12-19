@@ -57,6 +57,29 @@ fn set_workspace_root_moves_tool_invocation_to_the_new_root() {
 }
 
 #[test]
+fn adopting_a_directory_keeps_observations_and_approval_private() {
+    let (old, mut current) = workspace();
+    let (target, opened) = workspace();
+    std::fs::write(old.path().join("item"), "old").unwrap();
+    std::fs::write(target.path().join("item"), "new").unwrap();
+    let _ = read(&current, "item");
+    let _ = read(&opened, "item");
+    current.write_approved = true;
+    current.hinted.lock().unwrap().insert(old.path().to_owned());
+    let prior = current.clone();
+    current.adopt_workspace(&opened);
+    assert_eq!(current.root, opened.root);
+    assert_eq!(current.input_root, opened.input_root);
+    assert!(Arc::ptr_eq(&current.dir, &opened.dir));
+    assert!(!current.write_approved);
+    assert!(current.hinted.lock().unwrap().is_empty());
+    assert!(current.observations.lock().unwrap().is_empty());
+    assert!(!prior.observations.lock().unwrap().is_empty());
+    assert!(!opened.observations.lock().unwrap().is_empty());
+    assert!(read(&current, "item")["content"].as_str().unwrap().contains("new"));
+}
+
+#[test]
 fn file_tools_protect_only_profile_root_migration_state() {
     let (dir, context) = workspace();
     let profile = dir.path().join("profiles/selected");

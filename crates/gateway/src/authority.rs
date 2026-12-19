@@ -551,6 +551,11 @@ impl Authority {
         })
     }
 
+    // Admission and a deferred FIFO claim can straddle a new delegation.
+    fn loop_ready(&self, session: &LiveSession) -> bool {
+        self.session_loop.as_ref().is_some_and(|state| !state.waiting_for_child(session))
+    }
+
     /// Start the FIFO head and the compatible queued prefix behind it as one execution,
     /// at one generation, in one durable write. `allow_loop` is answered once, for a
     /// scheduled head only; a loop wake is never batched with anything else.
@@ -1294,11 +1299,10 @@ impl Shared {
                 {
                     return Ok(existing.value(&self.profile_id, &sid, self.authority_epoch, false));
                 }
-                let blocked = summary.archived || summary.bot.as_deref().is_some_and(|bot| bot.starts_with("group:"));
                 let due = view.authority.session_loop.as_ref().filter(|state| {
-                    state.due(chrono::Utc::now().timestamp_millis()).as_ref() == Some(occurrence)
+                    state.due_for(&session, chrono::Utc::now().timestamp_millis()).as_ref() == Some(occurrence)
                 });
-                let Some(state) = due.filter(|_| !blocked) else {
+                let Some(state) = due.filter(|_| session_loop::eligible(&summary)) else {
                     return Ok(json!({"status":"stale"}));
                 };
                 candidate.text = state.wake_prompt(occurrence);
@@ -1394,6 +1398,7 @@ impl Shared {
                         }
                     }
                     self.library.session(&sid).is_ok_and(|summary| !summary.archived)
+                        && view.authority.loop_ready(&session)
                 }, &|receipt| self.submitter_admits(&summary, receipt))
             };
             if claim.is_none() && next.cancel_unavailable_hosted_queue(self.hosted_rooms) {
@@ -1522,6 +1527,9 @@ impl Shared {
         let mut catalog = None;
         let drain = !matches!(source, QueueClaimSource::Connector);
         let Some(claim) = next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, drain, || {
+            if !view.authority.loop_ready(session) {
+                return false;
+            }
             // Archive takes the opposite lock order. A busy catalog leaves the
             // loop queued for the scheduler to retry.
             catalog = self.catalog_edits.try_lock().ok();

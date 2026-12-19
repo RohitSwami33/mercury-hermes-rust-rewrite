@@ -38,7 +38,8 @@ fn quoted() -> &'static Regex {
 /// True when a provider's error text says the endpoint does not have the requested model.
 pub(super) fn names_missing_model(message: &str) -> bool {
     let text = message.to_ascii_lowercase();
-    !text.is_empty() && (PHRASES.iter().any(|phrase| text.contains(phrase)) || quoted().is_match(&text))
+    !text.is_empty() && !text.contains("model parameter")
+        && (PHRASES.iter().any(|phrase| text.contains(phrase)) || quoted().is_match(&text))
 }
 
 #[cfg(test)]
@@ -54,7 +55,15 @@ mod tests {
         for (status, code, message, expected, fallback) in [
             (400, "invalid_request_error", "Tool 'x' does not exist", FailureKind::Rejection, false),
             (400, "unsupported_parameter", "Invalid model parameter: temperature", FailureKind::Rejection, false),
+            (400, "unsupported_parameter", "Unsupported model parameter: temperature", FailureKind::Rejection, false),
+            (400, "unknown_parameter", "Unknown model parameter: top_p", FailureKind::Rejection, false),
+            (400, "", "Unsupported model parameter: temperature", FailureKind::Rejection, false),
+            (400, "", "Unknown model parameter: top_p", FailureKind::Rejection, false),
+            (400, "unsupported_parameter", "model not found", FailureKind::Rejection, false),
+            (400, "unknown_parameter", "model not found", FailureKind::Rejection, false),
             (404, "model_not_found", "This deployment is unavailable", FailureKind::ModelNotFound, true),
+            (400, "invalid_request_error", "Unsupported model: retired", FailureKind::ModelNotFound, true),
+            (400, "invalid_request_error", "Unknown model 'retired'", FailureKind::ModelNotFound, true),
             (400, "authentication_error", "Invalid access token: model 'retired' does not exist", FailureKind::Authentication, true),
         ] {
             let error = provider_error(&json!({"status":status,"error":{"code":code,"message":message}}));
@@ -64,6 +73,8 @@ mod tests {
         assert!(names_missing_model("Model 'retired' does not exist"));
         assert!(names_missing_model("Model 'retired' is unavailable"));
         assert!(names_missing_model("Invalid model name: retired"));
+        assert!(!names_missing_model("Unsupported model parameter: temperature"));
+        assert!(!names_missing_model("Unknown model parameter: top_p"));
         assert_eq!(kind(StatusCode::BAD_REQUEST, "invalid api key: the provided key does not exist"), FailureKind::Authentication);
     }
 
