@@ -160,7 +160,7 @@ The server selects only `hermes-gateway-v1`. Tickets expire after 30 seconds and
 
 For legacy JSON-RPC clients, open `/api/ws?ticket=<fresh ticket>` without `native_dial`, or send the token in the upgrade's bearer/session-token header. The legacy `?token=` path is also supported for existing clients; prefer a one-use ticket so the reusable credential does not enter a URL.
 
-Hermes Mobile can use the deployment token to request a ticket and open the legacy socket. Direct local token sockets retain their existing restrictions. With an owner ticket the client can list saved chats and projects and run `/status` on an attached chat. The command catalog uses a map for `skills`. Transcript rows include `api_content: null` so clients can decode the row without exposing provider replay data.
+Hermes Mobile can use the deployment token to request a ticket and open the legacy socket. Before opening a chat, Hermes Mobile can also use the local gateway token directly to discover the current profile with `profiles.list`. On this connection `groups.capabilities` reports an empty method list. Neither probe grants group access or profile management. With an owner ticket the client can list saved chats and projects and run `/status` on an attached chat. The command catalog uses a map for `skills`. Transcript rows include `api_content: null` so clients can decode the row without exposing provider replay data.
 
 The owner can read the current profile's inventories with `GET /api/skills`, `GET /api/cron/jobs`, `GET /api/mcp/servers`, `GET /api/providers` and `GET /api/plugins`. These routes provide listings only. They do not load Python device plugins or pair phones.
 

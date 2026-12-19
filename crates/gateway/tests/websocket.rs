@@ -1989,7 +1989,27 @@ async fn ticket_auth_is_single_use_and_boundaries_fail_closed() {
     // Stock clients read -32601 as "this gateway lacks the method", on either connection.
     let mut legacy = Client::legacy(&gateway).await;
     assert_eq!(legacy.call("python.exec", json!({})).await["error"]["code"], -32601);
-    let refused = legacy.call("profiles.list", json!({})).await;
+    // The mobile client opens its agent before it has a session handle.
+    for params in [
+        json!({"include_sessions":true}),
+        json!({"profile":"default","include_sessions":true}),
+    ] {
+        let listed = legacy.ok("profiles.list", params).await;
+        assert_eq!(listed["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["profiles"][0]["name"], "default");
+    }
+    let caps = legacy.ok("groups.capabilities", json!({})).await;
+    assert_eq!(caps["methods"], json!([]));
+    assert_eq!(caps["driver"], false);
+    for method in ["profiles.list", "groups.capabilities"] {
+        let reply = legacy.call(method, json!({"profile":"another"})).await;
+        assert_eq!(reply["error"]["data"]["reason"], "unsupported_profile");
+    }
+    for method in ["groups.list_all", "groups.create", "profiles.create", "projects.tree"] {
+        let reply = legacy.call(method, json!({"name":"blocked"})).await;
+        assert!(reply.get("error").is_some(), "{method}: {reply}");
+    }
+    let refused = legacy.call("profiles.describe", json!({})).await;
     assert_eq!(refused["error"]["code"], 4001);
     assert_eq!(refused["error"]["data"]["reason"], "unsupported_control");
     legacy.socket.close(None).await.unwrap();

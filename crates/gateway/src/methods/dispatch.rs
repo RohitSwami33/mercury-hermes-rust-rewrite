@@ -436,7 +436,8 @@ impl Shared {
                 | "plugins.list" | "mcp.servers.list" | "cron.status")
                 || (matches!(method, "plugins.manage" | "cron.manage")
                     && (params["action"].is_null() || params["action"] == "list")));
-        startup_read || stock_read
+        let discovery = method == "profiles.list" && peer.legacy_owner(crate::permissions::SocketAuth::DirectLocalToken);
+        startup_read || stock_read || discovery
     }
 
     fn check_profile_control(method: &str, params: &Value, peer: &Peer) -> Result<(), RpcError> {

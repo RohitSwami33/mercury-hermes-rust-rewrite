@@ -1548,7 +1548,7 @@ async fn mobile_token_can_read_project_tree_but_cannot_change_profile_state() {
     let dir = tempfile::tempdir().unwrap();
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), Config::from_env())).await.unwrap();
     let mut principal = crate::permissions::Principal::full(gateway.shared.profile_id.clone(), "owner".into());
-    principal.stock_profile_ticket = true;
+    principal.socket_auth = Some(crate::permissions::SocketAuth::Ticket);
     let mobile = Peer { canonical: false, provider_admin: true, principal: Some(principal), ..peer(false) };
     let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &mobile).await;
     let session = gateway.shared.library.create_session(None, Some("Mobile fixture")).unwrap();
