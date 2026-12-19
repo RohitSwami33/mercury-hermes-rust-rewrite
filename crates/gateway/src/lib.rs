@@ -2838,7 +2838,24 @@ impl Shared {
         Ok(json!({"lines":lines,"nous_lines":[],"nous_route":nous_route,"nous_usage":Value::Null}))
     }
 
-    async fn create(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+    fn hidden_mobile_chat(params: &Value, peer: &Peer) -> Result<bool, RpcError> {
+        let flag = |name: &str| match &params[name] {
+            Value::Null => Ok(false),
+            Value::Bool(value) => Ok(*value),
+            _ => Err(RpcError::invalid(format!("{name} must be boolean"))),
+        };
+        let hidden = flag("hidden")?;
+        let follow = flag("follow_profile_config")?;
+        if !hidden && !follow { return Ok(false); }
+        if !hidden || !follow || !peer.legacy_owner(permissions::SocketAuth::DirectLocalToken)
+            || ["model", "provider", "generation_options", "reasoning_effort"].iter().any(|key| !params[*key].is_null())
+        {
+            return Err(RpcError::unsupported("Only hidden mobile chats using profile defaults are supported"));
+        }
+        Ok(true)
+    }
+
+    fn validate_create_options(params: &Value, peer: &Peer) -> Result<bool, RpcError> {
         reject_options(
             params,
             &[
@@ -2857,9 +2874,7 @@ impl Shared {
             ],
         )?;
         for name in [
-            "hidden",
             "room_plumbing",
-            "follow_profile_config",
             "yolo",
             "safe_mode",
             "ignore_rules",
@@ -2882,6 +2897,11 @@ impl Shared {
                 "Service tier selection is not implemented by this provider runtime",
             ));
         }
+        Self::hidden_mobile_chat(params, peer)
+    }
+
+    async fn create(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        let hidden = Self::validate_create_options(params, peer)?;
         let provider_name = optional_string(params, "provider")?.unwrap_or_default();
         let mut provider = self.select_model_provider(provider_name, peer.local_native)?;
         let title = optional_string(params, "title")?
@@ -2959,12 +2979,20 @@ impl Shared {
         } else if options.provider_group.is_some() {
             return Err(RpcError::invalid("Provider groups require CLIProxyAPI"));
         }
+        // A hidden client chat resolves the profile route on open. Persisting a
+        // named endpoint or an unbound group would pin the old profile choice.
+        if hidden {
+            provider.endpoint = None;
+            provider.group = None;
+            options.provider_group = None;
+        }
         let mut creation = json!({"title":title,"model":model,"cwd":cwd,"source":source});
         if let Some(endpoint) = &provider.endpoint { creation["provider"] = json!(endpoint); }
         if let Some(project) = project { creation["project_id"] = json!(project); }
         if params.get("generation_options").is_some() || params.get("reasoning_effort").is_some() || provider.group.is_some() {
             creation["generation_options"] = json!(options);
         }
+        if hidden { creation["hidden"] = json!(true); }
         let fingerprint = creation.to_string();
         // One admission lock covers durable lookup and creation, including reconnect retries.
         let mut creates = self.creates.lock().await;
@@ -3007,7 +3035,7 @@ impl Shared {
             let local_backend = (peer.local_native && matches!(source, "cli" | "tui" | "gui"))
                 .then(|| shell_exec::backend(self.library.root()));
             let summary = self.member_create_publication(peer.member, project, || {
-                self.library.create_initialized_session_with_workspace(project, Some(title), key.as_deref(), |summary, project_workspace| {
+                self.library.create_client_session(project, title, key.as_deref(), hidden, |summary, project_workspace| {
                 if summary.directory.join("gateway.json").exists() {
                     let existing = Settings::read(&summary.directory)?;
                     if let Some(conflict) = catalog::commit_conflict(&existing, &prepared) {

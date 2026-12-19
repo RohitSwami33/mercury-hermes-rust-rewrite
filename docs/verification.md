@@ -165,6 +165,8 @@ For Chinese release testing, start with an empty library in each script. Select 
 
 ## Notes
 
+The Mobile hidden-chat WebSocket regression checks visibility, active selection, idempotent retries and rejected overrides. See `mobile_hidden_chat_keeps_active_session_and_visibility_on_retry` in [the gateway WebSocket tests](../crates/gateway/tests/websocket.rs).
+
 For [#321](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/321), run `cargo test --locked -p mercury-library --lib messaging_` and `cargo test --locked -p mercury-desktop --lib platforms::tests`. These tests use local fixtures. A live claim also needs the [per-platform conversation, replay, delivery and revocation checks](../crates/gateway/ADAPTER_CONTRACT.md#package-migration-and-labs).
 
 Check the applicable scope when interpreting results. A focused in-process test and a fresh gateway restart exercise different stages of the same workflow.
