@@ -9,9 +9,11 @@ async fn private_notes_check_profile_revision_and_provider_without_a_timeline() 
             model: "fixture".into(),
             ..Default::default()
         };
-        Gateway::start(GatewayConfig::new(path, config))
-            .await
-            .unwrap()
+        // The stock capture worker also opens the selected provider on its own
+        // timer. Only the RPC and the explicit positive control may open it here.
+        let mut gateway = GatewayConfig::new(path, config);
+        gateway.manual_memory_capture = true;
+        Gateway::start(gateway).await.unwrap()
     };
     let root = dir.path().join("first");
     let gateway = start(&root).await;
@@ -119,6 +121,7 @@ async fn private_notes_check_profile_revision_and_provider_without_a_timeline() 
             .is_err()
     );
     // Explicit selection permits enrollment during an agent turn, never during review.
+    assert!(crate::lock(&restarted.shared.memory_task).is_none());
     let plugin = std::sync::Arc::new(RecordingPlugin::default());
     assert!(
         restarted

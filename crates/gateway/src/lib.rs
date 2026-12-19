@@ -268,6 +268,8 @@ pub struct GatewayConfig {
     telegram_transport: Option<Arc<dyn mercury_telegram::Transport>>,
     #[cfg(test)]
     oauth_fixture: Option<String>,
+    #[cfg(test)]
+    manual_memory_capture: bool,
 }
 
 impl GatewayConfig {
@@ -295,6 +297,8 @@ impl GatewayConfig {
             telegram_transport: None,
             #[cfg(test)]
             oauth_fixture: None,
+            #[cfg(test)]
+            manual_memory_capture: false,
         }
     }
 }
@@ -705,7 +709,10 @@ impl Gateway {
         shared.skill_curator.note_activity();
         shared.gateway_tasks.spawn(skill_curator::run(shared.clone()));
         plugin_updates::start(shared.clone());
-        if stock_plugins::has_memory_plugin() {
+        let capture_memory = stock_plugins::has_memory_plugin();
+        #[cfg(test)]
+        let capture_memory = capture_memory && !config.manual_memory_capture;
+        if capture_memory {
             let owner = shared.clone();
             *lock(&shared.memory_task) = Some(tokio::spawn(owner.run_memory_capture()));
             shared.selected_memory().await;
