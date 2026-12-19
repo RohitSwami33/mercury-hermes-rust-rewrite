@@ -1,5 +1,7 @@
 use super::*;
 
+mod notes;
+
 #[tokio::test]
 async fn profile_project_and_usage_responses_match_the_stored_state() {
     let dir = tempfile::tempdir().unwrap();

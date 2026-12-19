@@ -11,6 +11,8 @@ pub(super) struct NativeSlot {
     bots: StdMutex<HashMap<String, Arc<NativeSlot>>>,
     enroll: bool,
     active: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(super) test_plugin: std::sync::OnceLock<Arc<dyn mercury_library::memory_plugin::MemoryPlugin>>,
     pub(super) wake: tokio::sync::Notify,
 }
 
@@ -42,6 +44,8 @@ impl NativeSlot {
             bots: StdMutex::new(HashMap::new()),
             enroll,
             active: false.into(),
+            #[cfg(test)]
+            test_plugin: Default::default(),
             wake: tokio::sync::Notify::new(),
         })
     }
@@ -102,12 +106,20 @@ impl NativeSlot {
         lock(&self.provider).config.clone()
     }
 
+    fn plugin(&self) -> Option<&dyn mercury_library::memory_plugin::MemoryPlugin> {
+        #[cfg(test)]
+        if let Some(plugin) = self.test_plugin.get() {
+            return Some(plugin.as_ref());
+        }
+        stock_plugins::memory_plugin()
+    }
+
     fn open_selected(
         &self,
         mounted: &mut Option<Arc<dyn MemoryStore>>,
         refresh_runtime: bool,
     ) -> Result<()> {
-        let Some(plugin) = stock_plugins::memory_plugin() else {
+        let Some(plugin) = self.plugin() else {
             return Ok(());
         };
         let configured = ProfileSettings::load(self.library.root())?.memory_provider;
@@ -295,8 +307,22 @@ impl Shared {
         .map_err(RpcError::internal)
     }
 
+    pub(super) async fn manage_notes(&self, params: &Value) -> RpcResult {
+        if self.requires_governed_memory().map_err(RpcError::internal)? {
+            return Err(RpcError::unsupported("Use the governed memory manager for this profile"));
+        }
+        // Reviewing Markdown must never open or enroll a provider.
+        let native = self.memory.active();
+        let request = params.clone();
+        let library = self.library.clone();
+        tokio::task::spawn_blocking(move || mercury_engine::memory::review::manage(&library, native, &request))
+            .await
+            .map_err(RpcError::internal)?
+            .map_err(|error| RpcError::invalid(error.to_string()))
+    }
+
     pub(super) async fn selected_memory(&self) -> Selected {
-        if !stock_plugins::has_memory_plugin() || self.requires_governed_memory().unwrap_or(true) {
+        if self.memory.plugin().is_none() || self.requires_governed_memory().unwrap_or(true) {
             return Selected::default();
         }
         let slot = self.memory.clone();

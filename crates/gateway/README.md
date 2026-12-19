@@ -742,6 +742,51 @@ Choose a provider in Desktop under **Settings → Memory & Context**, or set `me
 
 Gateway and Desktop include the Reliquary stock plugin by default. Desktop lists it under **Capabilities → Plugins**. To build without it, pass `--no-default-features` to `cargo build -p mercury-gateway` or `cargo build -p mercury-desktop`. An explicit `reliquary` selection reports that the provider is unavailable in those builds. Reliquary's MPL-2.0 license and corresponding source links are recorded in [`RELIQUARY-NOTICE`](../../RELIQUARY-NOTICE) and packaged with official releases.
 
+### Manage private Markdown notes
+
+Send a single JSON object on standard input to the local owner's `memory.notes` method.
+Both the manager and note editing work in the default build.
+
+```sh
+printf '%s\n' '{"action":"list","target":"memory"}' | mercury-gateway admin --data-dir "$PROFILE" settings memory notes --stdin
+```
+
+Use `target` of `memory` for `MEMORY.md` or `user` for `USER.md`. A list accepts
+`offset` and `limit` (1–100, default 25). Use `next_offset` for the next page.
+An inactive store returns no entries or revision. The command rejects remote
+targets. The gateway restricts this method to its private profile client.
+
+| Action | Additional fields |
+| --- | --- |
+| `list` | Optional `offset` and `limit` |
+| `add` | `expected_revision` from the current list and one note in `content` |
+| `edit` | `expected_revision`, the entry's `id` and its replacement `content` |
+| `delete` | `expected_revision` and the entry's `id` |
+
+Send private input through a protected file or pipe. Refresh the list after a
+change. Each revision belongs to one profile, provider selection and note file.
+An ID from an older list cannot select a different entry. A masked or truncated
+preview has `editable:false`. Review those entries directly in the file before
+making changes. Deletion removes the entry from the live store. Existing chat
+snapshots and prior backups can still contain it.
+
+### Optional learning timeline
+
+Build with `cargo build --locked -p mercury-gateway --features timeline` to add
+`mercury-gateway gateway skills timeline --data-dir "$PROFILE"`. The command
+reads the native skill graph and both permitted note pages over one local owner
+connection. It prints a combined view on request and stores no copy. It cannot
+edit notes, approve a proposal or bypass skill protection. Omit the feature to
+leave the plugin out of the binary.
+
+The view sorts the selected pages newest first. A note timestamp describes the
+whole file. Skill reads are grouped by revision using the last read time. Rows
+with no known time appear last. Use `--offset` for skills, `--memory-offset`
+and `--user-offset` for notes, and `--history-offset` for the selected skills'
+histories. `--limit` and `--history-limit` control page sizes. Check each
+source's next position before requesting another page. The view leaves out
+bot profiles, private review reasons, session identifiers and skill file text.
+
 ### Reliquary enrollment and capture
 
 Selecting **Reliquary** enrolls a private PHY named for the profile and `general.rel` in `plugin-data/reliquary_store/<profile>/` in the Mercury data directory, so replacing the app during an update keeps them. Each project has a named REL under that profile's `projects/` folder. Project renames update the REL filename. Renaming a profile with its gateway stopped updates the folder and PHY filename. Both operations preserve owner IDs and existing chat bindings. Filenames use filesystem-safe display names and suffixes when names collide.
