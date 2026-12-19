@@ -517,6 +517,13 @@ pub(super) async fn history(
         // Stock clients require this nullable key. Mercury keeps replay-only
         // context private and has no separate display-safe API sidecar.
         message["api_content"] = Value::Null;
+        for key in ["codex_message_items", "codex_reasoning_items", "reasoning", "reasoning_content",
+            "reasoning_details", "tool_call_id", "tool_calls", "tool_name", "token_count", "finish_reason",
+            "platform_message_id", "display_kind", "display_metadata", "display_identity", "effect_disposition",
+            "absorbed_message_uids", "tool_call_uids", "tool_call_uid"] {
+            message.as_object_mut().expect("transcript row").entry(key).or_insert(Value::Null);
+        }
+        message["observed"] = json!(0);
         if message.get("timestamp").is_none() {
             message["timestamp"] = json!(epoch_time(&summary.created_at));
         }
@@ -596,9 +603,13 @@ mod listing_tests {
         let rows = get(&format!("/api/sessions/{}/messages",good.id)).await;
         assert_eq!(rows["messages"].as_array().unwrap().len(),4);
         for row in rows["messages"].as_array().unwrap() {
+            for key in ["codex_message_items", "codex_reasoning_items", "reasoning_content", "tool_calls"] {
+                assert_eq!(row.get(key), Some(&Value::Null), "{key}");
+            }
             assert_eq!(row.get("api_content"), Some(&Value::Null));
         }
         let single = get(&format!("/api/sessions/{}/messages/1",good.id)).await;
+        assert_eq!(single["message"].get("codex_message_items"), Some(&Value::Null));
         assert_eq!(single["message"].get("api_content"), Some(&Value::Null));
         assert_eq!(rows["messages"].as_array().unwrap().iter().filter(|row|row["compacted"]==1).count(),2);
         let active = format!("/api/sessions/{}/messages?limit=1&order=latest&include_compacted=false", good.id);
