@@ -247,15 +247,26 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_the_last_tunnel_handle_closes_its_local_forward() {
+        use std::{io::Read, os::{fd::OwnedFd, unix::net::UnixStream}};
+
         let tunnel = Tunnel::fixture("http://127.0.0.1:3012", Ssh::default());
-        let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
-        let mut input = child.stdin.take().unwrap();
+        // A concurrent fork can briefly inherit a pipe reader before exec. Check
+        // the forward's echo and EOF instead of racing it with a second write.
+        let (mut stream, peer) = UnixStream::pair().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let child = Command::new("cat")
+            .stdin(OwnedFd::from(peer.try_clone().unwrap()))
+            .stdout(OwnedFd::from(peer))
+            .spawn().unwrap();
         *tunnel._guard.forward.lock().unwrap() = Some(child);
         let second = tunnel.clone();
         tunnel.close();
-        input.write_all(b"active").unwrap();
+        stream.write_all(b"active").unwrap();
+        let mut echo = [0; 6];
+        stream.read_exact(&mut echo).unwrap();
+        assert_eq!(&echo, b"active");
         second.close();
-        assert_eq!(input.write_all(b"closed").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(stream.read(&mut echo).unwrap(), 0);
     }
 
     /// Keeps the test's host key out of the user's own known_hosts.
