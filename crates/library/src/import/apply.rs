@@ -120,6 +120,9 @@ impl Library {
         }
         preview::messaging::report(self.root(), &current, &mut pending);
         pending.extend(current.items.into_iter().filter(|item| {
+            if matches!(item.kind, PreviewKind::Persona | PreviewKind::Memory) {
+                return item.disposition == Disposition::Skip;
+            }
             if item.kind == PreviewKind::Attachment {
                 return !item.destination.as_ref().is_some_and(|target| copied_attachments.contains(target));
             }
@@ -129,8 +132,6 @@ impl Library {
                     PreviewKind::Project
                         | PreviewKind::Conversation
                         | PreviewKind::Continuation
-                        | PreviewKind::Persona
-                        | PreviewKind::Memory
                         | PreviewKind::Skill
                         | PreviewKind::Routine
                         | PreviewKind::Settings

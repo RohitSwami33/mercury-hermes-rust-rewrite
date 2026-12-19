@@ -55,18 +55,23 @@ impl Library {
                 ..item.clone()
             })
         };
-        let config: Value =
-            match serde_yaml::from_str(&fs::read_to_string(root.join("config.yaml"))?) {
-                Ok(config) => config,
-                Err(_) => return Ok(vec![pending(INVALID_CONFIG.into())]),
-            };
+        let bytes = memory::reviewed_bytes(root, "config.yaml", preview)?;
+        let config: Value = match serde_yaml::from_slice(&bytes) {
+            Ok(config) => config,
+            Err(_) => return Ok(vec![pending(INVALID_CONFIG.into())]),
+        };
         let defaults = serde_json::to_value(ProfileSettings::default())?;
         let (mut applied, mut kept, mut refused) = (vec![], vec![], vec![]);
         let mut seen = HashSet::new();
-        for (path, key) in SETTINGS {
-            let Some(value) = path.iter().try_fold(&config, |value, part| value.get(part)) else {
-                continue;
-            };
+        // An upstream memory toolset opt-out also covers external routes.
+        // Never select a remote connector or start a managed store on import.
+        let off = json!("off");
+        let opt_out = memory::opted_out(&config).then_some(("memory_provider", &off));
+        let settings = SETTINGS.into_iter().filter_map(|(path, key)| {
+            let value = path.iter().try_fold(&config, |value, part| value.get(part))?;
+            Some((key, value))
+        });
+        for (key, value) in settings.chain(opt_out) {
             if value.is_null()
                 || value.as_str().is_some_and(|text| text.trim().is_empty())
                 || !seen.insert(key)
