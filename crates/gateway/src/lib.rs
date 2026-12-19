@@ -71,7 +71,7 @@ mod reply_hold;
 mod turn_control;
 mod client_hello;
 mod worker_executions;
-use authority::{Authority, Receipt};
+use authority::{Authority, Claim, Receipt};
 use reply_hold::ReplyHold;
 pub use host::GatewayHost;
 use shutdown_bound::{
@@ -2074,7 +2074,7 @@ impl Shared {
                     .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
                     .map(str::to_owned)
                     .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
-                    .filter(|method| self.allows_method(peer, method)).collect();
+                    .filter(|method| peer.advertises(method)).filter(|method| self.allows_method(peer, method)).collect();
                 Ok(json!({"implementation":"mercury","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
                     "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
             }
@@ -2648,6 +2648,30 @@ impl Shared {
             ));
         }
         Ok(session)
+    }
+
+    /// The staged upload a request names, resolved under the identity that submitted it.
+    ///
+    /// A member's descriptor resolves under that member's scope; every other caller
+    /// resolves against the profile's own staging area. Resolution happens before the
+    /// preview so a refused or unavailable source writes no blob.
+    fn staged_source(
+        &self,
+        session: &LiveSession,
+        peer: &Peer,
+        params: &Value,
+    ) -> std::result::Result<Option<PathBuf>, RpcError> {
+        Ok(match params.get("staged_upload").filter(|value| !value.is_null()) {
+            Some(descriptor) => Some(
+                if let Some(member) = peer.member {
+                    upload::resolve_scoped(&session.dir, member.member(), descriptor)
+                } else {
+                    upload::resolve_staged(self.library.root(), descriptor)
+                }
+                .map_err(|_| RpcError::invalid("Invalid or unavailable staged upload"))?,
+            ),
+            None => None,
+        })
     }
 
     /// `session.detach {session_id, subscription_id, end_reason?}`: this peer hands the
@@ -3284,12 +3308,15 @@ impl Shared {
         let action = if admission { "cancel_turn" } else { "interrupt_turn" };
         let mut view = lock(&session.view);
         peer.check_native_route(&view)?;
+        let mut requested = None;
         if admission {
             let admission_id = required_string(params, "admission_id")?;
+            requested = Some(admission_id.to_owned());
             let receipt = view.authority
                 .receipts
                 .iter()
                 .find(|r| r.id == admission_id)
+                .cloned()
                 .ok_or_else(|| RpcError::new(4004, "not_found", "Admission is not retained"))?;
             if receipt.status == "terminal" {
                 return Ok(receipt.value(&self.profile_id, &id, self.authority_epoch, false));
@@ -3324,7 +3351,9 @@ impl Shared {
                 }
                 return Ok(result);
             }
-            if view.current_admission.as_deref() != Some(admission_id) {
+            // A member the running claim started answers for that one execution: a
+            // cancel addressed to it stops the turn and reports this member's receipt.
+            if !Self::answers_for_active_turn(&view, &receipt) {
                 return Err(RpcError::new(
                     4001,
                     "admission_started",
@@ -3348,11 +3377,14 @@ impl Shared {
             Self::stop_active_turn(&session, &mut view, !admission)
         })?;
         if admission {
+            // The requested member answers for itself, whether it headed the claimed
+            // snapshot or followed it in the same execution.
+            let requested = requested.as_deref().expect("the admission branch names the receipt");
             let receipt = view.authority
                 .receipts
                 .iter()
-                .find(|r| Some(&r.id) == view.current_admission.as_ref())
-                .expect("active admission retained");
+                .find(|r| r.id == requested)
+                .expect("the requested admission is retained");
             return Ok(receipt.value(&self.profile_id, &id, self.authority_epoch, false));
         }
         if peer.canonical {
@@ -3365,6 +3397,24 @@ impl Shared {
                 json!({"status":if interrupted {"interrupted"} else {"not_interrupted"},"interrupted":interrupted}),
             )
         }
+    }
+
+    /// Whether `receipt` is the receipt the running turn answers for: the claimed head,
+    /// or a member that same claim started. Independent, later input is neither, so it
+    /// keeps waiting for the next claim.
+    fn answers_for_active_turn(view: &View, receipt: &Receipt) -> bool {
+        let Some(active) = view.current_admission.as_ref() else {
+            return false;
+        };
+        if &receipt.id == active {
+            return true;
+        }
+        matches!(receipt.status.as_str(), "started" | "unknown")
+            && view
+                .authority
+                .receipts
+                .iter()
+                .any(|row| &row.id == active && row.same_execution(receipt))
     }
 
     async fn respond(&self, params: &Value, peer: &Peer) -> RpcResult {
@@ -3780,18 +3830,15 @@ impl Shared {
         admission: &Receipt,
         cause: HostedTurnUncertainty,
     ) {
-        let Some(claim) = peer_routes::active_claim(view, admission) else {
+        if peer_routes::active_claim(view, admission).is_none() {
             return;
-        };
+        }
         let (reason, message) = match cause {
             HostedTurnUncertainty::LeaseExpired => ("room_lease_expired", "The hosted room execution lease ended"),
             HostedTurnUncertainty::EffectUnconfirmed => ("hosted_effect_unconfirmed", "A dispatched tool has an unconfirmed outcome"),
         };
         let mut authority = view.authority.clone();
-        let receipt = &mut authority.receipts[claim];
-        receipt.status = "unknown".into();
-        receipt.turn_index = None;
-        receipt.result = Some(json!({"status":"unknown","reason":reason,"unknown_execution":true}));
+        authority.fence_execution_unknown(&admission.id, &json!({"status":"unknown","reason":reason,"unknown_execution":true}));
         authority.cancel_unavailable_hosted_queue(self.hosted_rooms);
         let failed = authority.persist(&session.writer, None).err();
         // A failed write leaves the started claim on disk. Recovery also marks it unknown.
@@ -3816,9 +3863,11 @@ impl Shared {
         self: Arc<Self>,
         session: Arc<LiveSession>,
         mut config: Config,
-        mut admission: Receipt,
+        claim: Claim,
         cancel: CancellationToken,
     ) -> bool {
+        let Claim { head: mut admission, members } = claim;
+        let member_ids: Vec<String> = members.iter().map(|member| member.id.clone()).collect();
         let governed = self.governed_memory_selected().unwrap_or(true);
         let restricted = admission.member_turn.is_some() || governed;
         let summary = lock(&session.summary).clone();
@@ -3826,9 +3875,9 @@ impl Shared {
         if self.publish_member_turn(admission.member_turn.as_ref(), || ()).is_err() {
             let mut view = lock(&session.view);
             let mut authority = view.authority.clone();
-            if let Some(receipt) = authority.receipts.iter_mut().find(|receipt| receipt.id == admission.id) {
-                receipt.status = "parked".into();
-                receipt.turn_index = None;
+            let members = authority.member_indices(&member_ids);
+            if !members.is_empty() {
+                authority.park_members(&members);
                 if let Some(group) = &admission.group {
                     authority.cancel_group(&group.round);
                 }
@@ -4160,16 +4209,14 @@ impl Shared {
             let open_round = view.open_group_round(admission.group.as_ref().map(|group| group.round.as_str()));
             let mut authority = view.authority.clone();
             view.revision += 1;
+            let settled = authority.member_indices(&member_ids);
             let receipt = &mut authority.receipts[claim];
             if let Some(channel) = &mut receipt.channel {
                 channel.first_tool_feedback = None;
             }
-            receipt.status = "terminal".into();
-            receipt.outcome = Some(status.into());
-            receipt.result = Some(payload.clone());
             receipt.capture = capture;
-            receipt.committed_ns = committed_ns;
             receipt.python_delivery = python_capture;
+            authority.settle_members(&settled, status, &payload, committed_ns);
             if status != "complete" && let Some(group) = &admission.group { authority.cancel_group(&group.round); }
             if let Some(occurrence) = &admission.loop_occurrence
                 && let Some(state) = authority.session_loop.as_mut()
@@ -4212,14 +4259,7 @@ impl Shared {
                 Ok(result) => result,
                 Err(_) => {
                     payload = json!({"text":"","status":"interrupted","error":"Teams access changed","partial":true});
-                    if let Some(receipt) = authority.receipts.iter_mut().find(|receipt| receipt.id == admission.id) {
-                        receipt.outcome = Some("interrupted".into());
-                        receipt.turn_index = None;
-                        receipt.committed_ns = None;
-                        receipt.capture = None;
-                        receipt.python_delivery = None;
-                        receipt.result = Some(payload.clone());
-                    }
+                    authority.interrupt_members(&settled, &payload);
                     if let Some(group) = &admission.group { authority.cancel_group(&group.round); }
                     history = prior.clone();
                     if hosted {
@@ -4243,7 +4283,7 @@ impl Shared {
                 // marks the started receipt unknown instead of retrying the turn.
                 let cause = storage_notice::cause(&error);
                 eprintln!("Could not commit turn {} ({})", admission.id, cause.code());
-                view.authority.receipts[claim].status = "unknown".into();
+                view.authority.mark_members_unknown(&settled);
                 view.current_admission = None;
                 view.correction_receipts.clear();
                 payload = json!({
