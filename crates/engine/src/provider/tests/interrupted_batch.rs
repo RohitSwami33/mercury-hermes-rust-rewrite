@@ -120,6 +120,28 @@ async fn missing_results_are_unconfirmed_only_in_provider_replay() -> Result<()>
 }
 
 #[test]
+fn a_stopped_reply_keeps_the_stop_notice_without_an_empty_frame() {
+    for text in ["", " \t\n", "Saved the first draft."] {
+        let mut turn = batch("first");
+        turn.status = Status::Interrupted;
+        turn.entries = vec![Entry::Assistant {
+            text: text.into(),
+            calls: vec![],
+            continuation: None,
+        }];
+        let mut history = History::default();
+        history.turns.push(turn);
+        let sent = messages(&history, std::path::Path::new(".")).unwrap();
+        let replies: Vec<_> = sent.iter().filter(|m| m["role"] == "assistant").collect();
+        assert_eq!(replies.len(), 1);
+        let note = "[The user stopped this reply before it finished.]";
+        let expected = if text.trim().is_empty() { note.into() } else { format!("{text}\n\n{note}") };
+        assert_eq!(replies[0]["content"], expected);
+        assert!(replies[0].get("tool_calls").is_none());
+    }
+}
+
+#[test]
 fn a_late_duplicate_cannot_fill_another_slot_or_cross_a_user_message() {
     let mut turn = batch("last");
     turn.status = Status::Failed("interrupted".into());
