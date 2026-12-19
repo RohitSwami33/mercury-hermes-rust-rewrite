@@ -66,6 +66,34 @@ async fn start_gateway(dir: &tempfile::TempDir) -> (RunningGateway, PathBuf) {
 }
 
 #[tokio::test]
+async fn mobile_skill_provenance_matches_each_installed_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, root) = start_gateway(&dir).await;
+    plugin_fixture(&root, &example_entry(), &"f".repeat(40), true, r#"{"name":"example"}"#);
+    mercury_engine::skill_catalog::put_documents(
+        &root, "custom/", vec![("custom/demo".into(), "Profile document".into())],
+    ).unwrap();
+    let rows: Value = reqwest::Client::new()
+        .get(format!("{}/api/skills", gateway.http_url()))
+        .bearer_auth(gateway.token())
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let builtin = mercury_engine::skill_catalog::entries().iter()
+        .find(|entry| entry.id.ends_with("/apple/apple-notes")).unwrap();
+    for (id, expected) in [
+        (builtin.id.as_str(), "bundled"),
+        ("custom/demo", "agent"),
+        ("plugin/example/first", "external"),
+    ] {
+        let row = rows.as_array().unwrap().iter().find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("Missing skill {id}"));
+        assert_eq!(row["provenance"], expected, "{id}");
+        assert_eq!(row["enabled"], true, "{id}");
+        assert_eq!(row["usage"], 0, "{id}");
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn plugins_manage_lists_toggles_and_refuses_nonowners() {
     let dir = tempfile::tempdir().unwrap();
     let (gateway, root) = start_gateway(&dir).await;
