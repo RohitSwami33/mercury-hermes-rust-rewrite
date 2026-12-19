@@ -4,6 +4,7 @@
 //! and prompt. Jobs group "problems first": Needs attention, Running,
 //! Scheduled, Paused, Finished.
 use crate::i18n::tr;
+use iced::{Color, Padding, widget::button};
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::LazyLock};
 
@@ -160,8 +161,64 @@ pub(super) fn classify(job: &mercury_engine::cron::Job, running: bool, now: chro
     (Group::Scheduled, "On")
 }
 
+/// The Inbox page's tab bar sits a fixed distance under its header.
+pub(super) fn inbox_tabs_padding() -> Padding { Padding { bottom: 16.0, ..Padding::ZERO } }
+
+/// The Inbox row that names `id` among the profile's results, if it is the open one.
+pub(super) fn inbox_row_selected(selected: Option<&str>, id: &str) -> bool { selected == Some(id) }
+
+/// An Inbox row's unread dot: unread items carry the online colour, read ones stay blank.
+pub(super) fn inbox_dot(unread: bool, dark: bool) -> Color {
+    use super::portal_shell::roles;
+    if unread { roles::online(dark) } else { roles::sidebar(dark) }
+}
+
+/// The ink an Inbox row carries: the selected row is full-strength, the others dimmed.
+pub(super) fn inbox_row_ink(selected: bool, dark: bool) -> Color {
+    use super::portal_shell::roles;
+    if selected { roles::ink(dark, 1.0) } else { roles::ink(dark, 0.78) }
+}
+
+/// An Inbox row's hover and selection tint, and its ink, as the routines list colours a row.
+pub(super) fn inbox_row_style(dark: bool, status: button::Status, selected: bool) -> button::Style {
+    use super::portal_shell::roles;
+    let hovered = matches!(status, button::Status::Hovered);
+    button::Style {
+        background: (selected || hovered).then(|| roles::ink(dark, if selected { 0.05 } else { 0.03 }).into()),
+        text_color: inbox_row_ink(selected, dark),
+        border: iced::Border { radius: 3.0.into(), ..Default::default() },
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inbox_row_tone_distinguishes_unread_selected_and_read_rows() {
+        use super::super::portal_shell::roles;
+        use super::*;
+        assert!(inbox_row_selected(Some("a"), "a"));
+        assert!(!inbox_row_selected(Some("a"), "b"));
+        assert!(!inbox_row_selected(None, "a"));
+        assert_eq!(inbox_tabs_padding().bottom, 16.0);
+        for dark in [false, true] {
+            assert_eq!(inbox_dot(true, dark), roles::online(dark));
+            assert_eq!(inbox_dot(false, dark), roles::sidebar(dark), "a read row has no dot");
+            assert_eq!(inbox_row_ink(true, dark), roles::ink(dark, 1.0));
+            assert_eq!(inbox_row_ink(false, dark), roles::ink(dark, 0.78));
+            let rest = inbox_row_style(dark, button::Status::Active, false);
+            assert!(rest.background.is_none());
+            assert_eq!(rest.text_color, roles::ink(dark, 0.78));
+            let hovered = inbox_row_style(dark, button::Status::Hovered, false);
+            assert_eq!(hovered.background, Some(roles::ink(dark, 0.03).into()));
+            let selected = inbox_row_style(dark, button::Status::Active, true);
+            assert_eq!(selected.background, Some(roles::ink(dark, 0.05).into()));
+            assert_eq!(selected.text_color, roles::ink(dark, 1.0));
+            assert_eq!(selected.border.radius, 3.0.into());
+            assert_eq!(inbox_row_style(dark, button::Status::Hovered, true).background, Some(roles::ink(dark, 0.05).into()), "selection outweighs hover");
+        }
+    }
+
     #[test]
     fn a_typed_value_is_never_read_as_another_slot() {
         assert_eq!(super::fill_blanks("Track {topic} at {time}", &[("{topic}".into(), "rates {time}".into()), ("{time}".into(), "08:00".into())]),
