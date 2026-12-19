@@ -88,7 +88,7 @@ pub(super) fn empty_native(summary:&SessionSummary)->bool {
     mercury_engine::saved_conversation(&summary.directory).ok().flatten().is_some_and(|(history,_)|history.turns.is_empty())
 }
 pub(super) fn pristine(summary:&SessionSummary)->bool {
-    empty_native(summary)
+    !summary.archived && empty_native(summary)
         && fs::read_to_string(summary.directory.join("draft.txt")).map(|draft|draft.trim().is_empty()).unwrap_or(true)
         && fs::read(summary.directory.join("draft-attachments.json")).ok().and_then(|bytes|serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).ok()).is_none_or(|files|files.is_empty())
         && !summary.directory.join("queued-prompts.json").exists()

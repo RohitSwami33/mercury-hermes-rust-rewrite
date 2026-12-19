@@ -5,6 +5,7 @@ pub(crate) use i18n::tr_format;
 mod ui;
 mod session_catalog;
 mod session_order;
+use command_center::archive_undo;
 mod motion;
 mod free_tier;
 mod wayland;
@@ -489,7 +490,8 @@ enum Message {
     ToggleBackdrop, BackdropLoaded(Result<iced::widget::image::Handle,String>),
     DraftIdle(u64), IntroSize(iced::Size),
     QueueCurrent, QueueResume, QueuePause,
-    SessionMenu(String), TogglePin(String), ArchiveSession(String, bool),
+    SessionMenu(String), TogglePin(String), ArchiveSession(String, bool), UndoArchive(String),
+    ArchiveUndoDone(String, Result<serde_json::Value, String>),
     MessageMenu(u64, usize, usize), Resend(u64, usize), ToggleToolRun(u64, usize, usize, bool), TogglePinnedSection, ToggleAgentChats(String), ToggleFolder(String),
     ComposerMenu, ComposerCut, ComposerCopy, ComposerPaste, ComposerSelectAll, PasteIntoComposer(u64, u64, Option<String>),
     CatalogPinned(u64, String, bool, Result<serde_json::Value, String>),
@@ -545,7 +547,7 @@ impl fmt::Debug for Message {
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
             Self::QueueCurrent => "QueueCurrent", Self::QueueResume => "QueueResume", Self::QueuePause => "QueuePause",
-            Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) => "ArchiveSession",
+            Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) | Self::UndoArchive(_) | Self::ArchiveUndoDone(..) => "ArchiveSession",
             Self::MessageMenu(..) => "MessageMenu", Self::Resend(..) => "Resend", Self::ToggleToolRun(..) => "ToggleToolRun", Self::TogglePinnedSection => "TogglePinnedSection", Self::ToggleAgentChats(_) => "ToggleAgentChats", Self::ToggleFolder(_) => "ToggleFolder",
             Self::ComposerMenu => "ComposerMenu", Self::ComposerCut => "ComposerCut", Self::ComposerCopy => "ComposerCopy", Self::ComposerPaste => "ComposerPaste", Self::ComposerSelectAll => "ComposerSelectAll", Self::PasteIntoComposer(..) => "PasteIntoComposer",
             Self::CatalogPinned(..) => "CatalogPinned", Self::PinDrag(_) => "PinDrag", Self::FreeTier(action) => return write!(f, "{action:?}"), Self::PinMoved(..) => "PinMoved", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ToggleAgentsMenu => "ToggleAgentsMenu", Self::PickAgent(_) => "PickAgent", Self::ToggleThinking(..) => "ToggleThinking", Self::PasteImageCheck(..) => "PasteImageCheck", Self::PastedImage(..) => "PastedImage", Self::ArchiveFilter(_) => "ArchiveFilter", Self::SessionOrder(_) => "SessionOrder",
@@ -563,7 +565,7 @@ impl fmt::Debug for Message {
 }
 
 struct Approval { call: ToolCall, generation: u64 }
-struct Banner { text: String, error: bool }
+struct Banner { text: String, error: bool, undo: Option<archive_undo::Archived> }
 
 /// Connection mode, gateway route and profile folder.
 type ProjectOwner = (connections::Mode, String, Option<PathBuf>);
@@ -817,9 +819,9 @@ impl Mercury {
             self.tls_prompt = Some(prompt);
             return;
         }
-        self.banner = Some(Banner { text, error: true });
+        self.banner = Some(Banner { text, error: true, undo: None });
     }
-    fn note(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: false }); }
+    fn note(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: false, undo: None }); }
     /// Dismiss the notice the press belongs to, leaving the other one in place.
     fn dismiss(&mut self, message: Message) {
         if matches!(message, Message::DismissRecovery) { self.recovery_notice = None; } else { self.banner = None; }
@@ -1281,7 +1283,7 @@ impl Mercury {
             Action::FlipPanes => self.update(Message::FlipPanes),
                 Action::OpenFolder => self.palette_command(commands::Command::OpenFolder),
                 Action::PinSession => self.current.as_ref().map(|current| current.id.clone()).map(|id| self.update(Message::TogglePin(id))).unwrap_or_else(Task::none),
-                Action::ArchiveSession => self.current.as_ref().map(|current| (current.id.clone(), !current.archived)).map(|(id, archived)| self.update(Message::ArchiveSession(id, archived))).unwrap_or_else(Task::none),
+                Action::ArchiveSession | Action::UndoArchive => archive_undo::shortcut(self, action),
                 Action::SearchSessions => { self.sidebar_open = true; self.chat_search = true; widget::operation::focus("mercury-session-search") }
                 Action::FocusComposer => {
                     if self.screen != Screen::Chat || self.layout_menu || self.attach_menu { return Task::none(); }
@@ -1761,58 +1763,11 @@ impl Mercury {
                 }
                 Err(error) => self.error(crate::tr_format!("Could not update session pin: {error}", "无法更改置顶状态：{error}", "無法變更釘選狀態：{error}")),
             },
-            Message::ArchiveSession(id, archived) => {
-                let is_current = self.current.as_ref().is_some_and(|current| current.id == id);
-                if self.running && is_current { self.note(tr("Stop the current response before archiving this session.")); return Task::none(); }
-                if is_current && self.draft_files.archiving(&id, self.run_id) { self.note(tr("This chat is still being archived.")); return Task::none(); }
-                if archived && is_current && self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before archiving this session.")); return Task::none(); }
-                if archived && is_current && self.draft_files.picking(&id, self.run_id) { self.note(tr("Finish choosing the attachment before archiving this session.")); return Task::none(); }
-                if is_current && let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
-                let summary = self.find_chat(&id).or_else(|| (!self.chat.is_remote()).then(|| self.library.as_ref().and_then(|library| library.session(&id).ok())).flatten());
-                if summary.as_ref().is_some_and(|summary| summary.source == SessionSource::Native) {
-                    match self.set_gateway_archive(id.clone(), archived) {
-                        Ok(task) => {
-                            if archived && is_current { self.draft_files.archive_pending = Some((id, self.run_id)); }
-                            return task;
-                        }
-                        Err(error) => self.error(error),
-                    }
-                    return Task::none();
-                }
-                if !self.chat.is_remote() && let Some(library) = &self.library {
-                    match library.set_archived(&id, archived) {
-                        Ok(_) => {
-                            self.session_menu = None;
-                            if archived && is_current {
-                                self.current = None; self.session = None; self.history = History::default(); self.rebuild_markdown();
-                                self.composer = text_editor::Content::new();
-                                self.draft_files = attachments::DraftFiles::default();
-                                self.archive_filter = ArchiveFilter::Active; self.search.clear(); self.create_chat();
-                            }
-                            self.refresh_sessions();
-                        }
-                        Err(error) => self.error(crate::tr_format!("Could not archive session: {error:#}", "无法归档会话：{error:#}", "無法封存工作階段：{error:#}")),
-                    }
-                }
-            }
+            Message::UndoArchive(id) => return archive_undo::undo(self, &id),
+            Message::ArchiveUndoDone(token, result) => archive_undo::finished(self, &token, result),
+            Message::ArchiveSession(id, archived) => return archive_undo::archive(self, id, archived),
             Message::CatalogSessionChanged(epoch, id, archived, result) if epoch == self.run_id => {
-                if self.draft_files.archiving(&id, epoch) { self.draft_files.archive_pending = None; }
-                match result {
-                    Ok(_) => {
-                        let is_current = self.current.as_ref().is_some_and(|current| current.id == id);
-                        self.session_menu = None;
-                        if archived && is_current {
-                            self.current = None; self.session = None; self.history = History::default(); self.rebuild_markdown();
-                            self.composer = text_editor::Content::new();
-                            self.draft_files = attachments::DraftFiles::default();
-                            self.archive_filter = ArchiveFilter::Active; self.search.clear(); self.create_chat();
-                        } else if is_current && let Some(current) = &mut self.current {
-                            current.archived = false;
-                        }
-                        self.refresh_sessions();
-                    }
-                    Err(error) => self.error(crate::tr_format!("Could not archive session: {error}", "无法归档会话：{error}", "無法封存工作階段：{error}")),
-                }
+                archive_undo::changed(self, epoch, id, archived, result);
             },
             Message::CatalogPinned(..) | Message::CatalogSessionChanged(..) | Message::PinMoved(..) => {},
             Message::RenameFor(id) => {
@@ -2997,7 +2952,7 @@ mod project_folder_tests {
             assert!(app.recovery.is_some(), "an abandoned run leaves a notice");
             app.screen = Screen::Provider;
             app.settings_view = settings::View::Gateways;
-            app.banner = Some(Banner { text: "startup failed".into(), error: true });
+            app.banner = Some(Banner { text: "startup failed".into(), error: true, undo: None });
             let main = app.webview.window.expect("startup reserves the main window");
             app.main_window_ready = false;
             let _ = app.update(Message::WindowId(Some(main)));
@@ -3024,7 +2979,7 @@ mod project_folder_tests {
     fn dismissing_one_notice_leaves_the_other() {
         isolated_ui_test(|| {
             let (mut app, _boot) = Mercury::new();
-            app.banner = Some(Banner { text: "startup failed".into(), error: true });
+            app.banner = Some(Banner { text: "startup failed".into(), error: true, undo: None });
             app.recovery_notice = Some("recovered".into());
             let _ = app.update(Message::DismissRecovery);
             assert!(app.recovery_notice.is_none());
