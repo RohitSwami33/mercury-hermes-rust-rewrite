@@ -40,6 +40,9 @@ impl Shared {
         replay_epoch: Option<&str>,
     ) -> RpcResult {
         let session = self.session(session_id).await?;
+        let provider = self.provider();
+        let mut protected: Vec<_> = provider.credential_values().collect();
+        protected.push(&self.token);
         let view = lock(&session.view);
         let receipt = view
             .authority
@@ -88,6 +91,7 @@ impl Shared {
                         retired + preceding_rows,
                         0..1 + view.history.turns[index].entries.len(),
                     )
+                    .map(|message| public_message(message, &protected))
                     .collect(),
                 );
             }
@@ -402,10 +406,7 @@ pub(super) fn tool_event(kind: &str, event: &Value, protected: &[&str]) -> Value
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| content.to_string());
-    let preview: String = mercury_engine::memory_capture::redact_source_text(&raw, protected)
-        .chars()
-        .take(500)
-        .collect();
+    let preview = tool_preview(content, protected);
     let mut value = json!({"seq":event["seq"],"tool_id":payload["tool_id"],"tool":payload["name"],"preview":preview});
     if done {
         let parsed = serde_json::from_str::<Value>(&raw).ok();
@@ -420,4 +421,105 @@ pub(super) fn tool_event(kind: &str, event: &Value, protected: &[&str]) -> Value
         );
     }
     value
+}
+
+fn tool_preview(content: &Value, protected: &[&str]) -> String {
+    let raw = content.as_str().map(str::to_owned).unwrap_or_else(|| content.to_string());
+    mercury_engine::memory_capture::redact_source_text(&raw, protected).chars().take(500).collect()
+}
+
+fn public_message(mut message: Value, protected: &[&str]) -> Value {
+    if message["role"] == "tool" {
+        for alias in ["text", "content"] {
+            if let Some(content) = message.get_mut(alias) {
+                *content = json!(tool_preview(content, protected));
+            }
+        }
+    }
+    if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        for call in calls {
+            if let Some(arguments) = call.get_mut("function").and_then(|function| function.get_mut("arguments")) {
+                *arguments = json!(tool_preview(arguments, protected));
+            }
+        }
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Clarification, Config, Gateway, GatewayConfig, History};
+    use mercury_engine::{Entry, Status, ToolCall, Turn};
+
+    #[tokio::test]
+    async fn gap_and_epoch_recovery_bound_tool_aliases_without_changing_history_or_pending_requests() {
+        let home = tempfile::tempdir().unwrap();
+        let credential = "fixture-provider-private-value";
+        let gateway = Gateway::start(GatewayConfig::new(home.path(), Config {
+            base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: credential.into(), ..Default::default()
+        })).await.unwrap();
+        let shared = &gateway.shared;
+        let chat = shared.library.create_session(None, Some("Replay")).unwrap();
+        let session = shared.session(&chat.id).await.unwrap();
+        let raw = format!("{credential} {} {}", shared.token, "界🙂".repeat(800));
+        for (kind, field) in [("tool.started", "args"), ("tool.completed", "result")] {
+            let mut event = json!({"seq":1,"payload":{"tool_id":"call-1","name":"fixture"}});
+            event["payload"][field] = json!(raw);
+            let projected = tool_update(shared, kind, &event);
+            assert!(!projected.to_string().contains(credential));
+            assert!(!projected.to_string().contains(&shared.token));
+            assert!(projected["preview"].as_str().unwrap().chars().count() <= 500);
+        }
+        let entries = vec![
+            Entry::Assistant { text: "ordinary assistant text".into(), continuation: None,
+                calls: vec![ToolCall { id: "call-1".into(), name: "fixture".into(), arguments: raw.clone() }] },
+            Entry::Tool { id: "call-1".into(), name: "fixture".into(), approved: true, result: raw.clone(), content: None },
+        ];
+        let receipt: Receipt = serde_json::from_value(json!({"id":"run-1","text":"question","attachments":[],
+            "model":"fixture","options":{},"sequence":1,"generation":1,"status":"started","turn_index":0,"admitted_ns":1})).unwrap();
+        let pending = json!({"prompt_id":"pending-1","question":"Continue?","execution_generation":1});
+        let (answer, _waiting) = async_channel::bounded(1);
+        {
+            let mut view = lock(&session.view);
+            view.history = History::default();
+            view.history.turns.push(Turn { prompt: "question".into(), context: String::new(), attachments: vec![],
+                model: "fixture".into(), entries: entries.clone(), status: Status::Running, message_times: vec![] });
+            view.authority.receipts.push_back(receipt);
+            view.running = true;
+            view.current_admission = Some("run-1".into());
+            view.sequence = 30;
+            view.evicted_through = 20;
+            view.replay_epoch = "current-epoch".into();
+            view.clarifications.insert("pending-1".into(), Clarification { payload: pending.clone(), expires_ms: i64::MAX, answer });
+        }
+        for (cursor, epoch) in [(0, "current-epoch"), (30, "previous-epoch")] {
+            let snapshot = shared.http_run_snapshot(&chat.id, "run-1", cursor, Some(epoch)).await.unwrap();
+            assert_eq!(snapshot["snapshot_required"], true);
+            assert_eq!(snapshot["open_requests"], json!([pending]));
+            let messages = snapshot["messages"].as_array().unwrap();
+            let assistant = messages.iter().find(|message| message["role"] == "assistant").unwrap();
+            assert_eq!(assistant["text"], "ordinary assistant text");
+            assert_eq!(assistant["content"], "ordinary assistant text");
+            assert_eq!(assistant["tool_calls"][0]["id"], "call-1");
+            assert!(assistant["tool_calls"][0]["function"]["arguments"].as_str().unwrap().chars().count() <= 500);
+            let tool = messages.iter().find(|message| message["role"] == "tool").unwrap();
+            assert_eq!(tool["tool_call_id"], "call-1");
+            assert_eq!(tool["text"], tool["content"]);
+            assert!(tool["text"].as_str().unwrap().chars().count() <= 500);
+            let serialized = snapshot.to_string();
+            assert!(!serialized.contains(credential));
+            assert!(!serialized.contains(&shared.token));
+        }
+        {
+            let mut view = lock(&session.view);
+            assert_eq!(view.history.turns[0].entries, entries);
+            view.running = false;
+            view.current_admission = None;
+            view.authority.receipts.clear();
+            view.clarifications.clear();
+        }
+        drop(session);
+        gateway.shutdown().await.unwrap();
+    }
 }
