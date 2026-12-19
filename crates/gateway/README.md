@@ -285,6 +285,10 @@ The native gateway uses the profile's existing bot and group registries. `bots.l
 
 `groups.list_all` gives the private local owner one inventory of the groups on every profile the same listener serves. It accepts `limit` (1–200, default 50) and `offset` (default 0) and returns `{groups, next_offset, unread_profiles}`. Rows are ordered by name, then profile, and each adds `profile` and `profile_id` to the group row; `scope_id` is null. To open a row, attach to the profile it names with `owner::discover(profile_id)` and call `groups.open` there. A profile that is stopping or was never started on this listener is not listed, and deleted groups do not appear. If a served profile's group store cannot be read, its name is returned in `unread_profiles` and the other profiles are still listed, so keep the groups last seen for that profile until a later response lists it again. Mounted profiles keep separate credentials: a team member, a scoped ticket or a remote sign-in receives `permission_denied` and uses `groups.list` for its own profile. A standalone gateway lists its single profile. Gateways without this method answer `unsupported_method`; fall back to `groups.list`.
 
+Each admitted round records the bot registrations and display names in speaking order. `session.resume` with `group_round_id` returns `group_round_members` alongside the round outcome. Each entry gives the admission ID, current status and the original `group_member` with `id`, `display_name` and `first`. The same identity accompanies the admission, its live events and its assistant and tool rows. User messages have no bot attribution.
+
+A later rename, removal or replacement leaves the recorded authors intact. A queued turn can run only while its original bot registration belongs to that group. Older transcripts show the saved display name with a null registration ID. If an older pending turn has no verifiable registration, cancel it and submit a fresh round.
+
 `groups.create` takes `name` and a `members` array of stable bot IDs. It requires Create Group in General and view grants for the selected bots. The server creates the group ID. An administrator registers the new scope and assigns access through Teams. `groups.update` takes `group_id`, `name`, and the complete `members` array. It requires Edit Group in that group and view grants for its selected bots. `groups.delete` takes `group_id` and requires Delete Group in that group. Resolve pending group work before changing membership or deleting the group. The gateway archives a deleted group's transcript and retains its original audience for source maintenance.
 
 A member roster lists only the scopes that grant Session View. Opening the first chat for a roster entry also requires Create Session. For the private owner, roster access works before Teams enrollment. A `scope_id` is available when the gateway has a governance catalog. Native bot and group memory bindings use the existing persistent source identities. [Library source ownership](../library/README.md#roster-transcripts)
@@ -294,6 +298,10 @@ A member roster lists only the scopes that grant Session View. Opening the first
 A private native owner can look up `session.route` and transfer an existing session with `session.handoff`. Supply `session_id`, `expected_route_generation`, `request_id`, and a `peer` object with `agent`, `tenant`, `actor`, and `context_id`. Send `peer: null` to return the route to native ownership. The response contains the new generation. Repeating the same transfer request returns its original receipt.
 
 Use `OwnerConnection::mint_peer` with the session and generation to issue a one-use ticket. A peer sends `peer.submit` with the bound session, `route_generation`, exact `peer` identity, `request_id`, and text. The target profile queues the turn and returns its durable receipt. `peer.result` takes the session, route generation, and request ID and returns the retained receipt and its committed result. A matching retry is safe after reconnect or owner restart. Peer turns use the unattended execution policy and treat prompt references as literal text.
+
+For a bot turn on another gateway, the optional Rust caller `client::bot_delivery::PendingBotTurn` uses those same peer methods. Create one record with the target profile, session, route generation, peer identity, message and original Unix deadline in milliseconds. Serialize it alongside the outgoing message before calling `deliver` on a dedicated authenticated client. The record holds a request ID and a fingerprint without storing the text or ticket. Save the updated record on disconnect and reuse it with the original text and a fresh ticket.
+
+The caller checks the target profile and receipt support before it looks up the request. Only an explicit missing receipt before an admission is known permits a submission with the original ID. The caller checks for a reply even when the outbox is quiet. It returns a parked or unknown disposition for inspection and stops at cancellation or the original deadline. A local timeout leaves the remote outcome unresolved. This adapter grants no room access and does not move a group chat between owners.
 
 Handoff requires a settled conversation. Busy or unknown work is reported with its admission ID so the owner can settle it before transferring. Pause or stop any armed session loop before transferring the session. A peer ticket from a retired generation loses both submit and result access. When a session returns to native ownership, include `expected_route_generation` with subsequent owner submissions over native RPC or HTTP and with `file.attach`. Stage pending files again on the current route. The conversation and its history retain the same session ID.
 
@@ -649,6 +657,10 @@ Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.
 
 ## Managed skills
 
+An open conversation checks the profile's skill-tool setting on each turn. After approval or revocation, run `skills_list` again to see the current guides. Earlier messages keep their original text. The list flattens multiline descriptions into one row and leaves the full guide unchanged.
+
+When two guides share a name, use the ID in the list. For example, `managed:release` belongs to the profile and `catalog:plugin/kit/release` belongs to the kit plugin. A plugin guide disappears if its owner is disabled or loses trust. The native curator only manages eligible profile skills. Pinning a profile copy excludes it from automatic archival while leaving explicit reviewed edits available.
+
 Google Workspace is an official optional skill. Install it from **Skills** in the profile that will run the morning briefing. Mercury includes the document for offline installation. Connect your calendar and mail separately. Installing the skill grants no account access.
 
 The desktop checks for an enabled copy before saving a briefing that depends on Workspace. Profiles that already have a copy retain their edits, review history and disabled choices. If two saved copies differ, Mercury keeps both inactive until you reconcile them. The template declares its required skills. Editing a briefing keeps those requirements. A new custom routine may mention Workspace without requiring it. Mercury recognizes earlier briefing templates when you reopen a saved job.
@@ -729,6 +741,51 @@ Choose a provider in Desktop under **Settings → Memory & Context**, or set `me
 | `off` | Disable native capture, memory tools, Markdown note injection, and the designated external memory connector. Other configured tools keep their own settings. |
 
 Gateway and Desktop include the Reliquary stock plugin by default. Desktop lists it under **Capabilities → Plugins**. To build without it, pass `--no-default-features` to `cargo build -p mercury-gateway` or `cargo build -p mercury-desktop`. An explicit `reliquary` selection reports that the provider is unavailable in those builds. Reliquary's MPL-2.0 license and corresponding source links are recorded in [`RELIQUARY-NOTICE`](../../RELIQUARY-NOTICE) and packaged with official releases.
+
+### Manage private Markdown notes
+
+Send a single JSON object on standard input to the local owner's `memory.notes` method.
+Both the manager and note editing work in the default build.
+
+```sh
+printf '%s\n' '{"action":"list","target":"memory"}' | mercury-gateway admin --data-dir "$PROFILE" settings memory notes --stdin
+```
+
+Use `target` of `memory` for `MEMORY.md` or `user` for `USER.md`. A list accepts
+`offset` and `limit` (1–100, default 25). Use `next_offset` for the next page.
+An inactive store returns no entries or revision. The command rejects remote
+targets. The gateway restricts this method to its private profile client.
+
+| Action | Additional fields |
+| --- | --- |
+| `list` | Optional `offset` and `limit` |
+| `add` | `expected_revision` from the current list and one note in `content` |
+| `edit` | `expected_revision`, the entry's `id` and its replacement `content` |
+| `delete` | `expected_revision` and the entry's `id` |
+
+Send private input through a protected file or pipe. Refresh the list after a
+change. Each revision belongs to one profile, provider selection and note file.
+An ID from an older list cannot select a different entry. A masked or truncated
+preview has `editable:false`. Review those entries directly in the file before
+making changes. Deletion removes the entry from the live store. Existing chat
+snapshots and prior backups can still contain it.
+
+### Optional learning timeline
+
+Build with `cargo build --locked -p mercury-gateway --features timeline` to add
+`mercury-gateway gateway skills timeline --data-dir "$PROFILE"`. The command
+reads the native skill graph and both permitted note pages over one local owner
+connection. It prints a combined view on request and stores no copy. It cannot
+edit notes, approve a proposal or bypass skill protection. Omit the feature to
+leave the plugin out of the binary.
+
+The view sorts the selected pages newest first. A note timestamp describes the
+whole file. Skill reads are grouped by revision using the last read time. Rows
+with no known time appear last. Use `--offset` for skills, `--memory-offset`
+and `--user-offset` for notes, and `--history-offset` for the selected skills'
+histories. `--limit` and `--history-limit` control page sizes. Check each
+source's next position before requesting another page. The view leaves out
+bot profiles, private review reasons, session identifiers and skill file text.
 
 ### Reliquary enrollment and capture
 
