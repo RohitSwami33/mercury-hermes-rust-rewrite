@@ -266,11 +266,17 @@ impl Session {
     /// launches) to a new workspace root. History, memory and checkpoint
     /// stores are unaffected, so an idle session keeps its conversation.
     pub fn set_workspace_root(&mut self, workspace: &Path) -> Result<()> {
-        self.tools.set_workspace_root(workspace)?;
+        self.adopt_workspace(&tools::Context::new(workspace)?);
+        Ok(())
+    }
+
+    /// Publish a pre-opened workspace to this session without another fallible
+    /// filesystem lookup. The gateway can switch a chat and its members together.
+    pub fn adopt_workspace(&mut self, opened: &tools::Context) {
+        self.tools.adopt_workspace(opened);
         if let Some(registry) = self.processes.as_mut() {
             registry.set_cwd(self.tools.workspace_root());
         }
-        Ok(())
     }
     fn delegates(&self) -> bool {
         self.input == SessionInput::Native
