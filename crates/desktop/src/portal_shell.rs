@@ -74,11 +74,11 @@ fn portal_sidebar_keeps_stock_profiles_separate_from_local_agents() {
         assert!(!labels.contains(&"worker-model".to_owned()));
 
         for (url, result) in [(dashboard, Err("fixture failure".into())), ("https://elsewhere.example", Ok(()))] {
-            let _ = app.update(Message::Connection(connections::Action::GatewaySignedOut(url.into(), result)));
+            let _ = app.update(Message::Connection(connections::Action::GatewaySignedOut(root.clone(), url.into(), result)));
             assert_eq!(app.connections.stock_profile(), "worker");
         }
         let _ = app.update(Message::Connection(connections::Action::GatewaySignedOut(
-            format!("{dashboard}/"), Ok(()),
+            root, format!("{dashboard}/"), Ok(()),
         )));
         assert!(app.connections.stock_profiles.is_empty());
         assert_eq!(app.connections.stock_profile(), "default");

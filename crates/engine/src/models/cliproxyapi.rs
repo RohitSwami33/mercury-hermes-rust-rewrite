@@ -124,6 +124,11 @@ fn installed() -> Result<&'static dyn ProviderCatalog> {
 }
 
 pub fn configured_cliproxyapi(profile: &std::path::Path) -> Vec<ConfiguredEndpoint> {
+    // A bare relative store has an empty parent. Joining a filename to
+    // that path would silently bind the reader to the working directory.
+    if profile.as_os_str().is_empty() {
+        return Vec::new();
+    }
     CATALOG
         .get()
         .map_or_else(Vec::new, |provider| provider.endpoints(profile))

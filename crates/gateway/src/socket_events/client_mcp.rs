@@ -32,6 +32,7 @@ struct Server {
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ClientTurn {
     pub(crate) tools: Vec<ClientMcp>,
     socket: CancellationToken,

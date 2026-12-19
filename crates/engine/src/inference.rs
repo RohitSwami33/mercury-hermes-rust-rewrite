@@ -384,6 +384,7 @@ impl CompletionInference {
         let required = RequiredCapabilities {
             tools,
             images: false,
+            audio: false,
             reasoning: self.options.requires_reasoning(),
             structured_output: true,
         };

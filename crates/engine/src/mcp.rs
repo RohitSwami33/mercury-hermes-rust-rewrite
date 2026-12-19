@@ -51,7 +51,18 @@ enum Transport {
 }
 
 /// How to start a stdio server.
-pub(crate) struct Stdio { pub command: String, pub args: Vec<String>, pub env: Vec<(String, String)>, pub cwd: std::path::PathBuf }
+pub(crate) struct Stdio { pub command: String, pub args: Vec<String>, pub env: Vec<(String, String)>, pub cwd: std::path::PathBuf, pub inherit: crate::environment::Inherit }
+
+impl Stdio {
+    /// The process to spawn. It starts from [`crate::environment::plugin_process`], never from the
+    /// app's whole environment.
+    pub(crate) fn command(&self) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(&self.command);
+        command.args(&self.args).current_dir(&self.cwd).env_clear()
+            .envs(crate::environment::plugin_process(std::env::vars_os(), &self.env, self.inherit));
+        command
+    }
+}
 
 pub(crate) struct Mcp {
     transport: Transport,
@@ -75,6 +86,17 @@ struct Authority {
     profile: PathBuf,
     owner: String,
     current: Arc<dyn Fn(&Path, &crate::settings::ProfileSettings) -> bool + Send + Sync>,
+}
+
+impl Authority {
+    fn check(&self) -> Result<()> {
+        let settings = crate::settings::ProfileSettings::load(&self.profile)?;
+        ensure!(
+            settings.mcp_tools && (self.current)(&self.profile, &settings),
+            "MCP server configuration changed"
+        );
+        Ok(())
+    }
 }
 
 fn server_reply(message: &Value) -> Option<Value> {
@@ -173,11 +195,8 @@ impl Mcp {
     }
 
     async fn open_stdio(spec: Stdio, prefix: &str, admission: Option<PluginAdmission>) -> Result<Self> {
-        let mut command = tokio::process::Command::new(&spec.command);
-        command.args(&spec.args).envs(spec.env.iter().map(|(k, v)| (k, v))).current_dir(&spec.cwd)
-            .env_remove(crate::environment::legacy(crate::cliproxyapi::SETTINGS_ENV).unwrap())
-            .env_remove(crate::cliproxyapi::SETTINGS_ENV)
-            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+        let mut command = spec.command();
+        command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
         if let Some(admission) = &admission {
             admission.verify_for_dispatch().await?;
         }
@@ -379,13 +398,13 @@ impl Mcp {
             }
         } else {
             let response = self.http(body).context("No transport")?.send().await?;
-            ensure!(response.status().is_success(), "MCP {method} returned HTTP {}", response.status());
             let Transport::Http(http) = &mut self.transport else { bail!("No HTTP transport") };
+            http.check_status(method, response.status())?;
             if method == "initialize" {
                 http.session = response.headers().get("Mcp-Session-Id")
                     .map(|header| header.to_str().map(str::to_owned)).transpose()?.filter(|s| !s.is_empty());
             }
-            http.read(response, id, &self.version, self.admission.as_ref()).await?
+            http.read(response, id, &self.version, self.admission.as_ref(), self.authority.as_ref()).await?
         };
         self.check_admission()?;
         ensure!(msg["jsonrpc"] == "2.0" && msg["id"] == id, "Mismatched MCP response");
@@ -458,7 +477,9 @@ impl Mcp {
         self.authority.as_ref().map(|source| source.owner.as_str())
     }
     pub(crate) fn current(&self, profile: &Path, settings: &crate::settings::ProfileSettings) -> bool {
-        settings.mcp_tools && self.authority.as_ref().is_some_and(|source| (source.current)(profile, settings))
+        settings.mcp_tools && self.authority.as_ref().is_some_and(|source| {
+            source.profile == profile && (source.current)(profile, settings)
+        })
     }
     pub(crate) fn matches_spec(&self, name: &str, spec: &Value) -> bool {
         self.tools.get(name).is_some_and(|tool| Self::spec(name, tool) == *spec)
@@ -540,17 +561,54 @@ impl Mcp {
     }
 
     pub(crate) async fn refresh_tools(&mut self) -> Result<()> {
+        if self.session_expired() {
+            return self.reconnect().await;
+        }
         let before = std::mem::take(&mut self.tools);
         if let Err(error) = self.list_tools().await {
             self.tools = before;
+            if self.session_expired() {
+                return self.reconnect().await;
+            }
             return Err(error);
         }
         Ok(())
     }
 
+    fn session_expired(&self) -> bool {
+        matches!(&self.transport, Transport::Http(http) if http.expired())
+    }
+
+    // A session-bound 404 retires that session. Only discovery may start
+    // another one. A tool request can have effects even if its reply was lost.
+    async fn reconnect(&mut self) -> Result<()> {
+        let Transport::Http(http) = &mut self.transport else {
+            bail!("No HTTP transport")
+        };
+        let fresh = Self {
+            transport: Transport::Http(http.replacement()?),
+            admission: self.admission.clone(),
+            authority: self.authority.clone(),
+            prefix: self.prefix.clone(),
+            filter: self.filter.clone(),
+            version: VERSION.into(),
+            next_id: self.next_id,
+            tools: BTreeMap::new(),
+            hooks: vec![],
+            capabilities: Value::Null,
+        };
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let active = tokio::time::timeout(REQUEST_TIMEOUT, fresh.handshake())
+            .await
+            .context("MCP session restart timed out")??;
+        active.check_admission()?;
+        *self = active;
+        Ok(())
+    }
+
     // Schedule before awaiting: dropping a close waiter must not cancel the DELETE.
     fn close_http(&mut self) -> Option<tokio::task::JoinHandle<()>> {
-        if !matches!(&self.transport, Transport::Http(Http { session: Some(_), .. })) { return None; }
+        if self.session_expired() || !matches!(&self.transport, Transport::Http(Http { session: Some(_), .. })) { return None; }
         let req = self.http_request(reqwest::Method::DELETE, true)?;
         let Transport::Http(Http { session, runtime, .. }) = &mut self.transport else { return None };
         session.take()?;
@@ -572,6 +630,12 @@ impl Mcp {
     }
 
     fn check_admission(&self) -> Result<()> {
+        if let Transport::Http(http) = &self.transport {
+            ensure!(!http.expired(), "MCP session expired");
+            if let Some(binding) = &self.authority {
+                binding.check()?;
+            }
+        }
         if let Some(admission) = &self.admission {
             admission.check()?;
         }
@@ -583,7 +647,7 @@ impl Mcp {
 
     async fn verify_admission(&self) -> Result<()> {
         if let Some(admission) = &self.admission {
-            return admission.verify_for_dispatch().await;
+            admission.verify_for_dispatch().await?;
         }
         self.check_admission()
     }
@@ -615,8 +679,26 @@ mod tests {
             args: vec![],
             env: vec![],
             cwd: home.path().into(),
+            inherit: crate::environment::Inherit::Listed,
         }, "fixture", admission).await.err().unwrap();
         assert_eq!(denied.to_string(), expected);
+    }
+
+    /// The spawned process sees exactly the plugin environment, not the test runner's own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stdio_process_starts_from_the_plugin_environment() {
+        let home = tempfile::tempdir().unwrap();
+        let env = vec![("PLUGIN_ROOT".to_owned(), "/plugin".to_owned())];
+        let spec = Stdio { command: "env".into(), args: vec![], env, cwd: home.path().into(), inherit: crate::environment::Inherit::Listed };
+        let output = spec.command().output().await.unwrap();
+        assert!(output.status.success());
+        let printed: BTreeMap<String, String> = String::from_utf8(output.stdout).unwrap().lines()
+            .filter_map(|line| line.split_once('=')).map(|(key, value)| (key.to_owned(), value.to_owned())).collect();
+        let expected: BTreeMap<String, String> = crate::environment::plugin_process(std::env::vars_os(), &spec.env, spec.inherit).into_iter()
+            .map(|(key, value)| (key.into_string().unwrap(), value.into_string().unwrap())).collect();
+        assert_eq!(printed, expected);
+        assert_eq!(printed["PLUGIN_ROOT"], "/plugin");
     }
 
     /// A stdio server that reads requests and never answers. Skipped where there is no `sh`.
@@ -1006,10 +1088,13 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
         assert!(failure.unwrap_err().to_string().contains("404"));
         assert_eq!(ok.unwrap().unwrap()["text"], "independent");
         assert_eq!(fixture.opened.load(SeqCst), 1);
+        assert!(client.close_http().is_none(), "do not delete a retired ID that a replacement may reuse");
+        let stale = call(&mut client, "stale");
+        client.refresh_tools().await.unwrap();
+        assert_eq!(fixture.opened.load(SeqCst), 2);
+        assert!(stale.run().await.unwrap().is_none());
+        assert_eq!(call(&mut client, "fresh").run().await.unwrap().unwrap()["text"], "fresh");
         client.close().await;
-        let mut reconnected = Mcp::connect(&url, None).await.unwrap()
-            .bound(profile.path(), "fixture".into(), |_, _| true);
-        assert_eq!(call(&mut reconnected, "fresh").run().await.unwrap().unwrap()["text"], "fresh");
         let calls = fixture.calls.lock().unwrap();
         assert!(calls.iter().all(|(_, text, _)| !matches!(text.as_str(), "callbacks-enabled" | "revoked")));
         assert_eq!(calls.iter().filter(|(_, text, _)| text == "expired").count(), 1);

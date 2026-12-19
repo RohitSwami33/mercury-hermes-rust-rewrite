@@ -805,7 +805,11 @@ async fn native_history_search_is_profile_scoped_filtered_and_rebuildable() {
     let discovery = viewer.request("rpc.discover", json!({})).await.unwrap();
     let methods = discovery["methods"].as_array().unwrap();
     assert!(methods.contains(&json!("session.search")));
-    assert!(methods.contains(&json!("session.search.rebuild")));
+    assert!(!methods.contains(&json!("session.search.rebuild")));
+    let private = client.request("rpc.discover", json!({})).await.unwrap();
+    let private_methods = private["methods"].as_array().unwrap();
+    assert!(private_methods.contains(&json!("session.search")));
+    assert!(private_methods.contains(&json!("session.search.rebuild")));
 
     let default_search = viewer
         .request("session.search", json!({"query":"opal comet","limit":1}))

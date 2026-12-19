@@ -7,6 +7,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::digest::{SHA256, digest};
 use std::{collections::HashMap, io::Read};
 
+mod restore;
+pub use restore::{Destination as NativeRestoreTarget, NativeRestoreRequest};
+pub(super) use restore::{Receipt, Reservation};
+
 const FORMAT: &str = "mercury.native.profile-backup";
 const MAX_ARCHIVE: u64 = 192 * 1024 * 1024;
 const MAX_FILE: u64 = 32 * 1024 * 1024;
@@ -209,11 +213,13 @@ impl Library {
     /// project paths are recovery metadata only and are never opened or linked.
     /// Queued prompts and settings remain inert under the recovery directory.
     pub fn import_native_backup(&self, plan: &NativeBackupPlan) -> Result<NativeRestoreReport> {
-        validate(&plan.archive)?;
-        let import_id = new_id("backup");
+        self.restore_once(plan)
+    }
+
+    fn recovery_copy(&self, plan: &NativeBackupPlan, import_id: &str) -> Result<PathBuf> {
         let recovery_root = self.root.join("backup-imports");
         private_directory(&recovery_root)?;
-        let recovery = recovery_root.join(&import_id);
+        let recovery = recovery_root.join(import_id);
         fs::create_dir(&recovery)?;
         private_directory(&recovery)?;
         let mut snapshot = NamedTempFile::new_in(&recovery)?;
@@ -232,115 +238,95 @@ impl Library {
         for blob in &plan.archive.profile {
             write_blob(&profile, blob, &blob.path)?;
         }
-        // Chats made by a restore that then fails are removed again, so none is left unlisted.
-        let mut created = Vec::new();
-        let restored = self.with_catalog(true, |catalog| {
-            // A retry of a restore whose chats were already added (say, its completion marker could
-            // not be written) adds no second copy: each restored chat names its archive and original.
-            let done: HashSet<String> = catalog.sessions.iter()
-                .filter_map(|record| fs::read(self.root.join("sessions").join(&record.id).join("backup-source.json")).ok())
-                .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .filter(|source| source["archive_sha256"] == plan.digest.as_str())
-                .filter_map(|source| source["original_session_id"].as_str().map(str::to_owned))
-                .collect();
-            let mut imported = 0;
-            let mut pins = HashMap::new();
-            for saved in plan.archive.sessions.iter().filter(|saved| !done.contains(&saved.record.id)) {
-                let mut record = saved.record.clone();
-                let original_id = record.id.clone();
-                record.id = new_id("chat");
-                record.project_id = None;
-                // Owners are not part of this detached restore. Keep their
-                // conversations reachable through the ordinary session list.
-                record.bot = None;
-                record.member_readable = Some(false);
-                record.roster_audience = None;
-                let directory = self.create_directory(&record.id)?;
-                created.push(directory.clone());
-                for blob in &saved.files {
-                    if matches!(blob.path.as_str(), "queued-prompts.json") {
+        Ok(recovery)
+    }
+
+    fn restore_chats(
+        &self,
+        plan: &NativeBackupPlan,
+        catalog: &mut Catalog,
+        reserved: &BTreeMap<String, String>,
+        recovery: &Path,
+    ) -> Result<usize> {
+        let mut imported = 0;
+        let mut pins = HashMap::new();
+        for saved in &plan.archive.sessions {
+            let Some(id) = reserved.get(&saved.record.id) else { continue };
+            let mut record = saved.record.clone();
+            let original_id = record.id.clone();
+            record.id = id.clone();
+            record.project_id = None;
+            // Owners are not part of this detached restore. Keep their
+            // conversations reachable through the ordinary session list.
+            record.bot = None;
+            record.member_readable = Some(false);
+            record.roster_audience = None;
+            let directory = self.create_directory(&record.id)?;
+            for blob in &saved.files {
+                if matches!(blob.path.as_str(), "queued-prompts.json") {
+                    let queue = recovery.join("sessions").join(&record.id);
+                    private_directory(&queue)?;
+                    write_blob(&queue, blob, &blob.path)?;
+                } else if blob.path == "conversation.json" {
+                    // Admission receipts belong to the gateway that accepted the work. Kept,
+                    // a queued one would make this gateway run the prompt at its next start.
+                    let mut saved: serde_json::Value = serde_json::from_slice(&decode(blob)?)?;
+                    let authority = saved.as_object_mut().and_then(|record| record.remove("authority"));
+                    let receipts = authority.as_ref().and_then(|authority| authority["receipts"].as_array()).cloned().unwrap_or_default();
+                    // Work the old gateway had accepted but not finished is kept as an inert
+                    // recovery copy, as the older queued-prompts.json is.
+                    let waiting: Vec<_> = receipts.iter().filter(|receipt| receipt["status"] != "terminal")
+                        .map(|receipt| serde_json::json!({"text":receipt["text"],"attachments":receipt["attachments"],
+                            "model":receipt["model"],"admitted_ns":receipt["admitted_ns"]}))
+                        .collect();
+                    if !waiting.is_empty() {
                         let queue = recovery.join("sessions").join(&record.id);
                         private_directory(&queue)?;
-                        write_blob(&queue, blob, &blob.path)?;
-                    } else if blob.path == "conversation.json" {
-                        // Admission receipts belong to the gateway that accepted the work. Kept,
-                        // a queued one would make this gateway run the prompt at its next start.
-                        let mut saved: serde_json::Value = serde_json::from_slice(&decode(blob)?)?;
-                        let authority = saved.as_object_mut().and_then(|record| record.remove("authority"));
-                        let receipts = authority.as_ref().and_then(|authority| authority["receipts"].as_array()).cloned().unwrap_or_default();
-                        // Work the old gateway had accepted but not finished is kept as an inert
-                        // recovery copy, as the older queued-prompts.json is.
-                        let waiting: Vec<_> = receipts.iter().filter(|receipt| receipt["status"] != "terminal")
-                            .map(|receipt| serde_json::json!({"text":receipt["text"],"attachments":receipt["attachments"],
-                                "model":receipt["model"],"admitted_ns":receipt["admitted_ns"]}))
-                            .collect();
-                        if !waiting.is_empty() {
-                            let queue = recovery.join("sessions").join(&record.id);
-                            private_directory(&queue)?;
-                            atomic_json(&queue.join("queued-receipts.json"), &waiting)?;
-                        }
-                        // When each turn was sent is all that is kept of the receipts. A chat that was
-                        // itself restored keeps its times in `restored_times`, with no receipts for
-                        // them, so those carry over too, under any newer receipt's time.
-                        let mut times: serde_json::Map<_, _> = authority.as_ref()
-                            .and_then(|authority| authority["restored_times"].as_object()).cloned().unwrap_or_default();
-                        times.extend(receipts.iter()
-                            .filter_map(|receipt| Some((receipt["turn_index"].as_u64()?.to_string(), receipt["admitted_ns"].as_i64().filter(|ns| *ns > 0)?.into()))));
-                        if !times.is_empty() && let Some(record) = saved.as_object_mut() {
-                            record.insert("authority".into(), serde_json::json!({"version":1,"generation":0,"receipts":[],"restored_times":times}));
-                        }
-                        mercury_engine::restore_conversation(&directory, saved)?;
-                    } else {
-                        write_blob(&directory, blob, restored_path(&blob.path))?;
+                        atomic_json(&queue.join("queued-receipts.json"), &waiting)?;
                     }
-                }
-                // Preserve lineage without treating the old path as an active
-                // workspace or using it as an executable/open-file target.
-                atomic_json(
-                    &directory.join("backup-source.json"),
-                    &serde_json::json!({
-                        "archive_sha256":plan.digest,"original_session_id":original_id,
-                        "original_project_id":saved.record.project_id,"imported_at":now()
-                    }),
-                )?;
-                if record.pinned {
-                    pins.insert(saved.record.id.clone(), record.id.clone());
-                }
-                catalog.sessions.push(record);
-                imported += 1;
-            }
-            for original in plan.archive.pinned_order.iter().chain(
-                plan.archive
-                    .sessions
-                    .iter()
-                    .filter(|session| session.record.pinned)
-                    .map(|session| &session.record.id),
-            ) {
-                if let Some(id) = pins.remove(original) {
-                    catalog.pinned_order.push(id);
+                    // When each turn was sent is all that is kept of the receipts. A chat that was
+                    // itself restored keeps its times in `restored_times`, with no receipts for
+                    // them, so those carry over too, under any newer receipt's time.
+                    let mut times: serde_json::Map<_, _> = authority.as_ref()
+                        .and_then(|authority| authority["restored_times"].as_object()).cloned().unwrap_or_default();
+                    times.extend(receipts.iter()
+                        .filter_map(|receipt| Some((receipt["turn_index"].as_u64()?.to_string(), receipt["admitted_ns"].as_i64().filter(|ns| *ns > 0)?.into()))));
+                    if !times.is_empty() && let Some(record) = saved.as_object_mut() {
+                        record.insert("authority".into(), serde_json::json!({"version":1,"generation":0,"receipts":[],"restored_times":times}));
+                    }
+                    mercury_engine::restore_conversation(&directory, saved)?;
+                } else {
+                    write_blob(&directory, blob, restored_path(&blob.path))?;
                 }
             }
-            // No active-session or selected-project mutation is made here.
-            Ok(imported)
-        });
-        let sessions = match restored {
-            Ok(sessions) => sessions,
-            Err(error) => {
-                for directory in created {
-                    let _ = mercury_engine::delete_conversation(&directory);
-                    let _ = fs::remove_dir_all(&directory);
-                }
-                return Err(error);
+            // Preserve lineage without treating the old path as an active
+            // workspace or using it as an executable/open-file target.
+            atomic_json(
+                &directory.join("backup-source.json"),
+                &serde_json::json!({
+                    "archive_sha256":plan.digest,"original_session_id":original_id,
+                    "original_project_id":saved.record.project_id,"imported_at":now()
+                }),
+            )?;
+            if record.pinned {
+                pins.insert(saved.record.id.clone(), record.id.clone());
             }
-        };
-        atomic_json(
-            &recovery.join("complete.json"),
-            &serde_json::json!({"sessions":sessions,"completed_at":now()}),
-        )?;
-        Ok(NativeRestoreReport {
-            sessions,
-            recovery_directory: recovery,
-        })
+            catalog.sessions.push(record);
+            imported += 1;
+        }
+        for original in plan.archive.pinned_order.iter().chain(
+            plan.archive
+                .sessions
+                .iter()
+                .filter(|session| session.record.pinned)
+                .map(|session| &session.record.id),
+        ) {
+            if let Some(id) = pins.remove(original) {
+                catalog.pinned_order.push(id);
+            }
+        }
+        // No active-session or selected-project mutation is made here.
+        Ok(imported)
     }
 }
 

@@ -59,10 +59,17 @@ impl Fixture {
             .collect()
     }
 
+    fn settings(&self, mode: &str, burst: u64, users: &[&str]) -> Value {
+        json!({"account":OWNER,"mode":mode,"fixture_script":self.path(),"burst_ms":burst,
+            "access":{"users":users,"operators":[ALICE],"direct_tools":true,"rooms":{(GROUP):{"mention_required":true}}}})
+    }
+
     async fn add(&self, gateway: &RunningGateway, mode: &str, burst: u64) {
-        let settings = json!({"account":OWNER,"mode":mode,"fixture_script":self.path(),"burst_ms":burst,
-            "access":{"users":[ALICE],"operators":[ALICE],"direct_tools":true,"rooms":{(GROUP):{"mention_required":true}}}});
-        configure(gateway, "whatsapp", "linked", settings).await;
+        self.add_for(gateway, mode, burst, &[ALICE]).await;
+    }
+
+    async fn add_for(&self, gateway: &RunningGateway, mode: &str, burst: u64, users: &[&str]) {
+        configure(gateway, "whatsapp", "linked", self.settings(mode, burst, users)).await;
         let lease = gateway
             .begin_adapter_enrollment("linked", Duration::from_secs(60))
             .await
@@ -95,6 +102,19 @@ impl Fixture {
 
 fn message(id: &str, chat: &str, actor: &str, text: &str) -> Value {
     json!({"id":id,"chat":chat,"actor":actor,"text":text,"origin":"peer","live":true,"member":true})
+}
+
+/// A message that quotes `quote`.
+fn reply(id: &str, chat: &str, actor: &str, text: &str, quote: &str) -> Value {
+    let mut msg = message(id, chat, actor, text);
+    msg["quote"] = json!(quote);
+    msg
+}
+
+/// Whether the model was given exactly `reference` as the message a turn quoted.
+fn quotes(request: &Value, reference: Value) -> bool {
+    let rendered = Value::String(reference.to_string()).to_string();
+    request.to_string().contains(rendered.trim_matches('"'))
 }
 
 fn owner(id: &str, text: &str) -> Value {
@@ -160,6 +180,159 @@ async fn linked_private_pairing_self_chat_echo_suppression_and_restart() {
         snapshot["input"][1]["session"]
     );
     gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_revoked_link_stays_visible_without_restarting_the_bridge_until_relinked() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    fixture.add(&gateway, "personal", 0).await;
+    let earlier = owner("original-link", "first reply");
+    fixture.handoff("before-revocation", vec![earlier.clone()]);
+    wait(|| fixture.trace("send").len() == 1).await;
+    state(&gateway, |s| s["deliveries"][0]["state"] == "sent").await;
+    fixture.push("closed", json!({"revoked":true}));
+    let snapshot = state(&gateway, |s| s["connections"][0]["health"] == "credentials").await;
+    assert_eq!(snapshot["verification"]["linked"]["bridge"], "revoked");
+    gateway.shutdown().await.unwrap();
+    let launches = fixture.trace("start");
+
+    let reopened = model.gateway(root.path(), vec![]).await;
+    let snapshot = state(&reopened, |s| {
+        s["connections"][0]["health"] == "credentials"
+    })
+    .await;
+    assert_eq!(snapshot["verification"]["linked"]["bridge"], "revoked");
+    assert_eq!(fixture.trace("start"), launches);
+    assert!(!snapshot.to_string().contains("test-fixture"));
+
+    let lease = reopened
+        .begin_adapter_enrollment("linked", Duration::from_secs(60))
+        .await
+        .unwrap();
+    let pairing = reopened.messaging_status().await.unwrap();
+    assert_eq!(pairing["verification"]["linked"]["bridge"], "pairing");
+    assert!(!pairing.to_string().contains("test-fixture"));
+    assert!(!pairing.to_string().contains(&lease.id));
+    fixture.push("pair", json!({}));
+    reopened
+        .complete_adapter_enrollment(
+            "linked",
+            &lease.id,
+            EnrollmentCredential::new(lease.id.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    state(&reopened, |s| {
+        s["verification"]["linked"]["bridge"] == "ready"
+    })
+    .await;
+    fixture.handoff(
+        "new-link",
+        vec![earlier, owner("after-link", "linked again")],
+    );
+    wait(|| fixture.trace("send").len() == 2).await;
+    assert_eq!(
+        fixture.trace("send")[1]["content"]["text"],
+        "answer linked again"
+    );
+    let after = state(&reopened, |s| s["deliveries"][1]["state"] == "sent").await;
+    assert_eq!(after["input"].as_array().unwrap().len(), 2);
+    assert!(after["input"][0]["session"].is_string());
+    assert_eq!(after["input"][0]["session"], after["input"][1]["session"]);
+    reopened.shutdown().await.unwrap();
+
+    let resumed = model.gateway(root.path(), vec![]).await;
+    state(&resumed, |s| {
+        s["verification"]["linked"]["bridge"] == "ready"
+    })
+    .await;
+    assert_eq!(fixture.trace("start").last().unwrap()["resumed"], true);
+    assert_eq!(model.requests().len(), 2);
+    assert_eq!(fixture.trace("send").len(), 2);
+    resumed.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn damaged_session_does_not_launch_the_bridge_or_revoke_the_device() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    fixture.add(&gateway, "personal", 0).await;
+    gateway.shutdown().await.unwrap();
+    let launches = fixture.trace("start");
+    let path = std::fs::read_dir(root.path().join("messaging/whatsapp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "sealed"))
+        .unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    let invalid = mercury_engine::secret::seal(root.path(), "null").unwrap();
+    for data in ["invalid-sensitive-fixture", &invalid] {
+        std::fs::write(&path, data).unwrap();
+        let damaged = model.gateway(root.path(), vec![]).await;
+        let snapshot = state(&damaged, |s| s["connections"][0]["health"] == "credentials").await;
+        assert_eq!(
+            snapshot["verification"]["linked"]["bridge"],
+            "session_unreadable"
+        );
+        assert!(!snapshot.to_string().contains("invalid-sensitive-fixture"));
+        assert!(
+            !snapshot
+                .to_string()
+                .contains(path.file_name().unwrap().to_str().unwrap())
+        );
+        assert_eq!(fixture.trace("start"), launches);
+        assert!(!path.with_extension("revoked").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), data.as_bytes());
+        damaged.shutdown().await.unwrap();
+    }
+    std::fs::write(&path, saved).unwrap();
+    let restored = model.gateway(root.path(), vec![]).await;
+    state(&restored, |s| {
+        s["verification"]["linked"]["bridge"] == "ready"
+    })
+    .await;
+    assert_eq!(fixture.trace("start").last().unwrap()["resumed"], true);
+    restored.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_inaccessible_revocation_record_keeps_the_bridge_stopped() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    fixture.add(&gateway, "personal", 0).await;
+    gateway.shutdown().await.unwrap();
+    let launches = fixture.trace("start");
+
+    let directory = root.path().join("messaging/whatsapp");
+    let backup = directory.with_extension("backup");
+    std::fs::rename(&directory, &backup).unwrap();
+    // ENOTDIR is distinct from a missing marker even when tests run as root.
+    std::fs::write(&directory, b"blocked").unwrap();
+    let blocked = model.gateway(root.path(), vec![]).await;
+    state(&blocked, |s| {
+        s["verification"]["linked"]["bridge"] == "revocation_check_failed"
+    })
+    .await;
+    assert_eq!(fixture.trace("start"), launches);
+    blocked.shutdown().await.unwrap();
+
+    std::fs::remove_file(&directory).unwrap();
+    std::fs::rename(&backup, &directory).unwrap();
+    let restored = model.gateway(root.path(), vec![]).await;
+    state(&restored, |s| {
+        s["verification"]["linked"]["bridge"] == "ready"
+    })
+    .await;
+    assert_eq!(fixture.trace("start").last().unwrap()["resumed"], true);
+    restored.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -399,11 +572,12 @@ async fn linked_quoted_media_and_native_poll_answers_use_the_original_actor_and_
         "locator":{"size":12,"key":{"id":"attachment"}}}]);
     fixture.handoff("file", vec![image]);
     wait(|| fixture.trace("send").len() == 1).await;
-    let mut quoted = message("reply", ALICE, ALICE, "quote this thread");
-    quoted["quote"] = json!("attachment");
-    fixture.handoff("quoted", vec![quoted]);
+    fixture.handoff("quoted", vec![reply("reply", ALICE, ALICE, "quote this thread", "attachment")]);
     wait(|| fixture.trace("media").len() == 2 && fixture.trace("send").len() == 2).await;
-    assert!(model.requests()[1].to_string().contains("original caption"));
+    // The caption is also in the chat's history, so look for the quote itself. Alice is on the
+    // allow-list, so it carries no mark.
+    let quoting = &model.requests()[1];
+    assert!(quotes(quoting, json!({"message_id":"attachment","text":"original caption"})), "{quoting}");
     fixture.handoff("ask", vec![message("poll-intake", ALICE, ALICE, "clarify")]);
     wait(|| fixture.trace("send").len() == 3).await;
     let poll = fixture.trace("send")[2].clone();
@@ -415,5 +589,64 @@ async fn linked_quoted_media_and_native_poll_answers_use_the_original_actor_and_
     fixture.handoff("vote", vec![answer.clone(), answer]);
     wait(|| fixture.trace("send").len() == 4).await;
     assert_eq!(model.requests().len(), 4);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn linked_quotes_without_stored_text_use_the_connections_own_reply_or_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    fixture.add(&gateway, "bot", 0).await;
+    let mut bare = message("bare", ALICE, ALICE, "");
+    bare["media"] = json!([{"id":"bare","kind":"document","voice":false,"name":"fixture.txt",
+        "locator":{"size":12,"key":{"id":"bare"}}}]);
+    fixture.handoff("file", vec![bare]);
+    wait(|| fixture.trace("send").len() == 1).await;
+    let answer = fixture.trace("send")[0].clone();
+    fixture.handoff("quoted-file", vec![reply("about-file", ALICE, ALICE, "what is this file", "bare")]);
+    wait(|| fixture.trace("send").len() == 2).await;
+    let unavailable = &model.requests()[1];
+    assert!(quotes(unavailable, json!({"message_id":"bare","text":null})), "{unavailable}");
+    let sent = answer["id"].as_str().unwrap();
+    fixture.handoff("quoted-answer", vec![reply("about-answer", ALICE, ALICE, "say more", sent)]);
+    wait(|| fixture.trace("send").len() == 3).await;
+    let own = &model.requests()[2];
+    assert!(quotes(own, json!({"message_id":sent,"text":answer["content"]["text"]})), "{own}");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn linked_quotes_are_trusted_by_their_original_sender_under_the_current_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    fixture.add_for(&gateway, "bot", 0, &[ALICE, BOB]).await;
+    let addressed = |mut msg: Value| {
+        msg["mentions"] = json!([OWNER]);
+        msg
+    };
+    fixture.handoff("bob", vec![addressed(message("bob-asks", GROUP, BOB, "send me the report"))]);
+    wait(|| fixture.trace("send").len() == 1).await;
+    fixture.handoff("admitted", vec![addressed(reply("alice-asks", GROUP, ALICE, "should we", "bob-asks"))]);
+    wait(|| fixture.trace("send").len() == 2).await;
+    let admitted = &model.requests()[1];
+    assert!(quotes(admitted, json!({"message_id":"bob-asks","text":"send me the report"})), "{admitted}");
+    // Bob leaves the allow-list once both replies have settled, which restarts the bridge. Alice
+    // quoting him is still her turn, and his words are background.
+    let settled = |s: &Value| s["deliveries"].as_array().is_some_and(|rows| rows.iter().all(|row| row["state"] == "sent"));
+    state(&gateway, settled).await;
+    let saved = gateway.adapter_settings().await.unwrap().remove(0);
+    let change = json!({"name":"linked","revision":saved.revision,"settings":fixture.settings("bot", 0, &[ALICE])});
+    dispatch(&gateway, "messaging.profile.whatsapp.update", &change, true).await.unwrap();
+    wait(|| fixture.trace("start").len() == 2).await;
+    state(&gateway, |s| s["verification"]["linked"]["bridge"] == "ready").await;
+    fixture.handoff("removed", vec![addressed(reply("alice-asks-again", GROUP, ALICE, "and now", "bob-asks"))]);
+    wait(|| fixture.trace("send").len() == 3).await;
+    let removed = &model.requests()[2];
+    let marked = json!({"message_id":"bob-asks","text":"send me the report","unverified":true});
+    assert!(quotes(removed, marked), "{removed}");
     gateway.shutdown().await.unwrap();
 }
