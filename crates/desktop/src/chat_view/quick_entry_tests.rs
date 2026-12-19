@@ -266,7 +266,7 @@ fn deferred_capture_prompts_preserve_local_and_remote_drafts() {
                 Some("Send once connected")
             );
             assert!(app.chat.pending.is_none());
-            let _ = app.gateway_update(remote::Update::Snapshot(
+            let _ = app.gateway_update(remote::Update::snapshot(
                 json!({"messages":[],"info":{},"running":false}),
             ));
             assert_eq!(app.chat.is_remote(), remote);
@@ -294,7 +294,7 @@ fn new_chat_capture_keeps_the_old_draft_and_sends_in_the_created_chat() {
             .create_session(None, Some("Capture destination"))
             .unwrap();
         let _ = app.gateway_update(remote::Update::Created(Ok(new.id.clone())));
-        let _ = app.gateway_update(remote::Update::Snapshot(
+        let _ = app.gateway_update(remote::Update::snapshot(
             json!({"messages":[],"info":{},"running":false}),
         ));
         assert_eq!(
@@ -328,7 +328,7 @@ fn a_rejected_new_chat_capture_retries_in_the_chat_it_created() {
         submit(&mut app, "A new conversation", quick_entry::Target::NewChat);
         let new = app.library.as_ref().unwrap().create_session(None, Some("Capture destination")).unwrap();
         let _ = app.gateway_update(remote::Update::Created(Ok(new.id.clone())));
-        let _ = app.gateway_update(remote::Update::Snapshot(json!({"messages":[],"info":{},"running":false})));
+        let _ = app.gateway_update(remote::Update::snapshot(json!({"messages":[],"info":{},"running":false})));
         let id = app.chat.pending.as_ref().unwrap().id.clone();
         let _ = app.gateway_update(remote::Update::Submitted(id.clone(), Err("fixture failure".into())));
 
@@ -349,7 +349,7 @@ fn a_rejected_new_chat_capture_retries_in_the_chat_it_created() {
 fn navigate(app: &mut Mercury, summary: &SessionSummary) {
     app.open_gateway_chat(summary.clone());
     assert_eq!(app.current.as_ref().map(|current| current.id.as_str()), Some(summary.id.as_str()));
-    let _ = app.gateway_update(remote::Update::Snapshot(json!({"messages":[],"info":{},"running":false})));
+    let _ = app.gateway_update(remote::Update::snapshot(json!({"messages":[],"info":{},"running":false})));
     app.chat.ready = true;
 }
 
@@ -379,7 +379,7 @@ fn a_rejected_capture_retries_with_its_submission_after_opening_its_chat_again()
         assert!(app.chat.quick_prompt.is_none(), "a retry must not become an unbound deferred prompt");
         assert!(app.chat.pending.is_none(), "submission state is restored only at dispatch");
         assert!(app.quick_entry.window.is_some(), "the retry stays available");
-        let _ = app.gateway_update(remote::Update::Snapshot(json!({"messages":[],"info":{},"running":false})));
+        let _ = app.gateway_update(remote::Update::snapshot(json!({"messages":[],"info":{},"running":false})));
         assert!(!app.chat.submitting, "connecting alone does not send the capture");
         reopen_and_send(&mut app);
         let pending = app.chat.pending.as_ref().expect("the retry is sent");
@@ -409,7 +409,7 @@ fn changing_a_rejected_capture_or_choosing_new_chat_starts_a_new_submission() {
         assert!(app.chat.creating, "explicit New chat creates a separate destination");
         let new = app.library.as_ref().unwrap().create_session(None, Some("New capture")).unwrap();
         let _ = app.gateway_update(remote::Update::Created(Ok(new.id.clone())));
-        let _ = app.gateway_update(remote::Update::Snapshot(json!({"messages":[],"info":{},"running":false})));
+        let _ = app.gateway_update(remote::Update::snapshot(json!({"messages":[],"info":{},"running":false})));
         let pending = app.chat.pending.as_ref().expect("new chat capture is sent");
         assert_ne!(pending.id, edited);
         assert_eq!(pending.params["session_id"], new.id);
@@ -501,7 +501,7 @@ fn deferred_capture_commands_dispatch_after_the_chat_connects() {
             "/plan check the build",
             quick_entry::Target::Current,
         );
-        let _ = app.gateway_update(remote::Update::Snapshot(
+        let _ = app.gateway_update(remote::Update::snapshot(
             json!({"messages":[],"info":{},"running":false}),
         ));
         acknowledge(
