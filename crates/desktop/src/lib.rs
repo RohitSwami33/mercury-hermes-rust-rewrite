@@ -1052,7 +1052,7 @@ impl Mercury {
         if self.connections.config.mode != connections::Mode::Local { self.create_gateway_chat(); return; }
         if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before opening another tab.")); return; }
         self.voice.stop_all();
-        if self.current.as_ref().is_some_and(|summary| draft_surface(summary, &self.history))
+        if self.current.as_ref().is_some_and(|summary| tabs::draft_surface(summary, &self.history))
             && self.composer.text().trim().is_empty() && self.draft_files.files.is_empty()
             && self.draft_files.pending == 0
             && self.current.as_ref().is_some_and(|current| current.project_id.as_deref() == self.project.as_ref().map(|project| project.id.as_str())) {
@@ -1137,7 +1137,7 @@ impl Mercury {
                 if pressed && self.modifiers.command() { return self.tab_action(Action::Close(id)); }
                 if self.current.as_ref().is_some_and(|current| current.id == id) {
                     self.screen = Screen::Chat; self.tabs.active = Some(id.clone()); self.tabs.menu = None;
-                    self.fresh_draft = self.current.as_ref().is_some_and(|summary| draft_surface(summary, &self.history));
+                    self.fresh_draft = self.current.as_ref().is_some_and(|summary| tabs::draft_surface(summary, &self.history));
                     self.refresh_archived_availability();
                 } else {
                     if self.running { self.note(tr("Stop the current response before switching session tabs.")); return Task::none(); }
@@ -1587,7 +1587,7 @@ impl Mercury {
                 self.session_menu = None;
                 if self.current.as_ref().is_some_and(|current| current.id == id) {
                     self.screen = Screen::Chat;
-                    self.fresh_draft = self.current.as_ref().is_some_and(|summary| draft_surface(summary, &self.history));
+                    self.fresh_draft = self.current.as_ref().is_some_and(|summary| tabs::draft_surface(summary, &self.history));
                     self.refresh_archived_availability();
                 }
                 else if let Some(summary) = self.find_chat(&id) {
@@ -2537,11 +2537,6 @@ fn paste_image_event(event: iced::Event, _status: iced::event::Status, window: i
 /// sidebar, and the row is the only way back to it.
 fn hides_as_draft(fresh_draft: bool, remote: bool, current: bool) -> bool {
     fresh_draft && !remote && current
-}
-
-fn draft_surface(summary: &SessionSummary, history: &History) -> bool {
-    history.turns.is_empty() && summary.title == "New chat"
-        && matches!(summary.source, mercury_library::SessionSource::Native | mercury_library::SessionSource::LegacyRust)
 }
 
 fn expand_path(value: &str) -> PathBuf {
