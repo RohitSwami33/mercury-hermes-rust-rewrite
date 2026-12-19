@@ -191,6 +191,7 @@ async fn discovery_matches_the_connection_and_preserves_dispatch_errors() {
             "model.save_key",
             "model.disconnect",
             "shell.exec",
+            "memory.notes",
             "memory.providers",
             "memory.provider.set",
             "plugins.memory.sync",

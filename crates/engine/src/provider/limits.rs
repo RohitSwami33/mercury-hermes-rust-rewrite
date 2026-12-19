@@ -104,7 +104,7 @@ fn named_outright(text: &str) -> bool {
 }
 
 fn names_payload(text: &str) -> bool {
-    PAYLOAD_CAPS.iter().any(|cap| text.contains(cap))
+    !text.contains("response payload") && PAYLOAD_CAPS.iter().any(|cap| text.contains(cap))
 }
 
 fn names_throttle(text: &str) -> bool {
@@ -131,14 +131,15 @@ pub(crate) fn byte_cap(message: &str) -> bool {
 /// The limit a refusal reports, or `None` for a message that names no size and no quota.
 ///
 /// A 413 names a size but not which one: bytes stay a byte cap even beside quota words,
-/// token wording compacts, a bare quota waits, and an unnamed cap compacts. A 400 carrying
+/// context wording compacts, a timed quota waits, and an unnamed cap compacts. A 400 carrying
 /// the same body wording is the same byte cap, which is why a byte-limited gateway cannot
 /// turn a compactable turn into a permanent rejection.
 pub(super) fn refused(status: Option<u16>, message: &str) -> Option<Limit> {
     let text = message.to_ascii_lowercase();
     match status {
-        Some(413) if named_outright(&text) || found(&BYTES, &text) => Some(Limit::Bytes),
-        Some(413) if found(&TOKEN_CAP, &text) => Some(Limit::Tokens),
+        Some(413) if named_outright(&text) => Some(Limit::Bytes),
+        Some(413) if found(&TOKEN_CAP, &text) && !names_throttle(&text) => Some(Limit::Tokens),
+        Some(413) if found(&BYTES, &text) => Some(Limit::Bytes),
         Some(413) if names_throttle(&text) => Some(Limit::Throttle),
         Some(413) => Some(Limit::Bytes),
         Some(400) if names_payload(&text) && !found(&TOKEN_CAP, &text) && !found(&OTHER_MAX_SIZE, &text) => Some(Limit::Bytes),
@@ -150,6 +151,23 @@ pub(super) fn refused(status: Option<u16>, message: &str) -> Option<Limit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_token_quotas_and_response_payloads_do_not_compact_the_prompt() {
+        use crate::provider::{FailureKind, ProviderFailure, can_fallback, is_byte_cap, is_overflow, provider_error};
+        for (status, message, expected, fallback, bytes) in [
+            (413, "Rate limit reached on tokens per minute (TPM). Please retry after 10 seconds.", FailureKind::RateLimit, true, false),
+            (400, "Response payload too large", FailureKind::Rejection, false, false),
+            (413, "This model's maximum context length is 8192 tokens", FailureKind::Overflow, false, false),
+            (413, "This model's maximum context length is 8192 tokens (32768 bytes). However, your prompt resulted in 12000 tokens.", FailureKind::Overflow, false, false),
+        ] {
+            let error = provider_error(&serde_json::json!({"status":status,"error":{"message":message}}));
+            assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, expected, "{message}");
+            assert_eq!(can_fallback(&error), fallback, "{message}");
+            assert_eq!(is_overflow(&error), Some(expected == FailureKind::Overflow), "{message}");
+            assert_eq!(is_byte_cap(&error), Some(bytes), "{message}");
+        }
+    }
 
     const OPENCODE_GO: &str = "Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes";
     const HOSTED: &str = "The message size (34021227 bytes) exceeds 30.000MB limit.";
