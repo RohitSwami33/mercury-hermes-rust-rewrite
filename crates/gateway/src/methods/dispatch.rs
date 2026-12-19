@@ -37,6 +37,18 @@ impl Peer {
     }
 }
 
+fn mutates_plugins(method: &str, params: &Value) -> bool {
+    let action = crate::teams::actions::trimmed_action(params, "action")
+        .filter(|action| !action.is_empty())
+        .unwrap_or("list");
+    method == "plugins.manage"
+        && matches!(
+            action,
+            "toggle" | "install" | "install_desktop" | "remove_desktop" | "update" | "remove"
+                | "settings" | "update_all" | "auto_update"
+        )
+}
+
 /// Which stored sessions one `session.prune` request selects.
 #[derive(Clone, Copy)]
 pub(super) enum PruneMode {
@@ -428,19 +440,14 @@ impl Shared {
     }
 
     fn check_profile_control(method: &str, params: &Value, peer: &Peer) -> Result<(), RpcError> {
+        if !peer.canonical && !Self::legacy_profile_read(method, params, peer) {
+            return Err(RpcError::unsupported("A native session is required"));
+        }
         // Writes need the private local client, like `cron.manage` changes. Upstream
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
-        let plugins_manage_action = crate::teams::actions::trimmed_action(params, "action")
-            .filter(|action| !action.is_empty())
-            .unwrap_or("list");
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
-            || (method == "plugins.manage"
-                && matches!(
-                    plugins_manage_action,
-                    "toggle" | "install" | "install_desktop" | "remove_desktop" | "update" | "remove"
-                        | "settings" | "update_all" | "auto_update"
-                ))
+            || mutates_plugins(method, params)
             || LOCAL_WRITES.contains(&method)
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
@@ -456,9 +463,6 @@ impl Shared {
         // Clients on any connection read -32601 as a missing method, so the name is checked before access.
         if !METHODS.contains(&method) {
             return Err(unknown());
-        }
-        if !peer.canonical && !Self::legacy_profile_read(method, params, peer) {
-            return Err(RpcError::unsupported("A native session is required"));
         }
         Self::check_profile_control(method, params, peer)?;
         let library = self.library.clone();
@@ -1327,6 +1331,7 @@ impl Shared {
             "complete.slash" => self.complete_slash(params, peer).await,
             "command.dispatch" => self.command_dispatch(params, peer).await,
             "command.resolve" => self.command_resolve(params, peer).await,
+            "memory.notes" => self.manage_notes(params).await,
             "skill.curator.consolidate" => self.consolidate_skills(params).await,
             "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject"
             | "skill.rollback" | "skill.curator.configure" | "skill.curator.pause" | "skill.curator.pin" | "skill.curator.restore"

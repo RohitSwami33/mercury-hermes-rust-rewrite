@@ -40,6 +40,7 @@ mod plugin_hooks;
 pub mod connector;
 pub mod mcp_store;
 pub mod skill_catalog;
+mod skill_description;
 pub mod managed_skills;
 mod managed_skill_tool;
 mod skill_page;
@@ -1012,6 +1013,9 @@ impl Session {
         #[cfg(feature = "warlock")]
         let snapshot = native_warlock::refresh_catalog(snapshot, &live, &provider.failed_credentials());
         let snapshot = refresh_pinned_terminal(snapshot, &live);
+        let snapshot = prompt_snapshot::refresh_skill_access(
+            snapshot, &live, memory_spec.as_ref(), &provider.failed_credentials(),
+        );
         let system = snapshot.with_plugin_prompt(&snapshot.system);
         let advertised = &snapshot.tools;
         let mut pending = Vec::new();
