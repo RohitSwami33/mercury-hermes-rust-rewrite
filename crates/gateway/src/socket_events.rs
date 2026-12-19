@@ -10,6 +10,8 @@ use std::{
 
 use tokio::sync::Notify;
 
+pub(crate) mod client_mcp;
+
 const MAX_PENDING_EVENTS: usize = 256;
 const MAX_PENDING_BYTES: usize = 512 * 1024;
 const MAX_REPLAY_POSITIONS: usize = 256;
@@ -43,6 +45,7 @@ struct State {
 }
 
 struct Stream {
+    requests: client_mcp::Requests,
     generation: u64,
     paused: bool,
     overflowed: bool,
@@ -57,6 +60,7 @@ impl Stream {
             generation,
             paused,
             overflowed: false,
+            requests: client_mcp::Requests::default(),
             frames: VecDeque::new(),
             bytes: 0,
             scheduled: false,
@@ -203,6 +207,7 @@ impl SocketEvents {
                 stream.frames.clear();
                 stream.bytes = 0;
                 stream.overflowed = true;
+                stream.requests = client_mcp::Requests::default();
                 let gap = gap();
                 stream.bytes = gap.len();
                 stream.frames.push_back(gap);

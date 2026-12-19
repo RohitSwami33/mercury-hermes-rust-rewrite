@@ -74,8 +74,8 @@ fn saved_workspace(dir: &std::path::Path) -> Option<PathBuf> {
 fn matching_folder(folders: &[mercury_library::ProjectFolder], cwd: &std::path::Path) -> Option<usize> {
     // The most specific folder owns a nested workspace, independent of the primary folder.
     folders.iter().enumerate()
-        .filter(|(_, folder)| cwd.starts_with(&folder.path))
-        .max_by_key(|(_, folder)| folder.path.components().count())
+        .filter(|(_, folder)| mercury_library::path_within(&folder.path, cwd))
+        .max_by_key(|(_, folder)| mercury_library::path_depth(&folder.path))
         .map(|(index, _)| index)
 }
 
@@ -123,6 +123,7 @@ fn project_node(
         "icon": null,
         "isAuto": false,
         "isNoProject": false,
+        "folders": folders.iter().map(|folder| folder.path.clone()).collect::<Vec<_>>(),
         "sessionCount": sessions.len(),
         "lastActive": last_active,
         "totalTokens": 0,
@@ -579,5 +580,48 @@ impl Shared {
             }
         })?;
         Ok(json!({"project": project(&updated)}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decomposed_cwd_matches_its_nfc_declared_folder() {
+        let folder = mercury_library::ProjectFolder {
+            path: "/Users/ana/Caf\u{e9}".into(),
+            label: None,
+            is_primary: true,
+            added_at: None,
+        };
+        let cwd = std::path::Path::new("/Users/ana/Cafe\u{301}/notes");
+        assert_eq!(matching_folder(&[folder], cwd), Some(0));
+    }
+
+    #[test]
+    fn a_project_node_lists_its_declared_folders() {
+        let project = Project {
+            id: "p".into(),
+            name: "P".into(),
+            path: "/w/a".into(),
+            archived: false,
+            folders: vec![
+                mercury_library::ProjectFolder {
+                    path: "/w/a".into(),
+                    label: None,
+                    is_primary: true,
+                    added_at: None,
+                },
+                mercury_library::ProjectFolder {
+                    path: "/w/b".into(),
+                    label: None,
+                    is_primary: false,
+                    added_at: None,
+                },
+            ],
+        };
+        let node = project_node(&project, &[], 0, &BTreeMap::new(), &|_| None);
+        assert_eq!(node["folders"], json!(["/w/a", "/w/b"]));
     }
 }
