@@ -1176,12 +1176,6 @@ impl ProviderFailure {
             byte_cap: false,
         }
     }
-
-    fn set_retry_after(&mut self, retry_after: Option<Instant>) {
-        if matches!(self.kind, FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient) {
-            self.retry_until = retry_after;
-        }
-    }
 }
 
 impl std::fmt::Display for ProviderFailure {
@@ -1235,6 +1229,7 @@ pub(super) fn provider_error(event: &Value) -> anyhow::Error {
     let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {detail}"));
     failure.note_limit(status.map(|status| status.as_u16()), message);
     failure.status = status;
+    failure.set_retry_after(retry::Hints::default().with_body(event));
     failure.into()
 }
 
@@ -3091,6 +3086,7 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         }
     }
     let value = serde_json::from_slice::<Value>(&data).ok();
+    let retry_after = retry_after.with_body(value.as_ref().unwrap_or(&Value::Null));
     let reason = value.as_ref().and_then(|value| {
         value
             .pointer("/error/message")
@@ -3289,21 +3285,10 @@ fn opencode_go_entitlement_error(
     Some(anyhow!("Provider HTTP {status} — {code}{detail}"))
 }
 
-fn retry_after(response: &Response) -> Option<Instant> {
-    parse_retry_after(response.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?)
-}
+mod retry;
 
-fn parse_retry_after(value: &str) -> Option<Instant> {
-    let value = value.trim();
-    let wait = if let Ok(seconds) = value.parse() {
-        Duration::from_secs(seconds)
-    } else if let Ok(seconds) = value.parse() {
-        Duration::try_from_secs_f64(seconds).ok()?
-    } else {
-        let time = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-        (time.to_utc() - chrono::Utc::now()).to_std().unwrap_or_default()
-    };
-    Instant::now().checked_add(wait)
+fn retry_after(response: &Response) -> retry::Hints {
+    retry::Hints::from_headers(response.headers())
 }
 
 #[cfg(test)]
