@@ -1,5 +1,5 @@
 //! Read Git's on-disk worktree links without invoking Git or loading repo config.
-use super::{Library, Path, PathBuf, Project, Result, folder_path};
+use super::{Library, Path, PathBuf, Project, Result, folder_path, path_depth, path_within};
 use std::fs;
 use std::io::{ErrorKind, Read};
 
@@ -28,8 +28,8 @@ fn covering_project<'a>(projects: &'a [Project], path: &Path) -> Option<&'a Proj
                 .folder_list()
                 .into_iter()
                 .filter_map(|folder| folder_path(&folder.path).ok())
-                .filter(|root| path.starts_with(root))
-                .map(|root| root.components().count())
+                .filter(|root| path_within(root, path))
+                .map(|root| path_depth(&root))
                 .max()?;
             Some((depth, project))
         })
@@ -118,6 +118,22 @@ mod tests {
         let marker = format!("gitdir: ../main/{common}/{worktrees}/topic\n");
         fs::write(checkout.join(".git"), marker).unwrap();
         admin
+    }
+
+    #[test]
+    fn an_nfd_spelling_of_a_declared_folder_resolves_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let folder = root.join("Caf\u{e9}");
+        fs::create_dir(&folder).unwrap();
+        let library = Library::open(&root.join("profile")).unwrap();
+        let project = library.add_project(&folder).unwrap();
+        let decomposed = root.join("Cafe\u{301}");
+        assert_eq!(
+            library.project_for_cwd(&decomposed).unwrap(),
+            Some(project),
+            "an NFD spelling of an NFC-declared folder belongs to the same project"
+        );
     }
 
     #[test]

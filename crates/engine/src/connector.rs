@@ -5,11 +5,44 @@
 //! view: the store file when present, otherwise the legacy single endpoint
 //! (`mcp-endpoint.json`, migrated as the default server named `mcp` on first
 //! mutation), otherwise the `MERCURY_MCP_URL` environment endpoint.
+pub use crate::mcp::ClientMcp;
 use crate::mcp::Mcp;
 use anyhow::{Context,Result,ensure};
 use reqwest::Url;
 use serde::{Deserialize,Serialize};
 use std::{collections::BTreeMap, fs, io::Write, path::Path};
+
+/// Reopening the chat without its editor must not advertise frozen editor schemas.
+pub(crate) fn snapshot_surface<'a>(scope: &'a str, clients: &[ClientMcp]) -> &'a str {
+    if clients.is_empty() {
+        scope
+    } else {
+        "native-client-mcp"
+    }
+}
+
+/// Connect the tools lent by this client without changing the configured profile servers.
+pub(crate) async fn client_servers(
+    clients: &[ClientMcp],
+    profile: &Path,
+    native_enabled: bool,
+    tools_enabled: bool,
+) -> Result<Vec<Mcp>> {
+    if clients.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        native_enabled && tools_enabled,
+        "This turn does not allow client MCP tools"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    let mut servers = Vec::new();
+    for client in clients {
+        ensure!(seen.insert(&client.name), "Duplicate client MCP server");
+        servers.push(client.connect(profile).await?);
+    }
+    Ok(servers)
+}
 
 #[derive(Default,Deserialize,Serialize,PartialEq)]
 struct Endpoint {url:String,token:Option<String>}

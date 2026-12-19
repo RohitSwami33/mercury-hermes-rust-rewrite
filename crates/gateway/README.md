@@ -162,7 +162,7 @@ For legacy JSON-RPC clients, open `/api/ws?ticket=<fresh ticket>` without `nativ
 
 Hermes Mobile can use the deployment token to request a ticket and open the legacy socket. Before opening a chat, Hermes Mobile can also use the local gateway token directly to discover the current profile with `profiles.list`. On this connection `groups.capabilities` reports an empty method list. Neither probe grants group access or profile management. With an owner ticket the client can list saved chats and projects and run `/status` on an attached chat. The command catalog uses a map for `skills`. Transcript rows include nullable provider fields such as `api_content`, `codex_message_items` and `codex_reasoning_items` so Mobile can decode history without receiving provider replay data.
 
-Session listings return null for both USD cost fields when pricing is unavailable. The skills inventory identifies bundled skills and reports zero recorded uses because the catalog does not track invocation counts.
+Session listings return null for both USD cost fields when pricing is unavailable. The skills inventory labels built-ins as `bundled`, profile-only documents as `agent`, plugin skills as `external` and other installed catalog entries as `hub`. It reports zero recorded uses because the catalog does not track invocation counts.
 
 When opening the agent, a direct local owner can request a hidden chat with both `hidden` and `follow_profile_config` set to true. The chat resolves the profile route on open and leaves the active visible conversation unchanged. Explicit model, provider and generation overrides are rejected for this mode.
 
@@ -258,6 +258,55 @@ Use `mcp.servers.status` for the saved connector state without network activity.
 Use `mcp.servers.oauth.start` with the client's loopback callback URL, open the returned authorization URL, then relay the code and state with `mcp.servers.oauth.callback`. Use `mcp.servers.oauth.poll` to check the result or `mcp.servers.oauth.cancel` to abandon a pending login. The gateway stores the access token as the server's sealed credential after a successful exchange. Pending logins expire after 15 minutes and must be restarted after a gateway restart. Sign in again to replace an expired access token.
 
 The `connectors.catalog` and `connectors.list` rows describe supported tool discovery and policy controls. The private profile client can probe configured HTTP connectors, including admitted plugin servers. Disabled or unsupported connectors report discovery as unavailable. Messaging connectors have no tool list. The profile MCP policy updates the shared MCP switch or the default endpoint filter. Plugin activation remains part of plugin management.
+
+### Editor sessions over ACP
+
+Build the optional Rust adapter with `cargo build --locked -p mercury-gateway --features acp`.
+Start a native owner for the selected profile. Configure a trusted editor to launch
+`mercury-gateway acp --data-dir /absolute/profile/path`. The command writes only
+[ACP v1](https://agentclientprotocol.com/protocol/v1/initialization) JSON-RPC messages
+to standard output. It supports text prompts, streamed messages and tool calls,
+one-time approval or denial, cancellation and transcript replay on `session/load`.
+Each input line is limited to 2 MiB. Omit the feature to build the gateway without
+the editor command. Normal chat and profile MCP stay available.
+
+Use an existing absolute project directory. New sessions use the matching project
+and the editor's exact working directory, including a nested folder. The owner
+holds the transcript, runs the model and enforces the profile's approval policy.
+The ACP connection retains a new chat's creation identity until workspace setup
+and its first snapshot succeed, so retrying either failed step finishes the same chat.
+After successful setup, another new-session request creates a distinct chat even
+when the workspace is unchanged and no chat has been loaded in between.
+A different workspace, profile or MCP configuration cannot use an old editor ID.
+The profile keeps a private `.acp-session-key` for checking those IDs across restarts.
+Losing that key invalidates the IDs. Existing chats remain in the native catalog.
+
+**Only enable editor MCP for an editor you trust to run local programs.** Add
+`--allow-mcp-stdio` to accept up to eight stdio servers from the editor. Provide
+absolute executable paths, arguments and explicit environment entries. Children
+run in the project directory with a cleared environment. A name must contain
+1–20 ASCII letters, digits or hyphens. A tool called `lookup` on `docs` appears
+as `client_docs__lookup`. Each accepted turn starts fresh children on discovery.
+The adapter closes them on completion, cancellation or disconnect. HTTP and SSE
+server declarations, media prompts and editor filesystem delegation are unsupported.
+
+#### Scope of client tools
+
+A private, unscoped native connection can check `gateway.capabilities.client_mcp`.
+Pass `client_mcp` with a unique `submission_id` on a single unqueued `prompt.submit`.
+The array contains only server names and 64-digit hexadecimal fingerprints. An
+empty array still ties the turn to the socket. The gateway asks that same connection
+for `tools/list` or `tools/call` through `client.mcp`, including the session ID,
+submission ID, server name, method and parameters. These requests have single-use
+replies and never enter event replay. The grant ends when the stream is replaced
+or the client disconnects. The owner can retain normal tool schemas and results
+in chat data. It receives no MCP launch command or server environment.
+
+The local interoperability check used the independent Rust
+[ACP client 5.9.0](https://docs.rs/agent-client-protocol/5.9.0/agent_client_protocol/),
+protocol v1, a loopback model fixture and a Rust stdio MCP child. It covered an
+approved write, a denied write, cancellation, client-only tool discovery, the
+same chat from the CLI after disconnect, owner restart and history replay.
 
 ### Mercury OAuth clients
 
@@ -374,7 +423,7 @@ claim.
 | Methods | Behavior |
 | --- | --- |
 | `ping`, `gateway.ping` | Liveness; the first-party heartbeat returns `{"ok":true}`. |
-| `rpc.discover`, `runtime.describe`, `gateway.capabilities`, `client.capabilities` | Honest subset discovery. Server-request RPCs and batch clarify are not advertised. |
+| `rpc.discover`, `runtime.describe`, `gateway.capabilities`, `client.capabilities` | Private owners can advertise [client MCP](#scope-of-client-tools) through `gateway.capabilities`. Generic server requests and batch clarify remain disabled. |
 | `client.hello` | Canonical resumed-handshake answer in one `SessionResumedResult`: `capabilities_result` mirrors `client.capabilities`, `skin_etag` is empty (no skin engine), and `per_session_replay` carries one real replay window per live watermarked session, with stale-epoch, foreign-profile, and non-live sessions marked `snapshot_required` and no session opened as a side effect. If the combined replay would exceed 2 MiB, later windows require a snapshot. `open_requests` is omitted rather than claimed empty: approvals and clarifications travel as events, not server-to-client requests, so no such producer exists. Capabilities claims are shape-judged but not retained. Scoped and member peers only receive rows for sessions they may view. |
 | `session.create` | New durable native catalog session. Supports title, model, configured-provider label and an existing `cwd`; source/cols are presentation metadata. Explicit unsupported policies are refused. Creation request IDs are saved for retry deduplication across restarts. A retry whose request changed keeps the `request_conflict` code and names the changed fields in sorted order, in its message and in `data.fields`; names only, never values. |
 | `session.resume`, `session.activate` | Attach this socket to a native/imported catalog session by exact Rust ID. Return transcript, live state and pending approvals. `omit_messages` skips the transcript while retaining its count. `detach_others` releases this socket's other attachments after the target is ready. |
