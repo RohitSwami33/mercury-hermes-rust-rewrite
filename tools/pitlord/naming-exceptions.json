@@ -1,4 +1,7 @@
 [
+  {"path": "crates/plugins/openai/src/lib.rs", "literal": "X-Hermes-Session-Id", "count": 1, "reason": "Published session-continuation header for OpenAI-compatible clients", "remove_when": "Stock clients retire the X-Hermes-Session-Id header"},
+  {"path": "crates/plugins/openai/src/lib.rs", "literal": "x-hermes-session-id", "count": 2, "reason": "Published session-continuation header for OpenAI-compatible clients", "remove_when": "Stock clients retire the X-Hermes-Session-Id header"},
+  {"path": "crates/plugins/openai/tests/openai_compat.rs", "literal": "x-hermes-session-id", "count": 13, "reason": "Published session-continuation header for OpenAI-compatible clients", "remove_when": "Stock clients retire the X-Hermes-Session-Id header"},
   {"path": ".github/ISSUE_TEMPLATE/bug_report.yml", "literal": "Hermes Cloud", "count": 1, "reason": "Stock cloud service name", "remove_when": "Service is renamed"},
   {"path": ".github/ISSUE_TEMPLATE/bug_report.yml", "literal": "mercury-hermes-rust-rewrite", "count": 1, "reason": "Current GitHub repository slug", "remove_when": "Owner completes the repository rename"},
   {"path": ".github/ISSUE_TEMPLATE/config.yml", "literal": "mercury-hermes-rust-rewrite", "count": 2, "reason": "Current GitHub repository slug", "remove_when": "Owner completes the repository rename"},

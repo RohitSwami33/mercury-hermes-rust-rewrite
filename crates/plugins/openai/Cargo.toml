@@ -1,0 +1,20 @@
+[package]
+name = "mercury-openai-plugin"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+mercury-gateway-core = { path = "../../gateway/core" }
+axum = "0.8"
+base64 = "0.22"
+serde_json = "1"
+
+[dev-dependencies]
+mercury-engine = { path = "../../engine" }
+mercury-library = { path = "../../library" }
+tempfile = "3"
+tokio.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+futures-util = "0.3"
+tokio-tungstenite = "0.30"

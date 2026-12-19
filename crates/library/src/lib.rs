@@ -465,7 +465,7 @@ impl Library {
         request_key: Option<&str>,
         initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized(project_id, title, request_key, true, initialize)
+        self.create_initialized(project_id, title, request_key, true, |row, workspace, _| initialize(row, workspace))
     }
 
     /// Create a durable, idempotent conversation for a background producer.
@@ -475,7 +475,24 @@ impl Library {
         request_key: &str,
         initialize: impl FnOnce(&SessionSummary) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized(None, Some(title), Some(request_key), false, |summary, _| initialize(summary))
+        self.create_initialized(None, Some(title), Some(request_key), false, |summary, _, _| initialize(summary))
+    }
+
+    /// Initialize only a newly allocated directory under the catalog lock.
+    /// A retry must validate the existing owner metadata before using the session.
+    pub fn create_background_session_once(
+        &self,
+        title: &str,
+        request_key: &str,
+        initialize: impl FnOnce(&SessionSummary) -> Result<()>,
+    ) -> Result<SessionSummary> {
+        self.create_initialized(None, Some(title), Some(request_key), false, |summary, _, fresh| {
+            if !fresh { return Ok(()); }
+            initialize(summary).inspect_err(|_| {
+                // A rejected request may leave an empty directory. Never remove stored files.
+                let _ = fs::remove_dir(&summary.directory);
+            })
+        })
     }
 
     /// Fork `source_id` into a new chat in the same project, copying its saved
@@ -615,7 +632,7 @@ impl Library {
         title: Option<&str>,
         request_key: Option<&str>,
         activate: bool,
-        initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
+        initialize: impl FnOnce(&SessionSummary, Option<&Path>, bool) -> Result<()>,
     ) -> Result<SessionSummary> {
         let default_project = if activate && project_id.is_none() { self.default_project()? } else { None };
         let project_id=project_id.or_else(||default_project.as_ref().map(|p|p.id.as_str()));
@@ -641,17 +658,18 @@ impl Library {
                 record.id = id;
                 if let Some(existing) = catalog.sessions.iter().find(|existing| existing.id==record.id) {
                     let summary = self.summary(existing);
-                    initialize(&summary, workspace.as_deref())?;
+                    initialize(&summary, workspace.as_deref(), false)?;
                     return Ok(summary);
                 }
             }
-            let directory = if request_key.is_some() && self.root.join("sessions").join(&record.id).exists() {
+            let reuse = request_key.is_some() && self.root.join("sessions").join(&record.id).exists();
+            let directory = if reuse {
                 self.checked_directory(&record.id)?
             } else {
                 self.create_directory(&record.id)?
             };
             let summary = self.summary(&record);
-            initialize(&summary, workspace.as_deref())?;
+            initialize(&summary, workspace.as_deref(), !reuse)?;
             if !mercury_engine::has_conversation(&directory)? { mercury_engine::create_conversation(&directory, &History::default())?; }
             if activate {
                 catalog.active_session = Some(record.id.clone());

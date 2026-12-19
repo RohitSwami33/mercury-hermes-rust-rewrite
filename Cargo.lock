@@ -5732,6 +5732,7 @@ dependencies = [
  "mercury-engine",
  "mercury-gateway-core",
  "mercury-library",
+ "mercury-openai-plugin",
  "mercury-optimization-plugin",
  "mercury-reliquary-plugin",
  "mercury-slack-plugin",
@@ -5829,6 +5830,23 @@ dependencies = [
  "rustfft",
  "serde_json",
  "tokenizers",
+]
+
+[[package]]
+name = "mercury-openai-plugin"
+version = "0.4.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mercury-library",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]

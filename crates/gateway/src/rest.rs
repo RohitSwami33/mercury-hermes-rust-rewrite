@@ -1237,3 +1237,675 @@ pub(super) mod mobile {
         }
     }
 }
+
+/// Profile-scoped service for optional inbound protocol adapters.
+/// The gateway owns credentials, resource limits, sessions and admission.
+pub mod inbound {
+    use crate::*;
+    use mercury_engine::Turn;
+    pub use mercury_engine::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES, MAX_ATTACHMENTS};
+    impl ImageDataPart {
+        pub fn validate(data: &[u8]) -> Result<String> {
+            Attachment::validate_bytes("image", data).map(|s| s.to_string())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Adapter {
+        pub routes: fn() -> Router<Service>,
+        pub rejected: fn(StatusCode) -> Response,
+    }
+
+    #[derive(Clone)]
+    pub struct Service(Arc<Shared>);
+
+    pub(crate) fn mount(shared: &Arc<Shared>, adapter: Option<Adapter>) -> Router<Arc<Shared>> {
+        let Some(adapter) = adapter else {
+            return Router::new();
+        };
+        (adapter.routes)()
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
+            .route_layer(axum::middleware::from_fn_with_state(
+                (shared.clone(), adapter),
+                authorize,
+            ))
+            .with_state(Service(shared.clone()))
+    }
+
+    async fn authorize(
+        State((shared, adapter)): State<(Arc<Shared>, Adapter)>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> Response {
+        use axum::extract::FromRequestParts;
+        let (mut parts, body) = request.into_parts();
+        let access = match auth::Access::from_request_parts(&mut parts, &shared).await {
+            Ok(access) => access,
+            Err(response) => return (adapter.rejected)(response.status()),
+        };
+        if access.member().is_some() || !access.provider_admin() {
+            return (adapter.rejected)(StatusCode::FORBIDDEN);
+        }
+        if access
+            .revoked
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            return (adapter.rejected)(StatusCode::UNAUTHORIZED);
+        }
+        next.run(axum::extract::Request::from_parts(parts, body))
+            .await
+    }
+
+    pub struct Submission {
+        pub session: Option<String>,
+        pub key: Option<String>,
+        pub requested_model: Option<String>,
+        pub prompt: String,
+        pub images: Vec<ImageDataPart>,
+        pub history: Vec<(String, Vec<ImageDataPart>, String)>,
+    }
+
+    pub struct Outcome {
+        pub id: String,
+        pub session_id: String,
+        pub model: String,
+        pub text: String,
+        pub complete: bool,
+        pub usage: Option<Value>,
+    }
+    #[derive(Debug)]
+    pub struct Failure {
+        pub status: StatusCode,
+        pub message: String,
+        pub code: String,
+    }
+    impl Failure {
+        fn server(status: StatusCode, message: impl Into<String>, code: &str) -> Self {
+            Self {
+                status,
+                message: message.into(),
+                code: code.into(),
+            }
+        }
+        fn invalid(message: impl Into<String>, _: Option<&str>) -> Self {
+            Self::server(StatusCode::BAD_REQUEST, message, "invalid_params")
+        }
+    }
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct ImageDataPart {
+        pub name: String,
+        pub media_type: String,
+        pub data: Vec<u8>,
+    }
+
+    impl std::fmt::Debug for ImageDataPart {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "ImageDataPart({} {}, {} bytes)",
+                self.media_type,
+                self.name,
+                self.data.len()
+            )
+        }
+    }
+
+    const MAX_BODY: usize = MAX_ATTACHMENT_TOTAL_BYTES * 2 + MAX_PROMPT_BYTES;
+    const TURN_TIMEOUT: Duration = Duration::from_secs(600);
+    const POLL_INTERVAL: Duration = Duration::from_millis(100);
+    struct Finished {
+        status: String,
+        outcome: Option<String>,
+        text: String,
+
+        turn_index: Option<usize>,
+    }
+
+    async fn wait_for_turn(
+        shared: &Arc<Shared>,
+        session: &Arc<LiveSession>,
+        submission_id: &str,
+    ) -> Result<Finished, Failure> {
+        let deadline = Instant::now() + TURN_TIMEOUT;
+        loop {
+            if shared.shutdown.is_cancelled() {
+                return Err(Failure::server(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Gateway is shutting down",
+                    "gateway_shutting_down",
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(Failure::server(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "The agent turn did not complete within the inbound adapter time limit",
+                    "gateway_timeout",
+                ));
+            }
+            {
+                let view = lock(&session.view);
+                if let Some(receipt) = view
+                    .authority
+                    .receipts
+                    .iter()
+                    .find(|receipt| receipt.input_id.as_deref() == Some(submission_id))
+                    && matches!(receipt.status.as_str(), "terminal" | "unknown")
+                {
+                    let turn_text = receipt.turn_index.and_then(|turn| {
+                        view.history.turns.get(turn).and_then(|turn| {
+                            turn.entries.iter().rev().find_map(|entry| match entry {
+                                Entry::Assistant { text, .. } if !text.is_empty() => {
+                                    Some(text.clone())
+                                }
+                                _ => None,
+                            })
+                        })
+                    });
+                    let result = receipt.result.clone().unwrap_or(Value::Null);
+                    let text = result["text"]
+                        .as_str()
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
+                        .or(turn_text)
+                        .unwrap_or_default();
+
+                    return Ok(Finished {
+                        status: receipt.status.clone(),
+                        outcome: receipt.outcome.clone(),
+                        text,
+
+                        turn_index: receipt.turn_index,
+                    });
+                }
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    async fn turn_usage(dir: PathBuf, turn_index: Option<usize>) -> Option<Value> {
+        let records = tokio::task::spawn_blocking(move || mercury_engine::usage::read(&dir))
+            .await
+            .ok()?
+            .ok()?;
+        let turn = turn_index?;
+        let mut prompt_tokens = 0u64;
+        let mut completion_tokens = 0u64;
+        let mut reported = false;
+        for record in records.iter().filter(|record| record.turn == turn) {
+            reported = true;
+            prompt_tokens = prompt_tokens.saturating_add(record.usage.prompt());
+            completion_tokens = completion_tokens.saturating_add(record.usage.output);
+        }
+        reported.then(|| {
+            json!({
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens.saturating_add(completion_tokens),
+            })
+        })
+    }
+
+    fn rpc_error(error: &RpcError) -> Failure {
+        let reason = error.data["reason"].as_str().unwrap_or("");
+        match reason {
+            "owner_draining" | "shutdown" => Failure::server(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Gateway request failed",
+                reason,
+            ),
+            // Static message: session-open errors can embed library/IO detail.
+            "not_found" => Failure::server(
+                StatusCode::NOT_FOUND,
+                "Session not found",
+                "session_not_found",
+            ),
+            "invalid_params" => Failure::invalid("Gateway request failed", None),
+            "admission_conflict" => Failure::server(
+                StatusCode::CONFLICT,
+                "Submission identity was reused with a different payload",
+                "admission_conflict",
+            ),
+            _ => Failure::server(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The gateway could not run this request",
+                "internal_error",
+            ),
+        }
+    }
+    /// Stage decoded image parts into the session snapshot store. Capture
+    /// errors surface as a static server message: they carry paths and IO
+    /// detail that stay server-side, and never image bytes. The set caps
+    /// are checked from the decoded sizes before any blob is written, so a
+    /// refused set leaves no new blob behind.
+    fn capture_images(dir: &Path, images: &[ImageDataPart]) -> Result<Vec<Attachment>, Failure> {
+        image_attachments(dir, images, true)
+    }
+
+    /// The attachment identities `capture_images` would produce, without
+    /// writing any blob. Seed binding compares a retry against the turns the
+    /// first attempt published before it stages anything new.
+    fn preview_images(images: &[ImageDataPart]) -> Result<Vec<Attachment>, Failure> {
+        image_attachments(Path::new(""), images, false)
+    }
+
+    fn image_attachments(
+        dir: &Path,
+        images: &[ImageDataPart],
+        store: bool,
+    ) -> Result<Vec<Attachment>, Failure> {
+        let total = images.iter().fold(0usize, |total, image| {
+            total.saturating_add(image.data.len())
+        });
+        if images.len() > MAX_ATTACHMENTS
+            || images
+                .iter()
+                .any(|image| image.data.len() > MAX_ATTACHMENT_BYTES as usize)
+            || total > MAX_ATTACHMENT_TOTAL_BYTES
+        {
+            return Err(Failure::invalid(
+                "Attached images exceed the attachment limits",
+                Some("messages"),
+            ));
+        }
+        let mut attachments = Vec::with_capacity(images.len());
+        for image in images {
+            let attachment = if store {
+                Attachment::capture_bytes(dir, image.name.clone(), &image.data).map_err(
+                    |error| {
+                        eprintln!("inbound adapter: could not stage an image part: {error:#}");
+                        Failure::server(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Could not store the attached image",
+                            "internal_error",
+                        )
+                    },
+                )?
+            } else {
+                Attachment::preview_bytes(image.name.clone(), &image.data).map_err(|error| {
+                    eprintln!("inbound adapter: could not stage an image part: {error:#}");
+                    Failure::server(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not store the attached image",
+                        "internal_error",
+                    )
+                })?
+            };
+            attachments.push(attachment);
+        }
+        Attachment::validate_set(&attachments).map_err(|_| {
+            Failure::invalid(
+                "Attached images exceed the attachment limits",
+                Some("messages"),
+            )
+        })?;
+        Ok(attachments)
+    }
+
+    fn seed_turn(attachments: Vec<Attachment>, model: &str, user: &str, assistant: &str) -> Turn {
+        Turn {
+            attachments,
+            prompt: user.to_owned(),
+            context: String::new(),
+            model: model.to_owned(),
+            entries: vec![Entry::Assistant {
+                text: assistant.to_owned(),
+                calls: Vec::new(),
+                continuation: None,
+            }],
+            status: Status::Complete,
+            message_times: Vec::new(),
+        }
+    }
+
+    fn seed_history(
+        shared: &Arc<Shared>,
+        session: &Arc<LiveSession>,
+        seed_prefix: &str,
+        submission_id: Option<&str>,
+        model: &str,
+        pairs: &[(String, Vec<ImageDataPart>, String)],
+    ) -> Result<(), Failure> {
+        let expected: Vec<Turn> = pairs
+            .iter()
+            .map(|(user, user_images, assistant)| {
+                Ok(seed_turn(
+                    preview_images(user_images)?,
+                    model,
+                    user,
+                    assistant,
+                ))
+            })
+            .collect::<Result<Vec<_>, Failure>>()?;
+        // An idempotency key binds the complete request, seeded history
+        // included. Compare the turns this key already published before
+        // staging or publishing anything: a changed history fails here, with
+        // the transcript untouched, instead of appending a second copy of
+        // the past exchange after the answer (or 409ing while it runs).
+        if let Some(submission_id) = submission_id {
+            let prefix = format!("producer-result:{seed_prefix}:");
+            let (submitted, published) = {
+                let view = lock(&session.view);
+                let submitted = view
+                    .authority
+                    .receipts
+                    .iter()
+                    .any(|receipt| receipt.input_id.as_deref() == Some(submission_id));
+                let mut published: Vec<(usize, Value)> = view
+                    .authority
+                    .receipts
+                    .iter()
+                    .filter_map(|receipt| {
+                        let index = receipt
+                            .input_id
+                            .as_deref()?
+                            .strip_prefix(prefix.as_str())?
+                            .parse::<usize>()
+                            .ok()?;
+                        Some((index, receipt.result.clone().unwrap_or(Value::Null)))
+                    })
+                    .collect();
+                published.sort_by_key(|(index, _)| *index);
+                (submitted, published)
+            };
+            let changed = published.iter().any(|(index, result)| {
+                expected
+                    .get(*index)
+                    .is_none_or(|turn| serde_json::to_value(turn).ok().as_ref() != Some(result))
+            }) || (submitted && published.len() != expected.len());
+            if changed {
+                return Err(Failure::server(
+                    StatusCode::CONFLICT,
+                    "Idempotency-Key was reused with a different request",
+                    "admission_conflict",
+                ));
+            }
+        }
+        for (index, (user, user_images, assistant)) in pairs.iter().enumerate() {
+            let turn = seed_turn(
+                capture_images(&session.dir, user_images)?,
+                model,
+                user,
+                assistant,
+            );
+            let source = format!("{seed_prefix}:{index}");
+            match shared.try_publish_background_turn(session, &source, &turn, || Ok(())) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(Failure::server(
+                        StatusCode::CONFLICT,
+                        "The chat session is busy",
+                        "session_busy",
+                    ));
+                }
+                Err(error) => {
+                    eprintln!("inbound adapter: could not seed conversation history: {error:#}");
+                    return Err(Failure::server(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not prepare the chat session",
+                        "internal_error",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    async fn continued_session(
+        shared: &Arc<Shared>,
+        id: &str,
+    ) -> Result<Arc<LiveSession>, Failure> {
+        // Source is a display label. Native callers can also choose "api".
+        // The owner binds the creation marker to this session's catalog ID.
+        // Native request keys carry a fingerprint and branches clear the marker.
+        let summary = shared.library.session(id).map_err(|_| {
+            Failure::server(
+                StatusCode::NOT_FOUND,
+                "Session not found",
+                "session_not_found",
+            )
+        })?;
+        let own = summary.bot.is_none()
+            && !summary.archived
+            && Settings::read(&summary.directory)
+                .map(|settings| settings.creation_fingerprint.is_none()
+                    && settings.creation_key.as_deref().and_then(|key| key.strip_prefix("inbound-owner:")) == Some(id))
+                .unwrap_or(false);
+        if !own {
+            return Err(Failure::server(
+                StatusCode::FORBIDDEN,
+                "Session cannot be continued through the API routes",
+                "session_not_continuable",
+            ));
+        }
+        let session = shared
+            .session(id)
+            .await
+            .map_err(|error| rpc_error(&error))?;
+        Ok(session)
+    }
+
+    impl Service {
+        pub fn model(&self) -> String {
+            self.0.profile_model().config.model
+        }
+
+        fn open_chat(&self, key: &str, requested: Option<&str>) -> Result<String, Failure> {
+            let mut rejected = None;
+            let summary = self.0.library.create_background_session_once("API chat", key, |summary| {
+                let route = self.0.profile_model();
+                if let Err(error) = check_model(&route.config.model, requested) {
+                    rejected = Some(error);
+                    anyhow::bail!("Requested model unavailable");
+                }
+                let mut settings = Settings {
+                    source: "api".into(),
+                    creation_key: Some(format!("inbound-owner:{}", summary.id)),
+                    model: Some(route.config.model),
+                    model_endpoint: route.endpoint,
+                    ..Default::default()
+                };
+                // Only pin a billing group alongside its endpoint binding.
+                if settings.model_endpoint.is_some() {
+                    settings.generation_options.provider_group = route.group;
+                }
+                settings.save(&summary.directory)
+            });
+            summary.map(|row| row.id).map_err(|_| rejected.unwrap_or_else(|| Failure::server(
+                StatusCode::INTERNAL_SERVER_ERROR, "Could not open a chat session", "internal_error",
+            )))
+        }
+
+        pub async fn submit(&self, input: Submission) -> Result<Outcome, Failure> {
+            let shared = self.0.clone();
+            let Submission {
+                session: continuation,
+                key: idempotency_key,
+                requested_model,
+                prompt: prompt_text,
+                images,
+                history,
+            } = input;
+            if prompt_text.len() > MAX_PROMPT_BYTES
+                || (prompt_text.trim().is_empty() && images.is_empty())
+            {
+                return Err(Failure::invalid("Invalid prompt", None));
+            }
+            if idempotency_key.as_ref().is_some_and(|key| {
+                key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_graphic())
+            }) {
+                return Err(Failure::invalid("Invalid request key", None));
+            }
+            let completion_id = new_id();
+            let submission_id = match &idempotency_key {
+                Some(key) => format!("inbound:idem:{key}"),
+                None => format!("inbound:{completion_id}"),
+            };
+            let (session, session_id) = match &continuation {
+                Some(id) => {
+                    let session = continued_session(&shared, id).await?;
+                    (session, id.clone())
+                }
+                None => {
+                    let key = match &idempotency_key {
+                        Some(key) => format!("inbound-chat:idem:{key}"),
+                        None => format!("inbound-chat:{completion_id}"),
+                    };
+                    let session_id = self.open_chat(&key, requested_model.as_deref())?;
+                    let session = continued_session(&shared, &session_id).await?;
+                    let model = lock(&session.config).model.clone();
+                    check_model(&model, requested_model.as_deref())?;
+                    // Stable publication identities under an idempotency key: a
+                    // retry replays the same seed receipts instead of appending
+                    // the seeded history again under a fresh completion id.
+                    let seed_prefix = match &idempotency_key {
+                        Some(key) => format!("inbound-seed:idem:{key}"),
+                        None => format!("inbound-seed:{completion_id}"),
+                    };
+                    seed_history(
+                        &shared,
+                        &session,
+                        &seed_prefix,
+                        idempotency_key.is_some().then_some(submission_id.as_str()),
+                        &model,
+                        &history,
+                    )?;
+                    (session, session_id)
+                }
+            };
+            let model = lock(&session.config).model.clone();
+            check_model(&model, requested_model.as_deref())?;
+            let attachments = capture_images(&session.dir, &images)?;
+            shared
+                .submit_background_attachments(
+                    session.clone(),
+                    prompt_text,
+                    attachments,
+                    submission_id.clone(),
+                    true,
+                    None,
+                    None,
+                )
+                .await
+                .map_err(|error| rpc_error(&error))?;
+            let finished = wait_for_turn(&shared, &session, &submission_id).await?;
+            let complete =
+                finished.status == "terminal" && finished.outcome.as_deref() == Some("complete");
+
+            if !complete && finished.text.is_empty() {
+                return Err(Failure::server(
+                    StatusCode::BAD_GATEWAY,
+                    "Agent run did not produce a response.",
+                    "agent_incomplete",
+                ));
+            }
+            let usage = turn_usage(session.dir.clone(), finished.turn_index).await;
+            Ok(Outcome {
+                id: completion_id,
+                session_id,
+                model,
+                text: finished.text,
+                complete,
+                usage,
+            })
+        }
+    }
+    fn check_model(model: &str, requested: Option<&str>) -> Result<(), Failure> {
+        if model.is_empty() {
+            return Err(Failure::server(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No model configured",
+                "model_not_configured",
+            ));
+        }
+        if requested.is_some_and(|name| !name.is_empty() && name != model) {
+            return Err(Failure::server(
+                StatusCode::NOT_FOUND,
+                "Requested model is unavailable for this session",
+                "model_not_found",
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[tokio::test]
+        async fn inbound_group_tracks_its_endpoint_across_reopen() {
+            mercury_engine::models::register_cliproxyapi(&crate::report_fixture::REPORT);
+            for bound in [true, false] {
+                let home = tempfile::tempdir().unwrap();
+                let proxy = Config {
+                    kind: mercury_engine::ProviderKind::CliProxyApi,
+                    base_url: "http://127.0.0.1:8317/v1".into(),
+                    model: "profile-model".into(),
+                    api_key: "proxy-fixture".into(),
+                    cliproxyapi: Some(Default::default()),
+                    ..Default::default()
+                };
+                let store = mercury_engine::credentials::EndpointStore::open(&home.path().join("providers")).unwrap();
+                store.save(Some("proxy"), "CLIProxyAPI", &proxy).unwrap();
+                let config = store.config("proxy").unwrap();
+                let start = || Gateway::start(GatewayConfig::new(home.path(), config.clone()));
+                let gateway = start().await.unwrap();
+                let select = |group: &str| gateway.shared.save_profile_model(provider_catalog::Selection {
+                    endpoint: bound.then(|| provider_catalog::ModelEndpoint::new(Some("proxy".into()), &config).unwrap()),
+                    config: config.clone(),
+                    group: Some(group.into()),
+                }).unwrap();
+                select("fixture-group");
+                assert_eq!(gateway.shared.profile_model().group.as_deref(), Some("fixture-group"));
+                let id = Service(gateway.shared.clone()).open_chat("group-test", None).unwrap();
+                let dir = gateway.shared.library.session(&id).unwrap().directory;
+                let saved = Settings::read(&dir).unwrap();
+                assert_eq!(saved.model_endpoint.is_some(), bound);
+                assert_eq!(saved.generation_options.provider_group.as_deref(), bound.then_some("fixture-group"));
+                let session = continued_session(&gateway.shared, &id).await.unwrap();
+                assert_eq!(lock(&session.settings).generation_options.provider_group.as_deref(), Some("fixture-group"));
+                drop(session);
+                select("other-group");
+                gateway.shutdown().await.unwrap();
+                let reopened = start().await.unwrap();
+                let session = continued_session(&reopened.shared, &id).await.unwrap();
+                let expected = if bound { "fixture-group" } else { "other-group" };
+                assert_eq!(lock(&session.settings).generation_options.provider_group.as_deref(), Some(expected));
+                drop(session);
+                reopened.shutdown().await.unwrap();
+            }
+        }
+
+        #[test]
+        fn capture_images_refuses_over_cap_sets_before_writing_blobs() {
+            // Regression: capture wrote every blob before `validate_set`
+            // refused the set. The caps now run on the decoded sizes first.
+            let dir = tempfile::tempdir().unwrap();
+            let png = |width: u32, size: usize| {
+                let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+                data.extend_from_slice(&13u32.to_be_bytes());
+                data.extend_from_slice(b"IHDR");
+                data.extend_from_slice(&width.to_be_bytes());
+                data.extend_from_slice(&1u32.to_be_bytes());
+                data.resize(size.max(data.len()), 0);
+                ImageDataPart {
+                    name: "image.png".into(),
+                    media_type: "image/png".into(),
+                    data,
+                }
+            };
+            let oversize = vec![
+                png(1, 3 * 1024 * 1024),
+                png(2, 3 * 1024 * 1024),
+                png(3, 3 * 1024 * 1024),
+            ];
+            let error = capture_images(dir.path(), &oversize).unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            let blobs = dir.path().join("attachments");
+            assert!(
+                !blobs.exists() || std::fs::read_dir(&blobs).unwrap().next().is_none(),
+                "refused staging wrote a blob"
+            );
+            // An honest set still captures.
+            let staged = capture_images(dir.path(), &oversize[..2]).unwrap();
+            assert_eq!(staged.len(), 2);
+        }
+    }
+}

@@ -12,6 +12,7 @@ name = "status_report_environment"
 harness = false
 
 [features]
+openai-server = ["dep:mercury-openai-plugin"]
 acp = ["dep:mercury-acp-plugin"]
 warlock = ["mercury-gateway-core/warlock"]
 default = ["reliquary", "optimization"]
@@ -20,6 +21,7 @@ reliquary = ["mercury-gateway-core/reliquary", "dep:mercury-reliquary-plugin"]
 timeline = ["dep:mercury-timeline-plugin", "dep:mercury-engine", "dep:serde_json"]
 
 [dependencies]
+mercury-openai-plugin = { path = "../plugins/openai", optional = true }
 mercury-acp-plugin = { path = "../plugins/acp", optional = true }
 mercury-optimization-plugin = { path = "../plugins/optimization", optional = true }
 anyhow.workspace = true

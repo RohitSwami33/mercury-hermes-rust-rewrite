@@ -90,6 +90,17 @@ pub mod owner {
     };
 
     pub async fn serve(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
+        #[cfg(feature = "openai-server")]
+        let mut args = args.into_iter().peekable();
+        #[cfg(feature = "openai-server")]
+        if args.peek().is_some_and(|arg| arg == "--openai-server") {
+            args.next();
+            anyhow::ensure!(args.peek().is_none_or(|arg| arg.starts_with('-')), "Use a single profile listener");
+            return mercury_gateway_core::owner::serve(args, |config| {
+                super::configure_stock_plugins(config);
+                config.inbound_adapter = Some(mercury_openai_plugin::adapter());
+            }).await;
+        }
         #[cfg(feature = "timeline")]
         let args = {
             let args: Vec<_> = args.into_iter().collect();

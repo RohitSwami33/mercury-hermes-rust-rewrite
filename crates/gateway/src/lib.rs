@@ -38,7 +38,9 @@ pub use tls::TlsConfig;
 
 mod auth;
 mod http_runs;
-mod rest;
+#[cfg(test)]
+mod report_fixture;
+pub mod rest;
 mod run_projection;
 mod teams;
 mod roster_sessions;
@@ -262,6 +264,7 @@ pub struct GatewayConfig {
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
+    pub inbound_adapter: Option<rest::inbound::Adapter>,
     pub optimization_plugin: Option<OptimizationPlugin>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -291,6 +294,7 @@ impl GatewayConfig {
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
             teams_plugin: None,
+            inbound_adapter: None,
             optimization_plugin: None,
             messaging_audio: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -719,7 +723,7 @@ impl Gateway {
             shared.memory.wake.notify_one();
         }
         readiness::Readiness::start(&shared).await;
-        let router = profile_router(shared.clone());
+        let router = profile_router(shared.clone(), config.inbound_adapter);
         let services = shared.clone();
         let services_task = tokio::spawn(async move {
             services.shutdown.cancelled().await;
@@ -762,7 +766,7 @@ async fn serve_listener(listener: TcpListener, router: Router, stop: Cancellatio
         .context("Gateway listener failed")
 }
 
-fn profile_router(shared: Arc<Shared>) -> Router {
+fn profile_router(shared: Arc<Shared>, adapter: Option<rest::inbound::Adapter>) -> Router {
     Router::new()
             .route("/health", get(health))
             .route("/", get(auth::landing))
@@ -792,6 +796,7 @@ fn profile_router(shared: Arc<Shared>) -> Router {
             .route("/api/sessions/{session_id}/messages", get(rest::history))
             .route("/api/sessions/{session_id}/messages/{message_id}", get(rest::history))
             .merge(http_runs::routes())
+            .merge(rest::inbound::mount(&shared, adapter))
             .route("/api/ws", get(upgrade))
             .route("/api/webapp/socket-ticket", post(terminal::ticket))
             .route("/api/host-terminal", get(terminal::upgrade))

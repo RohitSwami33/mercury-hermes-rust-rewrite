@@ -96,3 +96,5 @@ When moving authentication test fixtures, move their registered wire literals to
 Named MCP fixture exceptions cover the legacy environment aliases and the sealed token marker accepted by older profiles.
 
 After a merge that changes gateway dispatch, run the Standards comparison with `--tighten` against the new base. The measured limit for `profile_method` depends on both the upstream methods and the extracted access checks.
+
+The optional Chat Completions plugin and its HTTP tests preserve the published session continuation header. Keep its wire literals scoped to those paths when updating the naming policy.
