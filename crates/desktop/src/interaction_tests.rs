@@ -103,6 +103,8 @@ async fn an_archive_notice_restores_the_native_chat_without_replacing_the_new_dr
     window.app.composer = iced::widget::text_editor::Content::with_text("Keep the next draft");
     let token = crate::archive_undo::available(&window.app).unwrap().token.clone();
     window.dispatch(Message::UndoArchive(token.clone()));
+    assert!(window.app.banner.as_ref().unwrap().undo.is_some(), "native restore awaits the owner");
+    assert!(crate::archive_undo::available(&window.app).is_none(), "a pending restore disables another click");
     window.dispatch(Message::UndoArchive(token.clone()));
     window.until(|app| app.banner.as_ref().is_some_and(|banner| banner.undo.is_none())
         && !library.session(&original).unwrap().archived).await;
