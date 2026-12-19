@@ -25,6 +25,7 @@ mod tests {
             generation: 0,
             route_generation: initial_route_generation(),
             peer_admission: None,
+            client_turn: None,
             owner_epoch: None,
             status: "queued".into(),
             outcome: None,
@@ -132,6 +133,17 @@ mod tests {
         let claim = authority.claim(0, 7, false, false, || true, &|_| true).expect("head claimed");
         assert_eq!(ids(&claim), ["a"]);
         assert_eq!(authority.receipts[1].status, "queued");
+    }
+
+    #[test]
+    fn an_editor_tool_grant_never_crosses_a_batch_boundary() {
+        let mut editor = receipt("editor", "use my tools");
+        editor.client_turn = Some(Default::default());
+        let plain = receipt("plain", "ordinary prompt");
+        let mut first = queue(vec![editor.clone(), plain.clone()]);
+        let mut last = queue(vec![plain, editor]);
+        assert_eq!(ids(&claim(&mut first)), ["editor"]);
+        assert_eq!(ids(&claim(&mut last)), ["plain"]);
     }
 
     #[test]

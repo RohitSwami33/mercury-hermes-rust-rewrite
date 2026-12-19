@@ -36,6 +36,7 @@ mod checkpoints;
 pub(crate) use checkpoints::RefitRequired;
 mod missing_model;
 mod inference;
+mod limits;
 mod dialing;
 pub(crate) use responses_reasoning::clear_replay;
 mod responses_reasoning;
@@ -1148,9 +1149,21 @@ struct ProviderFailure {
     retry_until: Option<Instant>,
     cooldown_route: Option<[u8; 32]>,
     committed: bool,
+    /// The provider refused the body for its size in bytes, not in tokens. Compaction still
+    /// helps, but the route's learned token window is not what was over the cap.
+    byte_cap: bool,
 }
 
 impl ProviderFailure {
+    /// Record which limit the provider named, when that is why the body was refused.
+    fn note_limit(&mut self, status: Option<u16>, message: &str) {
+        self.byte_cap = self.kind == FailureKind::Overflow
+            && match status {
+                Some(code) => limits::refused(Some(code), message) == Some(limits::Limit::Bytes),
+                None => limits::byte_cap(message),
+            };
+    }
+
     fn new(kind: FailureKind, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -1159,6 +1172,7 @@ impl ProviderFailure {
             retry_until: None,
             cooldown_route: None,
             committed: false,
+            byte_cap: false,
         }
     }
 }
@@ -1190,10 +1204,15 @@ pub(crate) fn is_overflow(error: &anyhow::Error) -> Option<bool> {
     error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::Overflow && !failure.committed)
 }
 
+/// Whether the refusal named a byte cap, so the route's learned token window is still right.
+pub(crate) fn is_byte_cap(error: &anyhow::Error) -> Option<bool> {
+    error.downcast_ref::<ProviderFailure>().map(|failure| failure.byte_cap)
+}
+
 /// An error a provider sent inside its stream. `event` is the whole event: the error is its
 /// `error` member when it has one, and the event itself otherwise. Fields beside `error` still
 /// count, because some proxies put the only usable code there.
-fn provider_error(event: &Value) -> anyhow::Error {
+pub(super) fn provider_error(event: &Value) -> anyhow::Error {
     let error = event.get("error").filter(|error| !error.is_null()).unwrap_or(event);
     let parts = [error, event];
     let named = parts.iter().find_map(|part| {
@@ -1207,6 +1226,7 @@ fn provider_error(event: &Value) -> anyhow::Error {
     let kind = classify_failure(status, event, message, true);
     let detail = upstream_detail(Some(event), named).unwrap_or_else(|| message.to_owned());
     let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {detail}"));
+    failure.note_limit(status.map(|status| status.as_u16()), message);
     failure.status = status;
     failure.set_retry_after(retry::Hints::default().with_body(event));
     failure.into()
@@ -1253,14 +1273,22 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
         && (has_code(&["model_not_found"]) || missing_model::names_missing_model(&normalized)) {
         return ModelNotFound;
     }
-    // A body larger than the provider accepts is an overflow, so compaction can trigger.
-    if status == Some(413)
-        || has_code(&["request_too_large", "payload_too_large", "content_too_large"]) {
+    // A refused request body names the limit it enforced: a byte or token cap compacts, while
+    // a quota behind the same status only needs a wait.
+    if let Some(limit) = limits::refused(status, message) {
+        return if limit == limits::Limit::Throttle { RateLimit } else { Overflow };
+    }
+    if has_code(&["request_too_large", "payload_too_large", "content_too_large"]) {
         return Overflow;
     }
     if has_code(&["context_length_exceeded", "context_window_exceeded", "model_context_window_exceeded", "prompt_too_long", "max_tokens_exceeded"])
         || crate::context::is_overflow(&anyhow!("{message}"))
     {
+        return Overflow;
+    }
+    // A proxy that re-wraps the body cap without a status leaves nothing else to recognize it,
+    // and compaction is the only recovery that changes what is sent.
+    if status.is_none() && limits::byte_cap(message) {
         return Overflow;
     }
     if has_code(&[
@@ -3110,6 +3138,7 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         let mut failure = ProviderFailure::new(kind, message);
         failure.status = Some(status);
         failure.set_retry_after(retry_after);
+        failure.note_limit(Some(status.as_u16()), reason.unwrap_or_default());
         failure.into()
     };
     if let Some(detail) = upstream_detail(value.as_ref(), reason) {
