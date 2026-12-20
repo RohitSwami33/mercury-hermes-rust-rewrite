@@ -984,8 +984,12 @@ fn client_scope(
 
 impl Peer {
     fn stock_profile_reader(&self) -> bool {
+        self.legacy_owner(permissions::SocketAuth::Ticket)
+    }
+
+    fn legacy_owner(&self, auth: permissions::SocketAuth) -> bool {
         !self.canonical && self.provider_admin && !self.scoped() && self.member.is_none()
-            && self.principal.as_ref().is_some_and(|p| p.stock_profile_ticket)
+            && self.principal.as_ref().is_some_and(|p| p.socket_auth == Some(auth))
     }
 
     fn grant(&self) -> Option<&SessionGrant> {
@@ -1939,20 +1943,15 @@ impl Shared {
     }
 
     fn session_info(&self, summary: &SessionSummary, settings: &Settings, config: &Config, view: &View) -> Value {
-        let endpoint = settings.model_endpoint.as_ref().and_then(|endpoint| endpoint.id.as_deref());
-        let group = settings.generation_options.provider_group.as_deref();
-        let provider = match (endpoint, group) {
-            (Some(id), Some(group)) => format!("{id}-{group}"),
-            (Some(id), None) => id.to_owned(),
-            (None, Some(group)) if config.kind == mercury_engine::ProviderKind::CliProxyApi => {
-                format!("cpa-current-{group}")
-            }
-            _ => provider_label(config).to_owned(),
-        };
+        let provider = provider_name(
+            config,
+            settings.model_endpoint.as_ref().and_then(|endpoint| endpoint.id.as_deref()),
+            settings.generation_options.provider_group.as_deref(),
+        );
         let provider_changed = config.cliproxyapi.as_ref()
             .and_then(|options| options.imported.as_ref())
             .and_then(|profile| profile.error.as_deref()) == Some(provider_catalog::PROVIDER_CHANGED);
-        json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
+        let mut info = json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
             "model":config.model,"provider":provider,"provider_kind":config.kind,"profile_id":self.profile_id,"profile_name":self.profile_name,
             "title":summary.title,"source":settings.source,"stored_session_id":summary.id,"hidden":summary.hidden,"archived":summary.archived,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
@@ -1965,7 +1964,15 @@ impl Shared {
             } else if config.api_key.is_empty() && config.base_url.contains("openrouter.ai") {
                 Some("Set MERCURY_API_KEY or OPENROUTER_API_KEY before starting the gateway")
             } else { None }
-        })
+        });
+        // A messaging chat's own route can override the profile's model, so a viewer that
+        // opened the chat reads what its next turn runs instead of the profile default.
+        if let Some(route) = settings.channel_route.as_deref()
+            && let Some(model) = self.messaging.channel_model(self, route)
+        {
+            info["channel_model"] = model;
+        }
+        info
     }
 
     fn snapshot(&self, session: &LiveSession, peer: &Peer, omit: bool) -> Value {
@@ -4712,6 +4719,19 @@ fn reject_options(params: &Value, names: &[&str]) -> std::result::Result<(), Rpc
     Ok(())
 }
 
+/// The provider label a session reports: an endpoint's id with the group it was chosen in,
+/// the profile's provider otherwise.
+fn provider_name(config: &Config, endpoint: Option<&str>, group: Option<&str>) -> String {
+    match (endpoint, group) {
+        (Some(id), Some(group)) => format!("{id}-{group}"),
+        (Some(id), None) => id.to_owned(),
+        (None, Some(group)) if config.kind == mercury_engine::ProviderKind::CliProxyApi => {
+            format!("cpa-current-{group}")
+        }
+        _ => provider_label(config).to_owned(),
+    }
+}
+
 fn provider_label(config: &Config) -> &'static str {
     if config.kind == mercury_engine::ProviderKind::CliProxyApi {
         return config.kind.as_str();
@@ -5254,7 +5274,8 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
     let stop = shared.shutdown.child_token();
     let mut principal = ticket.and_then(auth::Ticket::principal)
         .unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "legacy".into()));
-    principal.stock_profile_ticket = ticket.is_some();
+    // The upgrade accepts a ticketless connection only after local token validation.
+    principal.socket_auth = Some(ticket.map_or(permissions::SocketAuth::DirectLocalToken, |_| permissions::SocketAuth::Ticket));
     let peer = Peer {
         id: new_id(),
         events: Arc::default(),

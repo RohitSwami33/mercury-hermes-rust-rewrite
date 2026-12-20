@@ -172,9 +172,9 @@ The server selects only `hermes-gateway-v1`. Tickets expire after 30 seconds and
 
 For legacy JSON-RPC clients, open `/api/ws?ticket=<fresh ticket>` without `native_dial`, or send the token in the upgrade's bearer/session-token header. The legacy `?token=` path is also supported for existing clients; prefer a one-use ticket so the reusable credential does not enter a URL.
 
-Hermes Mobile can use the deployment token to request a ticket and open the legacy socket. Direct local token sockets retain their existing restrictions. With an owner ticket the client can list saved chats and projects and run `/status` on an attached chat. The command catalog uses a map for `skills`. Transcript rows include `api_content: null` so clients can decode the row without exposing provider replay data.
+Hermes Mobile can use the deployment token to request a ticket and open the legacy socket. Before opening a chat, Hermes Mobile can also use the local gateway token directly to discover the current profile with `profiles.list`. On this connection `groups.capabilities` reports an empty method list. Neither probe grants group access or profile management. With an owner ticket the client can list saved chats and projects and run `/status` on an attached chat. The command catalog uses a map for `skills`. Transcript rows include `api_content: null` so clients can decode the row without exposing provider replay data.
 
-The owner can read the current profile's inventories with `GET /api/skills`, `GET /api/cron/jobs`, `GET /api/mcp/servers`, `GET /api/providers` and `GET /api/plugins`. These routes provide listings only. They do not load Python device plugins or pair phones.
+The owner can read the current profile's inventories with `GET /api/skills`, `GET /api/cron/jobs`, `GET /api/mcp/servers`, `GET /api/providers` and `GET /api/plugins`. These routes provide listings only. They do not load Python device plugins or pair phones. The skills inventory identifies built-ins as `bundled`, local documents as `agent`, plugin skills as `external`, and other installed catalog entries as `hub`. It returns zero recorded uses because the catalog has no usage counter.
 
 Stock Hermes Desktop reads the connected Mercury profile's provider readiness through authenticated legacy calls to `setup.status` and `setup.runtime_check` before opening its first chat. The `onboarding.state` probe is available to unscoped profile clients and reports that the stock onboarding run is inactive. Configure a model provider in Mercury before attaching Desktop.
 
@@ -328,6 +328,8 @@ At the published `/login`, choose **Open Mercury Desktop** and compare the code 
 ### Approval mode in a desktop chat
 
 The status bar, Portal composer and `/approvals` show the selected session's effective `approval_mode`. A running turn keeps its own policy. If the connection drops or the gateway cannot report a mode, the desktop displays **Unknown** and disables changes.
+
+A messaging-platform chat's `session.info` and resume snapshot carry `channel_model` when its route overrides the profile's model: the operator's pinned room model or the chat's own `/model` pick, with the provider its next turn resolves. A saved pick whose endpoint no longer loads reports `available: false` and a reason instead of naming the profile's provider. This is a read: it starts no turn, resolves no credentials and leaves the profile's model unchanged.
 
 The native resume snapshot and direct `session.info` reply include `approval_mode_editable` for the requesting connection. The private profile client can change an idle operator chat's default using `config.set` and then read the effective mode again. The server checks permissions on every write. A regular remote viewer, bot chat or older gateway remains read-only. Pending tool approvals still require a separate response.
 

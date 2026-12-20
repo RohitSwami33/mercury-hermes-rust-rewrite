@@ -30,7 +30,13 @@ pub(super) fn label(app: &Mercury) -> &str {
         short(Some(effort))
     }
 }
-pub(super) fn supports(app:&Mercury)->bool{app.composer_model().is_some_and(|m|m.supports("reasoning")||m.supports("reasoning_effort"))}
+/// An unavailable channel route offers no level: its saved endpoint cannot run one. Otherwise
+/// the effective route's own catalog entry decides, which `composer_model` reads under the
+/// route's group, so a same-ID entry from another group cannot lend it the control.
+pub(super) fn supports(app:&Mercury)->bool{
+    if app.channel_model().is_some_and(|channel|!channel.available) { return false; }
+    app.composer_model().is_some_and(|m|m.supports("reasoning")||m.supports("reasoning_effort"))
+}
 fn fast(app:&Mercury)->bool{app.composer_model().is_some_and(|m|m.supports("service_tier"))}
 pub(super) fn fast_enabled(app: &Mercury) -> bool {
     app.chat.held.option("fast").and_then(serde_json::Value::as_bool).unwrap_or(app.composer_options().fast)
