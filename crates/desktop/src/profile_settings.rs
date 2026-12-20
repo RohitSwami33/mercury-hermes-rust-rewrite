@@ -52,7 +52,7 @@ const FIELDS:&[Field]=&[
 pub(super) enum Action {
     Approval(&'static str),
     SetMemoryProviderId(String),
-    MemoryProvidersLoaded(PathBuf, Result<serde_json::Value, String>),
+    MemoryProvidersLoaded(PathBuf, uuid::Uuid, Result<serde_json::Value, String>),
     MemoryProviderSet(PathBuf, Result<serde_json::Value, String>),
     #[cfg(feature = "reliquary")]
     SwitchboardEndpoint(ModelSlot, String),
@@ -91,6 +91,7 @@ pub(super) struct State {
     edits:BTreeMap<&'static str,String>,
     pub archive:Vec<SessionSummary>,
     pub feedback:Option<Result<String,String>>,
+    inventory_request: Option<uuid::Uuid>,
     memory_inventory: Option<serde_json::Value>,
     delete:Option<String>,
     awake:Option<Child>,
@@ -113,19 +114,62 @@ pub(super) fn load_memory_providers(app:&mut Mercury)->Task<Message>{
     let Some(root) = app.library.as_ref().map(|library| library.root().to_owned()) else {
         return Task::none();
     };
+    let request = uuid::Uuid::new_v4();
+    app.profile_settings.inventory_request = Some(request);
     if super::profiles::owner_active(app) {
         let config=app.config.clone(); let request_root=root.clone();
         return Task::perform(super::local_gateway::catalog_request(request_root,config,"memory.providers",serde_json::json!({})),
-            move |result| Message::ProfileSetting(Action::MemoryProvidersLoaded(root.clone(), result)));
+            move |result| Message::ProfileSetting(Action::MemoryProvidersLoaded(root.clone(), request, result)));
     }
     let Ok(conn)=app.chat_connection() else{return Task::none()};
     Task::perform(
         async move { conn.request("memory.providers", serde_json::json!({})).await },
-        move |result| Message::ProfileSetting(Action::MemoryProvidersLoaded(root.clone(), result)),
+        move |result| Message::ProfileSetting(Action::MemoryProvidersLoaded(root.clone(), request, result)),
     )
 }
 impl Drop for State{fn drop(&mut self){self.release_awake();}}
 impl State {
+    fn receive_inventory(&mut self, result: Result<serde_json::Value, String>, saved: bool) {
+        match result {
+            Ok(value) => {
+                if let Some(id) = value["selected"].as_str()
+                    && let Ok(provider) = MemoryProvider::from_id(id)
+                {
+                    self.saved.memory_provider = provider;
+                }
+                self.memory_inventory = Some(value);
+                if saved {
+                    self.inventory_request = None;
+                    self.feedback = Some(Ok(tr("Memory provider saved.").into()));
+                }
+            }
+            Err(error) => self.feedback = Some(Err(error)),
+        }
+    }
+
+    fn memory_choices(&self, stock: bool) -> (Vec<MemoryChoice>, Option<MemoryChoice>) {
+        use MemoryProvider::{Auto, External, Notes, Off, Reliquary};
+        let saved = &self.saved;
+        let saved_id = saved.memory_provider.as_id();
+        let selected_id = saved_id.as_ref();
+        let mut options:Vec<MemoryChoice> = if let Some(providers)=self.memory_inventory.as_ref().and_then(|v|v["providers"].as_array()) {
+            providers.iter().filter_map(|provider| {
+                let id=provider["id"].as_str()?;
+                let label=provider["label"].as_str().unwrap_or(id);
+                Some(MemoryChoice{id:id.to_owned(),label:if provider["status"]=="unavailable" {crate::tr_format!("{label} (unavailable)", "{label}（不可用）", "{label}（無法使用）")} else {label.to_owned()}})
+            }).collect()
+        } else {
+            let mut builtins=vec![Auto,Notes,External,Off];if stock||saved.memory_provider==Reliquary{builtins.insert(1,Reliquary)}
+            builtins.into_iter().map(|p| {
+                let id = p.as_id().into_owned();
+                MemoryChoice { label: tr(&id).to_owned(), id }
+            }).collect()
+        };
+        if !options.iter().any(|option|option.id==selected_id) {options.push(MemoryChoice{id:selected_id.to_owned(),label:selected_id.to_owned()});}
+        let selected = options.iter().find(|option| option.id == selected_id).cloned();
+        (options, selected)
+    }
+
     fn release_awake(&mut self){if let Some(mut child)=self.awake.take(){let _=child.kill();let _=child.wait();}}
     fn sync_awake(&mut self)->Result<(),String>{
         if self.passive {return Ok(());}
@@ -271,32 +315,14 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
                 }
             }
         }
-        Action::MemoryProvidersLoaded(root, result) if root == lib.root() => {
-            match result {
-                Ok(value) => {
-                    if let Some(id) = value["selected"].as_str()
-                        && let Ok(provider) = MemoryProvider::from_id(id)
-                    {
-                        state.saved.memory_provider = provider;
-                    }
-                    state.memory_inventory = Some(value);
-                }
-                Err(error) => state.feedback = Some(Err(error)),
-            }
+        Action::MemoryProvidersLoaded(root, request, result)
+            if root == lib.root() && state.inventory_request == Some(request) =>
+        {
+            state.inventory_request = None;
+            state.receive_inventory(result, false);
         }
         Action::MemoryProviderSet(root, result) if root == lib.root() => {
-            match result {
-                Ok(value) => {
-                    if let Some(id) = value["selected"].as_str()
-                        && let Ok(provider) = MemoryProvider::from_id(id)
-                    {
-                        state.saved.memory_provider = provider;
-                    }
-                    state.memory_inventory = Some(value);
-                    state.feedback = Some(Ok(tr("Memory provider saved.").into()));
-                }
-                Err(error) => state.feedback = Some(Err(error)),
-            }
+            state.receive_inventory(result, true);
         }
         Action::MemoryProvidersLoaded(..) | Action::MemoryProviderSet(..) => {}
         Action::SetMemoryProviderId(_) => unreachable!(),
@@ -666,6 +692,12 @@ pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
         use MemoryProvider::{Auto, External, Notes, Off, Reliquary};
         let saved = &state.saved;
         let stock = mercury_gateway::stock_plugins::has_memory_plugin();
+        let (options, selected) = state.memory_choices(stock);
+        let id = saved.memory_provider.as_id();
+        let entry = state.memory_inventory.as_ref()
+            .and_then(|v| v["providers"].as_array())
+            .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(id.as_ref())));
+        let unavailable = entry.is_some_and(|row| row["status"] == "unavailable");
         let description = match &saved.memory_provider {
             Auto if stock => tr("Use Reliquary if this profile is already enrolled. Otherwise use its Markdown notes."),
             Auto => tr("Use this profile’s Markdown notes."),
@@ -678,30 +710,14 @@ pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
                 tr("Enable both MCP tools and Memory tools in Advanced to use the external provider."),
             External => tr("Use tools from the MCP server designated for memory in Capabilities > Connectors."),
             Off => tr("Turn off persistent memory for this profile."),
+            MemoryProvider::Plugin(_) if unavailable => tr("The selected memory provider is unavailable."),
             MemoryProvider::Plugin(_) => tr("Use the selected installed Python memory provider."),
         };
-        let saved_id=saved.memory_provider.as_id().to_string();
-        let selected_id = state.memory_inventory.as_ref().and_then(|v|v["selected"].as_str()).unwrap_or(&saved_id);
-        let mut options:Vec<MemoryChoice> = if let Some(providers)=state.memory_inventory.as_ref().and_then(|v|v["providers"].as_array()) {
-            providers.iter().filter_map(|provider| {
-                let id=provider["id"].as_str()?;
-                let label=provider["label"].as_str().unwrap_or(id);
-                Some(MemoryChoice{id:id.to_owned(),label:if provider["status"]=="unavailable" {crate::tr_format!("{label} (unavailable)", "{label}（不可用）", "{label}（無法使用）")} else {label.to_owned()}})
-            }).collect()
-        } else {
-            let mut builtins=vec![Auto,Notes,External,Off];if stock||saved.memory_provider==Reliquary{builtins.insert(1,Reliquary)}
-            builtins.into_iter().map(|p| {
-                let id = p.as_id().into_owned();
-                MemoryChoice { label: tr(&id).to_owned(), id }
-            }).collect()
-        };
-        if !options.iter().any(|option|option.id==selected_id) {options.push(MemoryChoice{id:selected_id.to_owned(),label:selected_id.to_owned()});}
-        let selected=options.iter().find(|option|option.id==selected_id).cloned();
         let selector = pick_list(options, selected,
             |choice| Message::ProfileSetting(Action::SetMemoryProviderId(choice.id)))
             .width(165).text_size(13).padding([7, 10]);
         rows.push(super::settings::card_row(tr("Memory provider"), description, selector.into(), dark));
-        if let Some(reason)=state.memory_inventory.as_ref().and_then(|v|v["providers"].as_array()).into_iter().flatten().find(|provider|provider["id"]==selected_id).and_then(|provider|provider["reason"].as_str()) {
+        if let Some(reason)=entry.and_then(|row| row["reason"].as_str()) {
             rows.push(super::settings::card_row(tr("Provider status"), reason, Space::new().into(), dark));
         }
         if stock && matches!(saved.memory_provider, Reliquary | Auto) {
@@ -853,5 +869,67 @@ mod switchboard_tests {
         assert!(effective_route(Some(None), Some(&saved)).is_none());
         assert_eq!(effective_route(None, Some(&saved)), Some(&saved));
         assert_eq!(effective_route(Some(Some(&pending)), Some(&saved)), Some(&pending));
+    }
+}
+
+#[cfg(test)]
+mod memory_picker_tests {
+    use super::*;
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+    use serde_json::json;
+
+    fn inventory(status: &str) -> serde_json::Value {
+        json!({"selected":"plugin:journal","providers":[
+            {"id":"notes","label":"Notes","status":"available"},
+            {"id":"plugin:journal","label":"Journal","status":status,
+             "reason":(status=="unavailable").then_some("Journal is disabled")}
+        ]})
+    }
+
+    fn reopen(app: &mut Mercury, root: &Path, status: &str) {
+        let request = uuid::Uuid::new_v4();
+        app.profile_settings.inventory_request = Some(request);
+        let _ = update(app, Action::MemoryProvidersLoaded(root.to_owned(), request, Ok(inventory(status))));
+    }
+
+    #[test]
+    fn reopening_retains_the_provider_and_replaces_its_status() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let earlier = uuid::Uuid::new_v4();
+            app.profile_settings.inventory_request = Some(earlier);
+            let _ = update(&mut app, Action::MemoryProviderSet(root.clone(), Ok(inventory("available"))));
+            let _ = update(&mut app, Action::MemoryProvidersLoaded(root.clone(), earlier, Ok(json!({"selected":"notes"}))));
+            assert_eq!(app.profile_settings.saved.memory_provider.as_id(), "plugin:journal");
+
+            for status in ["available", "unavailable", "available"] {
+                reopen(&mut app, &root, status);
+                let (_, selected) = app.profile_settings.memory_choices(false);
+                let choice = selected.unwrap();
+                assert_eq!(choice.id, "plugin:journal");
+                let missing = status == "unavailable";
+                assert_eq!(choice.label, if missing { "Journal (unavailable)" } else { "Journal" });
+                let labels = element_texts(view(&app, View::Memory));
+                assert_eq!(labels.iter().any(|s| s == "Journal is disabled"), missing);
+                assert_eq!(labels.iter().any(|s| s == "The selected memory provider is unavailable."), missing);
+                assert_eq!(labels.iter().any(|s| s == "Use the selected installed Python memory provider."), !missing);
+            }
+        });
+    }
+
+    #[test]
+    fn automatic_explains_the_current_build() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            app.profile_settings.saved.memory_provider = MemoryProvider::Auto;
+            let labels = element_texts(view(&app, View::Memory));
+            let expected = if cfg!(feature = "reliquary") {
+                "Use Reliquary if this profile is already enrolled. Otherwise use its Markdown notes."
+            } else {
+                "Use this profile’s Markdown notes."
+            };
+            assert!(labels.iter().any(|s| s == expected), "{labels:?}");
+        });
     }
 }
