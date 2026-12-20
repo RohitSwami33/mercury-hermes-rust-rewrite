@@ -5629,6 +5629,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
+ "unicode-normalization",
  "unicode-segmentation",
  "unicode-width",
  "url",

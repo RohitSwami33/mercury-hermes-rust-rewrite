@@ -595,8 +595,8 @@ impl Mercury {
         if sb.shows("gateway-health") {
             left = left.push(bar_item(if backend_ready { "pulse" } else { "warning" }, if backend_ready { tr("Backend ready") } else { tr("Backend unavailable") }.into(), tr("Backend"), Message::Statusbar(statusbar::Action::Backend), false, p));
         }
-        if sb.shows("workspace-cwd") && let Some(project) = self.chat_project() {
-            left = left.push(bar_item("folder-opened", project.name.clone(), tr("Change workspace"), Message::Navigate(Screen::Workspaces), false, p));
+        if sb.shows("workspace-cwd") && let Some((label, cwd)) = self.statusbar_workspace() {
+            left = left.push(bar_item("folder-opened", label, &cwd, Message::Navigate(Screen::Workspaces), false, p));
         }
         if sb.shows("agents") { left = left.push(bar_item("robot", tr("Agents").into(), tr("Open agents"), Message::Navigate(Screen::Agents), self.screen == Screen::Agents, p)); }
         if sb.shows("cron") { left = left.push(bar_item("watch", tr("Scheduled").into(), tr("Scheduled jobs"), Message::Navigate(Screen::Cron), self.screen == Screen::Cron, p)); }
