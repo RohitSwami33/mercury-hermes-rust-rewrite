@@ -453,9 +453,15 @@ impl Shared {
         // Writes need the private local client, like `cron.manage` changes. Upstream
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
+        let host_pdf_path = method == "pdf.attach"
+            && teams::actions::trimmed_action(params, "path").is_some_and(|path| !path.is_empty())
+            && ["content_base64", "data"].into_iter().all(|field| {
+                teams::actions::trimmed_action(params, field).is_none_or(str::is_empty)
+            });
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
             || mutates_plugins(method, params)
             || LOCAL_WRITES.contains(&method)
+            || host_pdf_path
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
                 && params.get("request_id").is_none_or(|value| value.is_null()));
@@ -1638,8 +1644,23 @@ impl Shared {
                 let deliveries = blocking(move || Ok(bot_list_sender_deliveries(&snapshot, &listed_sender))).await?;
                 Ok(json!({"sender":sender,"deliveries":deliveries}))
             }
-            _ => Err(unknown()),
+            _ => self.unmatched_profile_method(method, params, peer).await,
         }
+    }
+
+    /// Known profile methods without an explicit match arm. `pdf.attach` is
+    /// routed here so its optional document plugin does not grow the
+    /// ratcheted dispatch match; without the plugin it answers the same
+    /// missing-method error as the unknown fallback.
+    async fn unmatched_profile_method(&self, method: &str, params: &Value, peer: &Peer) -> RpcResult {
+        if method == "pdf.attach" {
+            return self.native_pdf_attach(params, peer).await;
+        }
+        Err(RpcError::new(
+            -32601,
+            "method_not_found",
+            format!("Method not implemented by the Rust gateway: {method}"),
+        ))
     }
 
     pub(super) async fn refresh_session_context(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {

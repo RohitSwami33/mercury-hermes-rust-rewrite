@@ -30,8 +30,47 @@ fn configure_optimization(config: &mut GatewayConfig) {
     let _ = config;
 }
 
+#[cfg(feature = "document")]
+fn render_document(
+    pdf: &Path,
+    dir: &Path,
+    first_page: u32,
+    last_page: u32,
+    timeout: std::time::Duration,
+) -> Result<
+    Vec<mercury_gateway_core::stock_plugins::RenderedPage>,
+    mercury_gateway_core::stock_plugins::DocumentRenderError,
+> {
+    mercury_pdf_plugin::render(pdf, dir, first_page, last_page, timeout)
+        .map(|pages| {
+            pages
+                .into_iter()
+                .map(|page| mercury_gateway_core::stock_plugins::RenderedPage {
+                    page: page.page,
+                    path: page.path,
+                })
+                .collect()
+        })
+        .map_err(|error| mercury_gateway_core::stock_plugins::DocumentRenderError {
+            message: error.message,
+        })
+}
+
+fn configure_document(config: &mut GatewayConfig) {
+    #[cfg(feature = "document")]
+    {
+        config.document_plugin = Some(mercury_gateway_core::stock_plugins::DocumentPlugin {
+            available: mercury_pdf_plugin::available,
+            render: render_document,
+        });
+    }
+    #[cfg(not(feature = "document"))]
+    let _ = config;
+}
+
 fn configure_stock_plugins(config: &mut GatewayConfig) {
     configure_optimization(config);
+    configure_document(config);
     config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
     config.worker_plugin = Some(mercury_kanban_plugin::PLUGIN);
     config.teams_plugin = Some(stock_plugins::TeamsPlugin {
@@ -44,9 +83,11 @@ fn configure_stock_plugins(config: &mut GatewayConfig) {
 fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     let mut config = GatewayConfig::new("fixture", Default::default());
     assert!(config.optimization_plugin.is_none());
+    assert!(config.document_plugin.is_none());
     assert!(config.teams_plugin.is_none());
     configure_stock_plugins(&mut config);
     assert_eq!(config.optimization_plugin.is_some(), cfg!(feature = "optimization"));
+    assert_eq!(config.document_plugin.is_some(), cfg!(feature = "document"));
     assert!(config.teams_plugin.is_some());
     assert_eq!(config.stock_adapters.len(), STOCK_MESSENGERS.len());
 }

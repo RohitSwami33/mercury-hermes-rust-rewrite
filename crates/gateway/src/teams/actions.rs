@@ -170,6 +170,16 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "approval.respond" => on(Session, &["respond_to_approval"]),
         "file.attach" => on(Session, &["attach_files"]),
         "image.attach_bytes" | "image.detach" | "media.attach_bytes" => on(Session, &["attach_files"]),
+        "pdf.attach" => {
+            let has_bytes = ["content_base64", "data"]
+                .into_iter()
+                .any(|field| trimmed_action(params, field).is_some_and(|value| !value.is_empty()));
+            if has_bytes {
+                on(Session, &["attach_files"])
+            } else {
+                on(UnscopedProfile, &[])
+            }
+        }
         "complete.path" => on(Workspace, &["browse_workspace_paths"]),
         "shell.exec" => on(Workspace, &["run_shell"]),
         "process.list" => on(Session, &["list_processes"]),
@@ -576,6 +586,24 @@ mod tests {
         let by_path = classify("image.attach", &json!({"session_id": "s", "path": "/tmp/x.png"})).unwrap();
         assert_eq!(by_path.target, Target::UnscopedProfile);
         assert!(by_path.actions.is_empty());
+        for params in [
+            json!({"session_id": "s", "content_base64": "JVBERi0="}),
+            json!({"session_id": "s", "data": "JVBERi0="}),
+            json!({"session_id": "s", "path": "/tmp/x.pdf", "content_base64": "JVBERi0="}),
+        ] {
+            let classified = classify("pdf.attach", &params).unwrap();
+            assert_eq!(classified.target, Target::Session, "{params}");
+            assert_eq!(classified.actions, &["attach_files"], "{params}");
+        }
+        for params in [
+            json!({"session_id": "s", "path": "/tmp/x.pdf"}),
+            json!({"session_id": "s", "content_base64": "  ", "data": ""}),
+            json!({"session_id": "s"}),
+        ] {
+            let classified = classify("pdf.attach", &params).unwrap();
+            assert_eq!(classified.target, Target::UnscopedProfile, "{params}");
+            assert!(classified.actions.is_empty(), "{params}");
+        }
         assert_eq!(
             classify("unknown.operation", &json!({})),
             Err(ClassificationError::UnknownMethod)

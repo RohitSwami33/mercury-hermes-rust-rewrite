@@ -263,6 +263,7 @@ pub struct GatewayConfig {
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
     pub worker_plugin: Option<stock_plugins::WorkerPlugin>,
+    pub document_plugin: Option<stock_plugins::DocumentPlugin>,
     pub optimization_plugin: Option<OptimizationPlugin>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -293,6 +294,7 @@ impl GatewayConfig {
             stock_adapters: Vec::new(),
             teams_plugin: None,
             worker_plugin: None,
+            document_plugin: None,
             optimization_plugin: None,
             messaging_audio: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -641,6 +643,7 @@ impl Gateway {
             provider,
             optimization_plugin: config.optimization_plugin,
             worker_plugin: config.worker_plugin,
+            document_plugin: config.document_plugin,
             token: config.token,
             address,
             listen: bound,
@@ -869,6 +872,7 @@ pub use mercury_engine::prompt_cache::OptimizationPlugin;
 struct Shared {
     optimization_plugin: Option<OptimizationPlugin>,
     worker_plugin: Option<stock_plugins::WorkerPlugin>,
+    document_plugin: Option<stock_plugins::DocumentPlugin>,
     authority_epoch: u64,
     hosted_rooms: bool,
     profile_id: String,
@@ -2082,7 +2086,9 @@ impl Shared {
     }
 
     fn discovers_static_method(&self, method: &str) -> bool {
-        self.auth.teams.installed() || !teams::METHODS.contains(&method)
+        (self.auth.teams.installed() || !teams::METHODS.contains(&method))
+            && (method != "pdf.attach"
+                || self.document_plugin.is_some_and(|plugin| (plugin.available)()))
     }
 
     async fn worker_or_profile_method(
