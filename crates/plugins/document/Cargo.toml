@@ -1,0 +1,10 @@
+[package]
+name = "mercury-document-plugin"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+tempfile = "3"
+tokio.workspace = true
