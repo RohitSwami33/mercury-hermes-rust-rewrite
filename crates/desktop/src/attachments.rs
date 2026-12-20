@@ -12,7 +12,8 @@ use tempfile::NamedTempFile;
 
 #[cfg(feature = "video-frames")]
 mod video;
-#[cfg(all(test, feature = "video-frames"))]
+#[cfg(test)]
+#[cfg(feature = "video-frames")]
 mod video_tests;
 
 #[cfg(feature = "video-frames")]

@@ -50,6 +50,136 @@ fn mp4_requires_confirmed_local_vision_before_starting_work() {
     });
 }
 
+fn preview(width: u32, height: u32) -> Storyboard {
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&image::RgbImage::new(width, height))
+        .unwrap();
+    Storyboard {
+        frames: 1,
+        jpeg: jpeg.into(),
+    }
+}
+
+#[test]
+fn only_matching_bounded_storyboards_are_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = |name: &str, w, h| {
+        Attachment::capture_bytes(dir.path(), name.into(), &preview(w, h).jpeg).unwrap()
+    };
+    let name = "video-1-frames-no-audio.jpg";
+    let valid = capture(name, 1024, 864);
+    let digest = valid.content_digest().to_owned();
+    let mut mislabeled = capture(name, 3, 1);
+    mislabeled.media_type = "image/png".into();
+    let files = [
+        valid,
+        mislabeled,
+        capture(name, 1025, 1),
+        capture(name, 1, 865),
+        capture("other-frames-no-audio.jpg", 1, 1),
+        capture("video-1.jpg", 2, 1),
+    ];
+    let previews = video::previews(dir.path(), &files);
+    assert_eq!(previews.len(), 1);
+    assert!(previews.contains_key(&digest));
+}
+
+#[test]
+fn only_the_original_job_can_publish_to_its_session_and_model() {
+    isolated_ui_test(|| {
+        let mut app = chat(Some(true));
+        let directory = app.current.as_ref().unwrap().directory.clone();
+        let sheet = preview(2, 1);
+        for changed in ["session", "run", "draft", "owner", "model", "group", "none"] {
+            let work = app.attachment_action(Action::Drop("clip.MP4".into()));
+            assert!(work.units() > 0);
+            assert_eq!(app.draft_files.pending, 1);
+            let mut request = Request {
+                job: app.draft_files.video.as_ref().unwrap().0,
+                session: app.current.as_ref().unwrap().id.clone(),
+                epoch: app.run_id,
+                draft: app.draft_epoch,
+                owner: app.catalog_owner(),
+                model: app.config.model.clone(),
+                group: app.models.options.provider_group.clone(),
+            };
+            match changed {
+                "session" => request.session.clear(),
+                "run" => request.epoch += 1,
+                "draft" => request.draft += 1,
+                "owner" => request.owner ^= 1,
+                "model" => request.model.clear(),
+                "group" => request.group = Some("other".into()),
+                _ => {}
+            }
+            finish_video(&mut app, request, Ok(sheet.clone()));
+            assert_eq!(app.draft_files.pending, 0);
+            assert_eq!(
+                app.draft_files.files.is_empty(),
+                changed != "none",
+                "{changed}"
+            );
+        }
+        let mut saved = DraftFiles::load(&directory).unwrap();
+        assert_eq!(saved.previews.len(), 1);
+        saved.replace(&directory, saved.files.clone()).unwrap();
+        assert_eq!(saved.previews.len(), 1);
+    });
+}
+
+#[test]
+fn video_reserves_one_slot_and_does_not_claim_regular_files() {
+    isolated_ui_test(|| {
+        let mut app = chat(Some(true));
+        app.draft_files.pending = MAX_ATTACHMENTS;
+        assert_eq!(
+            app.attachment_action(Action::Drop("full.mp4".into()))
+                .units(),
+            0
+        );
+        app.draft_files.pending -= 1;
+        assert!(
+            app.attachment_action(Action::Drop("last.mp4".into()))
+                .units()
+                > 0
+        );
+        assert_eq!(app.draft_files.pending, MAX_ATTACHMENTS);
+        app.advance_draft_epoch();
+        app.draft_files.pending = 0;
+        assert!(
+            app.attachment_action(Action::Drop("plain.txt".into()))
+                .units()
+                > 0
+        );
+        assert!(app.draft_files.video.is_none());
+    });
+}
+
+#[test]
+fn a_malformed_clip_frees_the_pending_slot_without_attaching_a_file() {
+    use iced::futures::StreamExt;
+    isolated_ui_test(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut app = chat(Some(true));
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("broken.mp4");
+            std::fs::write(&path, b"plain text").unwrap();
+            let work = app.attachment_action(Action::Drop(path));
+            assert_eq!(app.draft_files.pending, 1);
+            let mut stream = iced_runtime::task::into_stream(work).unwrap();
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(Message::Attachment(action)) = action {
+                    let _ = app.attachment_action(action);
+                }
+            }
+            assert_eq!(app.draft_files.pending, 0);
+            assert!(app.draft_files.video.is_none() && app.draft_files.files.is_empty());
+            assert!(app.banner.as_ref().is_some_and(|b| b.error));
+        });
+    });
+}
+
 #[test]
 fn a_changed_model_or_replaced_draft_cannot_accept_video_frames() {
     isolated_ui_test(|| {
@@ -167,6 +297,12 @@ fn eight_previews_leave_space_for_the_composer_at_minimum_window_size() {
             admit_video(&mut draft, temp.path(), sheet).unwrap();
         }
         assert_eq!(draft.previews.len(), MAX_ATTACHMENTS);
+        let extra = preview(3, 2);
+        let file =
+            Attachment::preview_bytes("video-1-frames-no-audio.jpg".into(), &extra.jpeg).unwrap();
+        assert!(admit_video(&mut draft, temp.path(), extra).is_err());
+        assert!(!file.blob_path(temp.path()).exists());
+        assert_eq!(draft.files.len(), MAX_ATTACHMENTS);
         let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
             crate::appearance::UI_FONT,
             16.into(),
