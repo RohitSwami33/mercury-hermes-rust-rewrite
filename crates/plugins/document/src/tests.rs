@@ -15,6 +15,34 @@ async fn unavailable_renderer_and_invalid_input_are_explicit() {
     assert_eq!(error.to_string(), "Invalid PDF page limit");
 }
 
+#[tokio::test]
+async fn public_entry_finds_the_renderer_and_rejects_invalid_input_before_launch() {
+    // Give only this child a private PATH. The placeholder must never be executed.
+    const FIXTURE: &str = "MERCURY_TEST_PDF_RENDERER";
+    if let Some(path) = env::var_os(FIXTURE) {
+        assert_eq!(renderer(), Some(PathBuf::from(path)));
+        let error = pages(b"not a PDF", 1, 100).await.unwrap_err();
+        assert_eq!(error.to_string(), "Select a PDF document");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir
+        .path()
+        .join(format!("pdftoppm{}", env::consts::EXE_SUFFIX));
+    fs::write(&file, []).unwrap();
+    let result = std::process::Command::new(env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env("PATH", dir.path())
+        .env(FIXTURE, &file)
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && output.contains("1 passed"),
+        "{output}"
+    );
+}
+
 #[test]
 fn ordered_pages_must_fit_together() {
     let dir = tempfile::tempdir().unwrap();
