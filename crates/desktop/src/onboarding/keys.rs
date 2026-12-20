@@ -69,3 +69,62 @@ fn shifted_digit_shortcuts_use_the_character_on_the_active_layout() {
     assert_eq!(pressed(&plain, &digit, Modifiers::CTRL | Modifiers::SHIFT), None);
     assert_eq!(pressed(&Key::Named(Named::Enter), &Key::Named(Named::Enter), Modifiers::SHIFT), None);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::{
+        Element, advanced::{clipboard, renderer::Headless},
+        keyboard::{Key, Location, Modifiers, key::{Code, Named, Physical}},
+        window,
+    };
+
+    fn welcome_keys() -> (Element<'static, ()>, Renderer) {
+        let renderer = iced::futures::executor::block_on(
+            Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia")),
+        ).unwrap();
+        let keys = Keys {
+            active: true,
+            action: |key: &Key| matches!(key, Key::Named(Named::Enter)).then_some(()),
+        };
+        (Element::new(keys), renderer)
+    }
+
+    #[test]
+    fn key_layer_fills_the_available_area_after_resize() {
+        let (mut keys, renderer) = welcome_keys();
+        let mut tree = Tree::new(&keys);
+        for size in [Size::new(1200.0, 800.0), Size::new(640.0, 480.0)] {
+            let limits = layout::Limits::new(Size::ZERO, size);
+            let node = keys.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            assert_eq!(node.bounds(), Rectangle::with_size(size));
+        }
+    }
+
+    #[test]
+    fn losing_focus_cancels_held_enter_but_allows_a_fresh_press() {
+        let (keys, mut renderer) = welcome_keys();
+        let mut ui = iced_runtime::UserInterface::build(
+            keys, Size::new(640.0, 480.0), Default::default(), &mut renderer,
+        );
+        let press = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+            physical_key: Physical::Code(Code::Enter), location: Location::Standard,
+            modifiers: Modifiers::empty(), text: None, repeat: false,
+        });
+        let release = Event::Keyboard(keyboard::Event::KeyReleased {
+            key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+            physical_key: Physical::Code(Code::Enter), location: Location::Standard,
+            modifiers: Modifiers::empty(),
+        });
+        let events = [
+            press.clone(), Event::Window(window::Event::Unfocused),
+            Event::Window(window::Event::Focused), release.clone(),
+        ];
+        let mut messages = Vec::new();
+        let _ = ui.update(&events, mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+        assert!(messages.is_empty(), "a release after focus loss must not close the welcome card");
+        let _ = ui.update(&[press, release], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+        assert_eq!(messages, [()]);
+    }
+}

@@ -450,6 +450,99 @@ mod keyboard_tests {
         });
     }
 
+    fn press_escape(app: &mut Mercury) {
+        let Event::Keyboard(esc) = press(Key::Named(Named::Escape)) else { unreachable!() };
+        let _ = app.dispatch_keyboard(esc, iced::event::Status::Ignored);
+    }
+
+    #[test]
+    fn escape_closes_each_keyboard_overlay_before_welcome() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.onboarding.open = true;
+            let _ = app.update(Message::OpenCommands);
+            assert!(app.commands.is_open());
+            press_escape(&mut app);
+            assert!(!app.commands.is_open() && app.onboarding.open);
+
+            app.models.picker = true;
+            press_escape(&mut app);
+            assert!(!app.models.picker && app.onboarding.open);
+
+            app.reasoning.anchor = Some(iced::Rectangle::default());
+            press_escape(&mut app);
+            assert!(app.reasoning.anchor.is_none() && app.onboarding.open);
+            press_escape(&mut app);
+            assert!(!app.onboarding.open);
+        });
+    }
+
+    #[test]
+    fn a_pending_certificate_dialog_blocks_welcome_escape() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.onboarding.open = true;
+            let root = tempfile::tempdir().unwrap();
+            let origin = "https://gateway.test:6969";
+            crate::tls_trust::save_pending(root.path(), origin, "ab:cd", &[1, 2, 3, 4]).unwrap();
+            app.tls_prompt = crate::tls_prompt::load(root.path(), origin);
+            assert!(app.tls_prompt.is_some());
+            let Event::Keyboard(esc) = press(Key::Named(Named::Escape)) else { unreachable!() };
+            let _ = app.dispatch_keyboard(esc, iced::event::Status::Captured);
+            assert!(app.onboarding.open);
+        });
+    }
+
+    #[test]
+    fn escape_closes_the_library_lightbox_then_welcome_before_the_preview() {
+        use crate::artifacts::{self, PortalMsg};
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.artwork = Some(crate::shell_art::Artwork::Ascend);
+            let _ = update(&mut app, Action::Close);
+            crate::screens::seed_library(&app);
+            app.artifacts.load_now(app.library.as_ref().unwrap());
+            let _ = app.update(Message::Navigate(Screen::Artifacts));
+            app.artifacts.portal_settle();
+            let page = |app: &mut Mercury, message| {
+                let _ = app.update(Message::Artifacts(artifacts::Message::Portal(message)));
+                app.artifacts.portal_settle();
+            };
+            page(&mut app, PortalMsg::Tab(artifacts::Filter::Images));
+            let first = app.artifacts.first_image().unwrap();
+            page(&mut app, PortalMsg::View(first));
+            page(&mut app, PortalMsg::Enlarge);
+            assert!(app.artifacts.portal_lightbox().is_some());
+
+            app.onboarding.open = true;
+            press_escape(&mut app);
+            assert!(app.artifacts.portal_lightbox().is_none() && app.onboarding.open);
+            press_escape(&mut app);
+            assert!(!app.onboarding.open);
+            assert_eq!(app.screen, Screen::Artifacts);
+        });
+    }
+
+    #[test]
+    fn leaving_style_closes_the_picker_and_only_chat_gets_composer_focus() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.onboarding.open = true;
+            app.onboarding.kind = Kind::Welcome;
+            let _ = update(&mut app, Action::Next);
+            let _ = app.update(Message::ColorPicker(crate::color_picker::Action::Open(Which::Background)));
+            assert!(app.color_picker.is_open(Which::Background));
+            let _ = update(&mut app, Action::Back);
+            assert!(!app.color_picker.is_open(Which::Background));
+
+            app.screen = Screen::Chat;
+            assert!(update(&mut app, Action::Close).units() > 0);
+            app.onboarding.open = true;
+            app.screen = Screen::Provider;
+            assert_eq!(update(&mut app, Action::Close).units(), 0);
+        });
+    }
+
     #[test]
     fn welcome_keys_follow_the_visible_page_and_preserve_the_draft() {
         crate::interaction_tests::isolated_ui_test(|| {
@@ -463,6 +556,8 @@ mod keyboard_tests {
             let Event::Keyboard(mut esc) = press(Key::Named(Named::Escape)) else { unreachable!() };
             let _ = app.dispatch_keyboard(esc.clone(), iced::event::Status::Captured);
             assert!(!app.usage_stats.dialog && app.onboarding.open);
+            assert!(shortcut(&app, Key::Named(Named::Backspace)).is_none());
+            assert!(shortcut(&app, Key::Character("4")).is_none());
             let key = |app: &mut Mercury, name| {
                 let message = shortcut(app, Key::Named(name)).unwrap();
                 let _ = app.update(message);
