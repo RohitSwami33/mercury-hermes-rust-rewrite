@@ -555,7 +555,7 @@ pub async fn cloud_agents(org: Option<&str>) -> Result<CloudDiscovery> {
     let mut url = reqwest::Url::parse(&format!("{PORTAL}/api/agents"))?;
     if let Some(org) = org { url.query_pairs_mut().append_pair("org", org); }
     let response = client()?.get(url).bearer_auth(&token.access_token).header("Accept", "application/json").send().await
-        .map_err(|error| crate::privacy::redacted_request_error("Could not load your Hermes Cloud agents", error, &[&token.access_token]))?;
+        .map_err(|error| crate::privacy::redacted_request_error("Could not load your cloud agents", error, &[&token.access_token]))?;
     let status = response.status();
     let bytes = response.bytes().await?;
     ensure!(bytes.len() <= 512 * 1024, "The agent list exceeded the size limit.");
