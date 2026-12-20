@@ -15,6 +15,7 @@ pdf-pages = ["dep:mercury-document-plugin"]
 reliquary = ["mercury-gateway/reliquary", "dep:mercury-reliquary-plugin"]
 embedded-herdr = ["mercury-engine/embedded-herdr"]
 ui-test = []
+video-frames = ["dep:mercury-video-plugin"]
 
 [dependencies]
 global-hotkey = "0.10"
@@ -23,6 +24,7 @@ mercury-engine = { path = "../engine" }
 mercury-document-plugin = { path = "../plugins/document", optional = true }
 mercury-library = { path = "../library" }
 mercury-telegram = { path = "../telegram" }
+mercury-video-plugin = { path = "../plugins/video", optional = true }
 mercury-gateway = { path = "../gateway", default-features = false }
 mercury-reliquary-plugin = { path = "../plugins/reliquary", features = ["native"], optional = true }
 iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "tokio", "x11", "wayland", "linux-theme-detection", "markdown", "image-without-codecs", "svg", "canvas"] }
@@ -43,6 +45,7 @@ cpal = "0.16"
 directories = "6"
 ring = "0.17"
 regex = "1"
+unicode-normalization = "0.1"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 url = "2"
@@ -61,7 +64,7 @@ raw-window-handle = "0.6"
 # call, so a mutant of it cannot be told apart from the real thing in CI.
 mutants = "0.0.3"
 # Exercise optional integrations in tests and mutation checks.
-mercury-desktop = { path = ".", features = ["warlock", "pdf-pages"] }
+mercury-desktop = { path = ".", features = ["warlock", "video-frames", "pdf-pages"] }
 mercury-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }
 iced_core = "0.14"
 iced_runtime = "0.14"

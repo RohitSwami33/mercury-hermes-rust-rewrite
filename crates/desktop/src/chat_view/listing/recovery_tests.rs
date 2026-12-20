@@ -44,6 +44,22 @@ fn listing(sid: &str) -> Value {
 }
 
 #[test]
+fn working_folder_follows_the_open_chat_without_reassigning_it() {
+    if !in_isolated_profile() { return; }
+    let (mut app, _conn, request) = fixture(true);
+    let rows = json!({
+        "workspace":{"session_id":request.sid,"project_id":"p","cwd":"/docs/current","missing":false},
+        "projects":[{"id":"p","name":"Member","folders":[{"path":"/work"},{"path":"/docs","label":"Manual"}]}]
+    });
+    let _ = app.recover_workspace(Event::Listed(request, Ok(rows)));
+    assert_eq!(app.statusbar_workspace(), Some(("Member · Manual/current".into(), "/docs/current".into())));
+    assert!(app.current.as_ref().unwrap().project_id.is_none());
+    assert!(app.workspace_repair().is_none());
+    app.run_id += 1;
+    assert!(app.statusbar_workspace().is_none());
+}
+
+#[test]
 fn remote_recovery_never_opens_a_local_picker_or_reuses_a_stale_chat_or_socket() {
     if !in_isolated_profile() {
         return;
@@ -135,6 +151,9 @@ fn local_picker_is_bound_to_the_chat_and_repair_reloads_the_current_primary_fold
     assert_eq!(app.workspace(), Some(current.clone()));
     assert_eq!(app.files.root, Some(current));
     assert_eq!(app.chat_project().unwrap().id, project.id);
+    library.rename_project(&project.id, "Renamed").unwrap();
+    app.projects = library.projects().unwrap();
+    assert!(app.statusbar_workspace().unwrap().0.starts_with("Renamed · "));
     assert!(app.workspace_repair().is_none());
     assert!(Repair::from_listing(request, &rows).is_none());
 }

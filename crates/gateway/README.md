@@ -180,6 +180,8 @@ The listener binds to loopback over HTTP by default. Local routes require the li
 
 `--allow-remote` permits a non-loopback host and requires TLS. Remote peers never receive the local owner authority: they must use the deployment token or a password-derived session, and a supplied Origin must match the Host they addressed. Remote starts require a remote credential. There is no plaintext remote transport and no insecure-client opt-out.
 
+A direct local profile owner can create a hidden Mobile chat with both `hidden` and `follow_profile_config` set to true. The chat resolves the profile route on open and leaves the active visible conversation selected. This mode rejects explicit model, provider and generation overrides.
+
 ### Published gateway
 
 After browser sign-in, the gateway lists the current profile’s active conversations. Select a title to read the latest 50 messages. **Earlier messages** loads the preceding page, **Refresh** reloads the list and **Sign out** ends the browser session. The page uses the existing session and history endpoints under the configured mount prefix. Sending new turns and managing routines still require another client.

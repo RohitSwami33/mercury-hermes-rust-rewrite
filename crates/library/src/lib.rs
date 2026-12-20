@@ -465,7 +465,19 @@ impl Library {
         request_key: Option<&str>,
         initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized(project_id, title, request_key, true, initialize)
+        self.create_initialized(project_id, title, request_key, true, false, initialize)
+    }
+
+    /// Publish a client session. Hidden sessions leave the active chat unchanged.
+    pub fn create_client_session(
+        &self,
+        project_id: Option<&str>,
+        title: &str,
+        request_key: Option<&str>,
+        hidden: bool,
+        initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
+    ) -> Result<SessionSummary> {
+        self.create_initialized(project_id, Some(title), request_key, !hidden, hidden, initialize)
     }
 
     /// Create a durable, idempotent conversation for a background producer.
@@ -475,7 +487,7 @@ impl Library {
         request_key: &str,
         initialize: impl FnOnce(&SessionSummary) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized(None, Some(title), Some(request_key), false, |summary, _| initialize(summary))
+        self.create_initialized(None, Some(title), Some(request_key), false, false, |summary, _| initialize(summary))
     }
 
     /// Fork `source_id` into a new chat in the same project, copying its saved
@@ -615,6 +627,7 @@ impl Library {
         title: Option<&str>,
         request_key: Option<&str>,
         activate: bool,
+        hidden: bool,
         initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
     ) -> Result<SessionSummary> {
         let default_project = if activate && project_id.is_none() { self.default_project()? } else { None };
@@ -633,6 +646,7 @@ impl Library {
                 return Ok(summary);
             }
             let mut record = self.new_record(project_id, title, SessionSource::Native);
+            record.hidden = hidden;
             if let Some(key) = request_key {
                 use std::fmt::Write;
                 let digest = ring::digest::digest(&ring::digest::SHA256,key.as_bytes());
