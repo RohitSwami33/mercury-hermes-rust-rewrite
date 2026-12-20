@@ -1,11 +1,8 @@
 //! Native Scheduled jobs overlay, projected from stock 0284ce17 app/cron.
 //! The in-app ticker serves this native profile while Mercury is open. External
 //! delivery, blueprints, scripts and monitor jobs remain outside this port.
-use crate::remote::inbox as remote_inbox;
+use crate::{appearance::text, i18n::tr, remote::inbox as remote_inbox, ui};
 pub(super) use remote_inbox::Action as RemoteAction;
-use crate::i18n::tr;
-use crate::appearance::text;
-use crate::ui;
 use chrono::Utc;
 use mercury_engine::{
     Config,
