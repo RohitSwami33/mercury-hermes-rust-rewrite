@@ -261,6 +261,19 @@ async fn published_password_login_and_tickets_are_bound_to_profile_purpose_and_a
     let login_cookie = cookie(&login);
     assert_eq!(value(login).await["next"], "/mercury/");
 
+    let page = client.get(format!("{base}/")).header("host", HOST)
+        .header("cookie", &login_cookie).send().await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+    let policy = page.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_owned();
+    let html = page.text().await.unwrap();
+    let nonce = policy.split("script-src 'nonce-").nth(1).unwrap().split('\'').next().unwrap();
+    assert!(!nonce.is_empty());
+    assert!(html.contains(&format!("<script nonce=\"{nonce}\">")));
+    assert!(html.contains(&format!("<style nonce=\"{nonce}\">")));
+    assert!(html.contains("api/sessions") && html.contains("before_cursor"));
+    assert!(!html.contains("__NONCE__"));
+
     let identity = value(
         client
             .get(format!("{base}/api/auth/me"))

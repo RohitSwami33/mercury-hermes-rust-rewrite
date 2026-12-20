@@ -1212,9 +1212,9 @@ impl Mercury {
                         .collect();
                     self.chat.remote_workspaces = match stock {
                         true => rows["sessions"].as_array().into_iter().flatten()
-                            .filter_map(|row| Some((row["id"].as_str()?.to_owned(),
-                                row["workspace"].as_str().or_else(|| row["cwd"].as_str())?.to_owned())))
-                            .filter(|(_, workspace)| has_workspace(workspace))
+                            .filter_map(|row| Some((remote::listed_session_id(row)?.to_owned(),
+                                [row["workspace"].as_str(), row["cwd"].as_str()].into_iter()
+                                    .flatten().find(|path| has_workspace(path))?.to_owned())))
                             .collect(),
                         false => Default::default(),
                     };

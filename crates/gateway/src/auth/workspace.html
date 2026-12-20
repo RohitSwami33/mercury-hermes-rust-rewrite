@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Conversations · Mercury</title>
+<style nonce="__NONCE__">
+:root { color-scheme: light dark; font: 1rem/1.55 system-ui, sans-serif; --line:color-mix(in srgb,CanvasText 18%,Canvas); --active:light-dark(#e4eafe,#253462) }
+body { margin:auto; max-width:78rem; padding:1rem }
+header, main { display:flex; gap:1rem; justify-content:space-between }
+header { align-items:center; padding-bottom:1rem; border-bottom:1px solid var(--line) }
+nav { width:17rem; flex:none }
+section { flex:1; min-width:0; padding-inline:1rem }
+h1,h2 { font-size:1.18rem; margin:1rem 0 }
+button { color:inherit; background:Canvas; border:1px solid var(--line); border-radius:.5rem; padding:.55rem .85rem; font:inherit; cursor:pointer }
+button:hover, [aria-current=true] { background:var(--active) }
+button:disabled { opacity:.6; cursor:wait }
+#chats button { display:block; text-align:left; width:100%; margin-bottom:.35rem; border-color:transparent }
+button,h2,article { overflow-wrap:anywhere }
+article { border-bottom:1px solid var(--line); padding-block:1rem }
+article p { white-space:pre-wrap; margin:.35rem 0 }
+@media(max-width:44rem){ main{display:block} nav{width:auto} section{padding:0} #chats{max-height:32vh;overflow:auto} }
+</style>
+<header><strong>Mercury</strong><form id="logout" method="post" action="auth/logout"><button>Sign out</button></form></header>
+<main>
+<nav aria-label="Conversation history">
+<h1>Conversations</h1>
+<button id="refresh">Refresh</button>
+<p id="notice" role="status"></p>
+<div id="chats"></div>
+<button id="more" hidden>More conversations</button>
+</nav>
+<section aria-labelledby="title">
+<h2 id="title" tabindex="-1">Select a conversation</h2>
+<p id="status" role="status"></p>
+<button id="earlier" hidden>Earlier messages</button>
+<div id="messages"></div>
+</section>
+</main>
+<script nonce="__NONCE__">
+'use strict';
+const el = id => document.getElementById(id);
+const base = location.pathname.replace(/\/?$/, '/');
+el('logout').action = base + 'auth/logout';
+let revision = 0, offset = 0, selected, cursor;
+const known = new Set();
+function reset() {
+  ++revision;
+  selected = cursor = null;
+  offset = 0;
+  known.clear();
+  el('more').hidden = el('earlier').hidden = true;
+  el('chats').replaceChildren();
+  el('messages').replaceChildren();
+  el('title').textContent = 'Select a conversation';
+  el('status').textContent = '';
+}
+async function read(path, current) {
+  const response = await fetch(base + 'api/sessions' + path, {cache:'no-store', mode:'same-origin'});
+  if (current() && (response.status === 401 || response.status === 403)) {
+    reset();
+    el('notice').textContent = 'Access unavailable. Reload to sign in again.';
+  }
+  if (!response.ok) throw Error();
+  return response.json();
+}
+async function list() {
+  const generation = revision;
+  el('more').disabled = true;
+  el('notice').textContent = 'Loading conversations…';
+  try {
+    const data = await read('?order=recent&limit=25&offset=' + offset, () => revision === generation);
+    if (revision !== generation) return;
+    for (const chat of data.sessions) {
+      if (known.has(chat.id)) continue;
+      known.add(chat.id);
+      const button = document.createElement('button');
+      button.textContent = chat.title || 'Untitled conversation';
+      button.onclick = () => {
+        if (selected) selected.button.removeAttribute('aria-current');
+        selected = {button, id:chat.id};
+        button.setAttribute('aria-current', 'true');
+        cursor = null;
+        el('earlier').hidden = true;
+        el('messages').replaceChildren();
+        el('title').textContent = button.textContent;
+        el('title').focus();
+        historyPage();
+      };
+      el('chats').append(button);
+    }
+    offset += data.sessions.length;
+    el('more').hidden = !data.sessions.length || offset >= data.total;
+    el('notice').textContent = known.size ? '' : 'No conversations yet.';
+  } catch {
+    if (generation === revision) el('notice').textContent = 'Could not load conversations. Try Refresh.';
+  } finally {
+    if (generation === revision) el('more').disabled = false;
+  }
+}
+async function historyPage() {
+  const owner = selected;
+  if (!owner || owner.loading) return;
+  owner.loading = true;
+  const query = new URLSearchParams({limit:50, order:'latest', include_compacted:true, tool_preview_chars:800});
+  if (cursor) query.set('before_cursor', cursor);
+  el('earlier').setAttribute('aria-disabled', 'true');
+  el('status').textContent = 'Loading messages…';
+  try {
+    const data = await read('/' + encodeURIComponent(owner.id) + '/messages?' + query, () => selected === owner);
+    if (selected !== owner) return;
+    if (data.session_id !== owner.id) throw Error();
+    const page = document.createDocumentFragment();
+    for (const row of data.messages) {
+      if (row.display_kind === 'hidden') continue;
+      const article = document.createElement('article');
+      const author = document.createElement('strong');
+      author.textContent = row.role === 'user' ? 'You' : row.role === 'assistant' ? 'Mercury' : row.role;
+      const body = document.createElement('p');
+      const content = typeof row.content === 'string' ? row.content : JSON.stringify(row.content ?? '');
+      const files = (row.attachments || []).map(file => file.name);
+      const tools = (row.tool_calls || []).map(call => call.function?.name);
+      body.textContent = [content, ...files, ...tools].filter(Boolean).join('\n');
+      article.append(author, body);
+      page.append(article);
+    }
+    el('messages').prepend(page);
+    cursor = data.pagination.has_more ? data.pagination.next_cursor : null;
+    if (!cursor && document.activeElement === el('earlier')) el('title').focus();
+    el('earlier').hidden = !cursor;
+    el('status').textContent = el('messages').childElementCount ? '' : 'No messages yet.';
+  } catch {
+    if (selected === owner) {
+      el('status').textContent = 'Could not load messages. Select the conversation again to retry.';
+      el('earlier').hidden = !cursor;
+    }
+  } finally {
+    owner.loading = false;
+    if (selected === owner) el('earlier').removeAttribute('aria-disabled');
+  }
+}
+el('more').onclick = list;
+el('refresh').onclick = () => { reset(); list(); };
+el('earlier').onclick = historyPage;
+window.addEventListener('pagehide', reset);
+window.addEventListener('pageshow', event => { if (event.persisted) list(); });
+list();
+</script>
+</html>

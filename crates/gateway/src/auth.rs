@@ -1019,11 +1019,14 @@ pub(super) async fn landing(
         Err(response) => return response,
     };
     match auth.authorize(&shared.token, shared.address, &headers, peer) {
-        Ok(_) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Html("<!doctype html><title>Mercury</title><h1>Signed in to Mercury</h1>"),
-        )
-            .into_response(),
+        Ok(_) => {
+            let nonce = secret();
+            let html = include_str!("auth/workspace.html").replace("__NONCE__", &nonce);
+            ([(header::CACHE_CONTROL, "no-store"),
+                (header::REFERRER_POLICY, "no-referrer"),
+                (header::CONTENT_SECURITY_POLICY, &format!("default-src 'none'; connect-src 'self'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"))],
+                Html(html)).into_response()
+        }
         Err(_) if auth.password.is_some() || auth.oauth.configured() => {
             Redirect::to(&format!("{}/login", published.prefix)).into_response()
         }

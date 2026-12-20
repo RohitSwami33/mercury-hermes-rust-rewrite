@@ -152,10 +152,13 @@ impl fmt::Display for InterfaceLanguage {
     }
 }
 
-pub(super) fn language_picker(app: &Mercury) -> Element<'_, Message> {
+pub(super) fn language_choices() -> [InterfaceLanguage; 4] {
     use Language::*;
-    let choices = [None, Some(English), Some(Simplified), Some(Traditional)].map(InterfaceLanguage);
-    widget::pick_list(choices, Some(app.appearance.preferences.language), |language| {
+    [None, Some(English), Some(Simplified), Some(Traditional)].map(InterfaceLanguage)
+}
+
+pub(super) fn language_picker(app: &Mercury) -> Element<'_, Message> {
+    widget::pick_list(language_choices(), Some(app.appearance.preferences.language), |language| {
         Message::Appearance(Action::Language(language))
     }).font(font()).text_size(13).padding([6, 10]).into()
 }
