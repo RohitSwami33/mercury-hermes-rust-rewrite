@@ -12,6 +12,8 @@
 use crate::Library;
 use anyhow::{Context, Result, bail, ensure};
 use mercury_engine::cron::Job;
+use mercury_engine::managed_skills::{FileEdit, Operation, ProposalOrigin, ProposalSource, SkillAction, Store};
+use crate::native_backup::sha256;
 use mercury_engine::profile_home::IDENTITY_FILE;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -121,6 +123,9 @@ pub struct Manifest {
     /// When this profile last took a copy from `source`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub installed_at: String,
+    /// Hashes of the last distributed skill files, excluding all operator-owned data.
+    #[serde(default, skip_serializing_if = "Fingerprints::is_empty")]
+    pub skill_files: Fingerprints,
 }
 
 impl Manifest {
@@ -197,7 +202,7 @@ pub fn ownership(parts: &[String]) -> Ownership {
     }
     // The installer's own identity: a distribution never replaces the id minted for the profile,
     // even when its manifest claims the file.
-    if parts.len() == 1 && names(&parts[0], IDENTITY_FILE) {
+    if parts.len() == 1 && names(&parts[0], IDENTITY_FILE) || root(&[SWAP]) {
         return Ownership::Preserved;
     }
     // A distribution owns its cron definitions, not the scheduler's own records beside them.
@@ -214,7 +219,7 @@ pub fn ownership(parts: &[String]) -> Ownership {
     Ownership::Managed
 }
 
-/// What an install or update changed. It carries relative paths and job ids only, so a report can
+/// What an install or update changed. It carries relative paths and identifiers only, so a report can
 /// be handed to a client or a log without reviewing the payload for credentials.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Report {
@@ -225,6 +230,10 @@ pub struct Report {
     pub written: Vec<String>,
     /// Profile-relative paths the operator already has and the distribution does not replace.
     pub kept: Vec<String>,
+    /// Locally edited files kept in preference to a conflicting distributor change.
+    pub review: Vec<String>,
+    /// Pending revision-bound edits for active imported copies in this profile.
+    pub managed_reviews: Vec<String>,
     /// Shipped paths the installer never writes: credential stores and user data.
     pub excluded: Vec<String>,
     /// Cron job ids this install or update refreshed or added.
@@ -335,7 +344,7 @@ fn parts_of(root: &str) -> Result<Vec<String>> {
 enum Step {
     /// A shipped file.
     File { src: PathBuf, rel: Vec<String> },
-    /// A skill folder, replaced as a whole so the files its author retired disappear.
+    /// A skill folder published as a unit after reconciling local edits.
     Tree { src: PathBuf, rel: Vec<String> },
 }
 
@@ -580,7 +589,7 @@ fn validate(home: &Path, steps: &[Step]) -> Result<()> {
 
 /// Copy one distribution into a profile, reporting what landed where. The manifest is written by
 /// the caller, last.
-fn payload(source: &Path, home: &Path, manifest: &Manifest, preserve_config: bool) -> Result<Report> {
+fn payload(source: &Path, home: &Path, manifest: &mut Manifest, preserve_config: bool) -> Result<Report> {
     let mut report = Report {
         name: manifest.name.clone(),
         version: manifest.version.clone(),
@@ -602,7 +611,9 @@ fn payload(source: &Path, home: &Path, manifest: &Manifest, preserve_config: boo
         checked.push(Step::File { src: PathBuf::new(), rel: example.clone() });
     }
     validate(home, &checked)?;
-    preflight_trees(home, &steps)?;
+    recover_skill(home, &steps)?;
+    let prepared = prepare_skills(home, &steps, manifest, &mut report)?;
+    steps.retain(|step| !step.is_tree() && !report.kept.contains(&step.rel().join("/")));
     // A root entry the installer owns is reported even when no authored root reaches it: the
     // distribution shipped a credential store or user data, and the operator should read that.
     for entry in sorted(source)? {
@@ -618,6 +629,12 @@ fn payload(source: &Path, home: &Path, manifest: &Manifest, preserve_config: boo
         let Step::File { src, .. } = steps.remove(index) else { unreachable!("the cron store is a file") };
         report.jobs = merge_jobs(&src, home)?;
     }
+    for skill in &prepared {
+        if let Some(edit) = &skill.edit {
+            propose_update(home, &skill.key, edit, &mut report)?;
+        }
+    }
+    for skill in prepared { skill.publish(home)?; }
     for step in &steps {
         write(home, step, preserve_config, &mut report)?;
     }
@@ -625,6 +642,7 @@ fn payload(source: &Path, home: &Path, manifest: &Manifest, preserve_config: boo
         fs::write(home.join(ENV_EXAMPLE_FILE), env_template(&manifest.env_requires)).context("Could not write .env.EXAMPLE")?;
         report.env_example = true;
     }
+    report.review.sort();
     report.written.sort();
     report.kept.sort();
     report.excluded.sort();
@@ -635,7 +653,7 @@ fn payload(source: &Path, home: &Path, manifest: &Manifest, preserve_config: boo
 
 fn write(home: &Path, step: &Step, preserve_config: bool, report: &mut Report) -> Result<()> {
     match step {
-        Step::Tree { src, rel } => replace_tree(src, &joined(home, rel), rel, report)?,
+        Step::Tree { .. } => {} // Already published from staging.
         Step::File { src, rel } => {
             let dest = joined(home, rel);
             let kept_config = preserve_config && dest.exists() && ownership(rel) == Ownership::Overridden;
@@ -651,31 +669,212 @@ fn write(home: &Path, step: &Step, preserve_config: bool, report: &mut Report) -
     Ok(())
 }
 
-/// Replace one shipped folder with its new content, keeping the installer's own entries inside it.
-/// The new folder is built beside the old one and swapped in with two renames, so a failed copy
-/// leaves the profile's copy whole and retired managed files leave with the old folder.
-fn replace_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) -> Result<()> {
-    let parent = dest.parent().context("A profile path has no parent")?;
-    fs::create_dir_all(parent)?;
-    let staging = tempfile::Builder::new().prefix(".replace-").tempdir_in(parent)?;
-    let fresh = staging.path().join("tree");
-    fs::create_dir(&fresh)?;
-    copy_tree(src, &fresh, rel, report)?;
-    let mut kept = Vec::new();
-    if dest.is_dir() {
-        kept = carried_entries(dest, src, rel)?;
+// Prepared under the profile root, outside skill discovery. The live tree stays complete
+// until every file, including local additions, has been read successfully.
+struct PreparedSkill {
+    stage: tempfile::TempDir,
+    dest: PathBuf,
+    key: String,
+    edit: Option<Operation>,
+}
+
+const SWAP: &str = ".mercury-skill-swap";
+
+impl PreparedSkill {
+    fn publish(self, home: &Path) -> Result<()> {
+        let fresh = self.stage.path().join("tree");
+        fs::create_dir_all(self.dest.parent().context("A skill needs a parent")?)?;
+        if !self.dest.try_exists()? {
+            return Ok(fs::rename(fresh, self.dest)?);
+        }
+        // Reserve the backup exclusively. Never reuse somebody else's destination.
+        let retired = tempfile::Builder::new().prefix(SWAP).rand_bytes(0).tempdir_in(home)?;
+        fs::write(retired.path().join("target"), self.key)?;
+        let old = retired.path().join("tree");
+        fs::rename(&self.dest, &old).with_context(|| format!("Could not replace {}", self.dest.display()))?;
+        swap_in(&fresh, &self.dest, &old, retired)
     }
-    for (from, child) in kept {
-        copy_entry(&from, &joined(&fresh, &child[rel.len()..]))?;
-        report.kept.push(child.join("/"));
+}
+
+// A crash between the two renames leaves the original here. Only recover a known
+// destination from the validated plan. A concurrent destination is never overwritten.
+fn recover_skill(home: &Path, steps: &[Step]) -> Result<()> {
+    let slot = home.join(SWAP);
+    ensure!(!is_link_path(&slot)?, "Skill backup path is a link");
+    if !slot.try_exists()? { return Ok(()); }
+    let marker = slot.join("target");
+    let old = slot.join("tree");
+    ensure!(!is_link_path(&marker)? && !is_link_path(&old)?, "Invalid skill backup");
+    let key = fs::read_to_string(marker).context("Skill backup path is occupied")?;
+    let step = steps.iter().find(|s| s.is_tree() && s.rel().join("/") == key)
+        .context("Skill backup does not match the distribution. Review the backup before updating")?;
+    let dest = joined(home, step.rel());
+    if !dest.try_exists()? {
+        ensure!(old.is_dir() && old.join(SKILL_FILE).is_file(), "Incomplete skill backup");
+        scan_links(&old, step.rel())?;
+        fs::rename(&old, &dest)?;
     }
-    if !dest.exists() {
-        return fs::rename(&fresh, dest).with_context(|| format!("Could not write {}", dest.display()));
+    // Preserve the previous revision after an interrupted publication for operator review.
+    let recovered = tempfile::Builder::new().prefix(".recovered-skill-").tempdir_in(home)?;
+    fs::rename(slot, recovered.path().join("backup"))?;
+    recovered.keep();
+    Ok(())
+}
+
+type Fingerprints = std::collections::BTreeMap<String, String>;
+
+fn prepare_skills(home: &Path, steps: &[Step], manifest: &mut Manifest, report: &mut Report) -> Result<Vec<PreparedSkill>> {
+    let mut prepared = Vec::new();
+    let previous = std::mem::take(&mut manifest.skill_files);
+    for step in steps {
+        let Step::Tree { src, rel } = step else {
+            if let Step::File { src, rel } = step && names(&rel[0], SKILLS_ROOT) {
+                let key = rel.join("/");
+                manifest.skill_files.insert(key.clone(), fingerprint(src)?);
+                let dest = joined(home, rel);
+                let mut carry = Carry { previous: &previous, incoming: &mut manifest.skill_files, report };
+                if dest.try_exists()? && carry.keep_local(&dest, &key)? {
+                    carry.report.kept.push(key);
+                }
+            }
+            continue;
+        };
+        let dest = joined(home, rel);
+        let stage = tempfile::Builder::new().prefix(".prepare-skill-").tempdir_in(home)?;
+        let fresh = stage.path().join("tree");
+        fs::create_dir(&fresh)?;
+        let start = report.written.len();
+        copy_tree(src, &fresh, rel, report)?;
+        let key = rel.join("/");
+        for file in &report.written[start..] {
+            let staged = fresh.join(&file[key.len()+1..]);
+            manifest.skill_files.insert(file.clone(), fingerprint(&staged)?);
+        }
+        let edit = managed_update(home, &key, &fresh, &previous, &manifest.skill_files)?;
+        if dest.is_dir() {
+            let mut carry = Carry { previous: &previous, incoming: &mut manifest.skill_files, report };
+            carry.collect(&dest, &fresh, rel)?;
+        }
+        prepared.push(PreparedSkill { stage, dest, key, edit });
     }
-    let retired = tempfile::Builder::new().prefix(".retired-").tempdir_in(parent)?;
-    let old = retired.path().join("tree");
-    fs::rename(dest, &old).with_context(|| format!("Could not replace {}", dest.display()))?;
-    swap_in(&fresh, dest, &old, retired)
+    Ok(prepared)
+}
+
+// Only a previously imported, matching guide identifies a managed copy. A plugin
+// document, a protected skill or a name alone never grants distribution ownership.
+fn managed_update(home: &Path, key: &str, fresh: &Path, previous: &Fingerprints, incoming: &Fingerprints) -> Result<Option<Operation>> {
+    let Some(guide) = previous.get(&format!("{key}/{SKILL_FILE}")) else { return Ok(None) };
+    let name = key.rsplit('/').next().unwrap_or(key);
+    let store = Store::new(home);
+    if !store.list(false)?.iter().any(|s| s.name == name && s.origin == "profile_import" && !s.protected) {
+        return Ok(None);
+    }
+    let current = store.read_snapshot(name)?;
+    if !current.files.get(SKILL_FILE).is_some_and(|text| sha256(text.as_bytes()) == *guide) {
+        return Ok(None);
+    }
+    let mut files = vec![];
+    let prefix = format!("{key}/");
+    for (path, digest) in incoming {
+        let Some(relative) = path.strip_prefix(&prefix) else { continue };
+        if previous.get(path) == Some(digest) { continue; }
+        let content = fs::read_to_string(fresh.join(relative))?;
+        if current.files.get(relative) != Some(&content) {
+            files.push(FileEdit::Put { path: relative.into(), content });
+        }
+    }
+    for path in current.files.keys() {
+        let full = format!("{prefix}{path}");
+        if previous.contains_key(&full) && !incoming.contains_key(&full) {
+            files.push(FileEdit::Remove { path: path.clone() });
+        }
+    }
+    Ok((!files.is_empty()).then(|| Operation {
+        name: name.to_owned(), action: SkillAction::Edit,
+        expected_revision: Some(current.skill.revision), files,
+    }))
+}
+
+fn propose_update(home: &Path, key: &str, edit: &Operation, report: &mut Report) -> Result<()> {
+    let fingerprint = sha256(&serde_json::to_vec(edit)?);
+    let request = sha256(format!("distribution-skill\0{}\0{key}\0{fingerprint}", report.source).as_bytes());
+    let source = ProposalSource { origin: ProposalOrigin::ProfileImport, session_id: None };
+    let review = Store::new(home).propose_command_from(&request, &fingerprint, vec![edit.clone()], source)?;
+    if review.status == mercury_engine::managed_skills::ReviewStatus::Pending {
+        report.managed_reviews.push(review.id);
+    }
+    Ok(())
+}
+
+fn fingerprint(path: &Path) -> Result<String> {
+    ensure!(fs::symlink_metadata(path)?.is_file() && !is_link_path(path)?, "Expected a regular skill file");
+    Ok(sha256(&fs::read(path).with_context(|| format!("Could not read {}", path.display()))?))
+}
+
+struct Carry<'a> {
+    previous: &'a Fingerprints,
+    incoming: &'a mut Fingerprints,
+    report: &'a mut Report,
+}
+
+impl Carry<'_> {
+    fn collect(&mut self, existing: &Path, fresh: &Path, rel: &[String]) -> Result<()> {
+        for entry in sorted(existing)? {
+            let mut child = rel.to_vec();
+            child.push(entry.file_name().into_string().map_err(|_| anyhow::anyhow!("Non-UTF8 skill filename"))?);
+            let key = child.join("/");
+            let path = entry.path();
+            let ship = fresh.join(entry.file_name());
+            ensure!(!is_link(&entry)?, "{key} is a link in this profile; move it before updating");
+            if ownership(&child) == Ownership::Preserved {
+                self.keep(&path, &ship, key)?;
+            } else if entry.file_type()?.is_dir() {
+                if path.join(SKILL_FILE).is_file() && !ship.join(SKILL_FILE).is_file() {
+                    ensure!(!ship.try_exists()?, "{key} is a skill this profile installed, and the distribution ships files there; move one before updating");
+                    self.keep(&path, &ship, key)?;
+                } else {
+                    ensure!(!ship.is_file(), "Review the skill file and directory collision at {key}");
+                    self.collect(&path, &ship, &child)?;
+                }
+            } else {
+                self.file(&path, &ship, key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn file(&mut self, local: &Path, ship: &Path, key: String) -> Result<()> {
+        ensure!(!ship.try_exists()? || self.incoming.contains_key(&key), "Review the skill path collision at {key}");
+        if self.keep_local(local, &key)? {
+            self.keep(local, ship, key)?;
+        }
+        Ok(())
+    }
+
+    fn keep_local(&mut self, local: &Path, key: &str) -> Result<bool> {
+        let old = self.previous.get(key);
+        let incoming = self.incoming.get(key);
+        let current = fingerprint(local)?;
+        if old == Some(&current) || incoming == Some(&current) {
+            return Ok(false);
+        }
+        if old != incoming {
+            // Keep the last common revision until the operator reconciles the two copies.
+            self.report.review.push(key.to_owned());
+            match old {
+                Some(hash) => { self.incoming.insert(key.to_owned(), hash.clone()); }
+                None => { self.incoming.remove(key); }
+            }
+        }
+        Ok(true)
+    }
+
+    fn keep(&mut self, path: &Path, ship: &Path, key: String) -> Result<()> {
+        copy_entry(path, ship)?;
+        self.report.written.retain(|written| written != &key);
+        self.report.kept.push(key);
+        Ok(())
+    }
 }
 
 /// Put the freshly built folder where the retired one was, then let the retired folder go. A writer
@@ -702,68 +901,6 @@ fn swap_in(fresh: &Path, dest: &Path, old: &Path, retired: tempfile::TempDir) ->
     Ok(())
 }
 
-/// What a replacement must carry over: the installer's own data, and a skill folder it installed
-/// inside the one being replaced (`skills/research/mine` when the ship now owns
-/// `skills/research`). A managed file is not collected, so the ones the author retired disappear.
-///
-/// A skill folder the ship also ships files under - but without a `SKILL.md` of its own - is a
-/// collision this cannot resolve, so it is refused rather than carried or dropped.
-fn carried_entries(existing: &Path, shipped: &Path, rel: &[String]) -> Result<Vec<(PathBuf, Vec<String>)>> {
-    let mut found = Vec::new();
-    collect_carried(existing, shipped, rel, &mut found)?;
-    Ok(found)
-}
-
-fn collect_carried(existing: &Path, shipped: &Path, rel: &[String], found: &mut Vec<(PathBuf, Vec<String>)>) -> Result<()> {
-    for entry in sorted(existing)? {
-        let mut child = rel.to_vec();
-        child.push(entry.file_name().to_string_lossy().into_owned());
-        let path = entry.path();
-        let ship = shipped.join(entry.file_name());
-        // A link below a replaced folder would take the copy outside the profile, so it is refused
-        // before anything is read through it - including the skill marker itself, which a linked
-        // directory answers for.
-        ensure!(!is_link(&entry)?, "{} is a link in this profile; move it before updating", child.join("/"));
-        if ownership(&child) == Ownership::Preserved {
-            found.push((path, child));
-            continue;
-        }
-        // The same name is not the same owner: a skill this profile installed stays here even when
-        // the distribution ships files under that folder.
-        if path.join(SKILL_FILE).is_file() {
-            ensure!(
-                !ship.exists() || ship.join(SKILL_FILE).is_file(),
-                "{} is a skill this profile installed, and the distribution ships files there; move one before updating",
-                child.join("/")
-            );
-            if !ship.exists() {
-                // Nothing of the ship's under this name: the folder is carried whole.
-                found.push((path, child));
-                continue;
-            }
-            // Both sides carry the skill: the ship's copy replaces the folder, and what the
-            // installer owns below it is still carried by the one recursion below.
-        }
-        if entry.file_type()?.is_dir() {
-            collect_carried(&path, &ship, &child, found)?;
-        }
-    }
-    Ok(())
-}
-
-/// Refuse a collision the replacement cannot resolve before the first write: a folder that is a
-/// skill here and only files there.
-fn preflight_trees(home: &Path, steps: &[Step]) -> Result<()> {
-    for step in steps {
-        let Step::Tree { src, rel } = step else { continue };
-        let dest = joined(home, rel);
-        if dest.is_dir() {
-            carried_entries(&dest, src, rel)?;
-        }
-    }
-    Ok(())
-}
-
 /// Copy one preserved entry, a file or a whole folder, into the folder replacing its old home.
 fn copy_entry(from: &Path, to: &Path) -> Result<()> {
     ensure!(!is_link_path(from)?, "{} is a link in this profile; move it before updating", from.display());
@@ -783,7 +920,7 @@ fn copy_entry(from: &Path, to: &Path) -> Result<()> {
 fn copy_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) -> Result<()> {
     for entry in sorted(src)? {
         let mut child = rel.to_vec();
-        child.push(entry.file_name().to_string_lossy().into_owned());
+        child.push(entry.file_name().into_string().map_err(|_| anyhow::anyhow!("Non-UTF8 skill filename"))?);
         if ownership(&child) == Ownership::Preserved {
             report.excluded.push(child.join("/"));
             continue;
@@ -982,7 +1119,8 @@ impl Library {
         manifest.name = name.to_owned();
         manifest.source = staged.provenance.clone();
         manifest.installed_at = stamp();
-        let report = payload(&staged.root, &home, &manifest, false)?;
+        manifest.skill_files.clear();
+        let report = payload(&staged.root, &home, &mut manifest, false)?;
         manifest.write(&home)?;
         fs::rename(&home, &target).context("Could not add the installed profile")?;
         Ok(report)
@@ -1002,7 +1140,8 @@ impl Library {
         manifest.name = name.to_owned();
         manifest.source = existing.source;
         manifest.installed_at = stamp();
-        let report = payload(&staged.root, &home, &manifest, !force_config)?;
+        manifest.skill_files = existing.skill_files;
+        let report = payload(&staged.root, &home, &mut manifest, !force_config)?;
         manifest.write(&home)?;
         Ok(report)
     }

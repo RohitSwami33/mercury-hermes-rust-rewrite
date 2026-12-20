@@ -82,6 +82,12 @@ fn summary(report: &Report, json: bool) -> Result<String> {
             lines.push(format!("  {label}: {}", paths.join(", ")));
         }
     }
+    if !report.review.is_empty() {
+        lines.push(format!("  Review local edits against {} (local copies kept): {}", report.source, report.review.join(", ")));
+    }
+    if !report.managed_reviews.is_empty() {
+        lines.push(format!("  Pending managed skill reviews: {}", report.managed_reviews.join(", ")));
+    }
     if !report.jobs.is_empty() {
         lines.push(format!("  cron jobs: {}", report.jobs.join(", ")));
     }
@@ -230,6 +236,21 @@ env_requires:
     }
 
 
+
+    #[test]
+    fn summary_names_kept_conflicts_and_pending_reviews_in_both_formats() {
+        let report = Report {
+            review: vec!["skills/notes/references/guide.md".into()],
+            managed_reviews: vec!["review-1".into()],
+            ..Default::default()
+        };
+        let human = summary(&report, false).unwrap();
+        assert!(human.contains("local copies kept") && human.contains(&report.review[0]));
+        assert!(human.contains("review-1"));
+        let json: serde_json::Value = serde_json::from_str(&summary(&report, true).unwrap()).unwrap();
+        assert_eq!(json["review"][0], report.review[0]);
+        assert_eq!(json["managed_reviews"][0], "review-1");
+    }
 
     #[test]
     fn a_summary_names_the_generated_environment_example() {
