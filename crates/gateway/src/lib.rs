@@ -262,6 +262,7 @@ pub struct GatewayConfig {
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
+    pub worker_plugin: Option<stock_plugins::WorkerPlugin>,
     pub optimization_plugin: Option<OptimizationPlugin>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -291,6 +292,7 @@ impl GatewayConfig {
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
             teams_plugin: None,
+            worker_plugin: None,
             optimization_plugin: None,
             messaging_audio: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -638,6 +640,7 @@ impl Gateway {
             library,
             provider,
             optimization_plugin: config.optimization_plugin,
+            worker_plugin: config.worker_plugin,
             token: config.token,
             address,
             listen: bound,
@@ -865,6 +868,7 @@ pub use mercury_engine::prompt_cache::OptimizationPlugin;
 
 struct Shared {
     optimization_plugin: Option<OptimizationPlugin>,
+    worker_plugin: Option<stock_plugins::WorkerPlugin>,
     authority_epoch: u64,
     hosted_rooms: bool,
     profile_id: String,
@@ -984,8 +988,12 @@ fn client_scope(
 
 impl Peer {
     fn stock_profile_reader(&self) -> bool {
+        self.legacy_owner(permissions::SocketAuth::Ticket)
+    }
+
+    fn legacy_owner(&self, auth: permissions::SocketAuth) -> bool {
         !self.canonical && self.provider_admin && !self.scoped() && self.member.is_none()
-            && self.principal.as_ref().is_some_and(|p| p.stock_profile_ticket)
+            && self.principal.as_ref().is_some_and(|p| p.socket_auth == Some(auth))
     }
 
     fn grant(&self) -> Option<&SessionGrant> {
@@ -1939,20 +1947,15 @@ impl Shared {
     }
 
     fn session_info(&self, summary: &SessionSummary, settings: &Settings, config: &Config, view: &View) -> Value {
-        let endpoint = settings.model_endpoint.as_ref().and_then(|endpoint| endpoint.id.as_deref());
-        let group = settings.generation_options.provider_group.as_deref();
-        let provider = match (endpoint, group) {
-            (Some(id), Some(group)) => format!("{id}-{group}"),
-            (Some(id), None) => id.to_owned(),
-            (None, Some(group)) if config.kind == mercury_engine::ProviderKind::CliProxyApi => {
-                format!("cpa-current-{group}")
-            }
-            _ => provider_label(config).to_owned(),
-        };
+        let provider = provider_name(
+            config,
+            settings.model_endpoint.as_ref().and_then(|endpoint| endpoint.id.as_deref()),
+            settings.generation_options.provider_group.as_deref(),
+        );
         let provider_changed = config.cliproxyapi.as_ref()
             .and_then(|options| options.imported.as_ref())
             .and_then(|profile| profile.error.as_deref()) == Some(provider_catalog::PROVIDER_CHANGED);
-        json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
+        let mut info = json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
             "model":config.model,"provider":provider,"provider_kind":config.kind,"profile_id":self.profile_id,"profile_name":self.profile_name,
             "title":summary.title,"source":settings.source,"stored_session_id":summary.id,"hidden":summary.hidden,"archived":summary.archived,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
@@ -1965,7 +1968,15 @@ impl Shared {
             } else if config.api_key.is_empty() && config.base_url.contains("openrouter.ai") {
                 Some("Set MERCURY_API_KEY or OPENROUTER_API_KEY before starting the gateway")
             } else { None }
-        })
+        });
+        // A messaging chat's own route can override the profile's model, so a viewer that
+        // opened the chat reads what its next turn runs instead of the profile default.
+        if let Some(route) = settings.channel_route.as_deref()
+            && let Some(model) = self.messaging.channel_model(self, route)
+        {
+            info["channel_model"] = model;
+        }
+        info
     }
 
     fn snapshot(&self, session: &LiveSession, peer: &Peer, omit: bool) -> Value {
@@ -2074,6 +2085,18 @@ impl Shared {
         self.auth.teams.installed() || !teams::METHODS.contains(&method)
     }
 
+    async fn worker_or_profile_method(
+        self: &Arc<Self>,
+        method: &str,
+        params: &Value,
+        peer: &Peer,
+    ) -> RpcResult {
+        match self.worker_plugin.filter(|p| p.methods.contains(&method)) {
+            Some(plugin) => self.worker_plugin_method(plugin, method, params, peer).await,
+            None => self.profile_method(method, params, peer).await,
+        }
+    }
+
     async fn submit(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let scope = client_scope(Some(peer), params, params["submission_id"].as_str())?;
         self.submit_chat(params, Some(peer), peer.verified_identity.clone(), scope).await
@@ -2150,6 +2173,7 @@ impl Shared {
                     .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
                     .map(str::to_owned)
                     .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
+                    .chain(self.worker_methods(peer).iter().copied().map(str::to_owned))
                     .filter(|method| peer.advertises(method)).filter(|method| self.allows_method(peer, method)).collect();
                 Ok(json!({"implementation":"mercury","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
                     "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
@@ -2589,7 +2613,7 @@ impl Shared {
             "session.account_usage" => self.account_usage(params).await,
             _ => {
                 let Some((adapter, operation)) = self.messaging.stock_method(method) else {
-                    return self.profile_method(method, params, peer).await;
+                    return Box::pin(self.worker_or_profile_method(method, params, peer)).await;
                 };
                 if operation == "list" {
                     let connections = self.messaging.stock_connections(adapter).await.map_err(RpcError::internal)?;
@@ -4712,6 +4736,19 @@ fn reject_options(params: &Value, names: &[&str]) -> std::result::Result<(), Rpc
     Ok(())
 }
 
+/// The provider label a session reports: an endpoint's id with the group it was chosen in,
+/// the profile's provider otherwise.
+fn provider_name(config: &Config, endpoint: Option<&str>, group: Option<&str>) -> String {
+    match (endpoint, group) {
+        (Some(id), Some(group)) => format!("{id}-{group}"),
+        (Some(id), None) => id.to_owned(),
+        (None, Some(group)) if config.kind == mercury_engine::ProviderKind::CliProxyApi => {
+            format!("cpa-current-{group}")
+        }
+        _ => provider_label(config).to_owned(),
+    }
+}
+
 fn provider_label(config: &Config) -> &'static str {
     if config.kind == mercury_engine::ProviderKind::CliProxyApi {
         return config.kind.as_str();
@@ -5254,7 +5291,8 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
     let stop = shared.shutdown.child_token();
     let mut principal = ticket.and_then(auth::Ticket::principal)
         .unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "legacy".into()));
-    principal.stock_profile_ticket = ticket.is_some();
+    // The upgrade accepts a ticketless connection only after local token validation.
+    principal.socket_auth = Some(ticket.map_or(permissions::SocketAuth::DirectLocalToken, |_| permissions::SocketAuth::Ticket));
     let peer = Peer {
         id: new_id(),
         events: Arc::default(),

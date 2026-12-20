@@ -1989,7 +1989,27 @@ async fn ticket_auth_is_single_use_and_boundaries_fail_closed() {
     // Stock clients read -32601 as "this gateway lacks the method", on either connection.
     let mut legacy = Client::legacy(&gateway).await;
     assert_eq!(legacy.call("python.exec", json!({})).await["error"]["code"], -32601);
-    let refused = legacy.call("profiles.list", json!({})).await;
+    // The mobile client opens its agent before it has a session handle.
+    for params in [
+        json!({"include_sessions":true}),
+        json!({"profile":"default","include_sessions":true}),
+    ] {
+        let listed = legacy.ok("profiles.list", params).await;
+        assert_eq!(listed["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["profiles"][0]["name"], "default");
+    }
+    let caps = legacy.ok("groups.capabilities", json!({})).await;
+    assert_eq!(caps["methods"], json!([]));
+    assert_eq!(caps["driver"], false);
+    for method in ["profiles.list", "groups.capabilities"] {
+        let reply = legacy.call(method, json!({"profile":"another"})).await;
+        assert_eq!(reply["error"]["data"]["reason"], "unsupported_profile");
+    }
+    for method in ["groups.list_all", "groups.create", "profiles.create", "projects.tree"] {
+        let reply = legacy.call(method, json!({"name":"blocked"})).await;
+        assert!(reply.get("error").is_some(), "{method}: {reply}");
+    }
+    let refused = legacy.call("profiles.describe", json!({})).await;
     assert_eq!(refused["error"]["code"], 4001);
     assert_eq!(refused["error"]["data"]["reason"], "unsupported_control");
     legacy.socket.close(None).await.unwrap();
@@ -1997,6 +2017,41 @@ async fn ticket_auth_is_single_use_and_boundaries_fail_closed() {
     let mut unsafe_config = GatewayConfig::new(root.path(), provider.config());
     unsafe_config.bind = "0.0.0.0:0".parse().unwrap();
     assert!(Gateway::start(unsafe_config).await.is_err());
+}
+
+#[tokio::test]
+async fn mobile_chat_commands_are_limited_to_the_attached_profile_owner() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut owner = Client::legacy(&gateway).await;
+    let session = owner.ok("session.create", json!({"title":"Mobile commands"})).await;
+    let sid = session["session_id"].as_str().unwrap();
+    let mut completion = owner.ok("complete.slash", json!({"session_id":sid,"text":"/"})).await;
+    let items = completion["items"].as_array_mut().unwrap();
+    let mut names: Vec<_> = items.iter().map(|item| item["text"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["/compact", "/compress", "/status"]);
+
+    for name in ["status", "compact"] {
+        let result = owner.ok("command.dispatch", json!({"session_id":sid,"name":name})).await;
+        assert_eq!(result["type"], "exec");
+    }
+    let result = owner.ok("session.compress", json!({"session_id":sid})).await;
+    assert_eq!(result["status"], "noop");
+    for (method, params) in [
+        ("command.dispatch", json!({"session_id":sid,"name":"archive"})),
+        ("session.compress", json!({"session_id":sid,"action":"keep_alive"})),
+        ("session.compress", json!({"session_id":sid,"profile":"another"})),
+    ] {
+        assert!(owner.call(method, params).await.get("error").is_some(), "{method}");
+    }
+    let mut unattached = Client::legacy(&gateway).await;
+    let result = unattached.call("session.compress", json!({"session_id":sid})).await;
+    assert_eq!(result["error"]["data"]["reason"], "not_attached");
+    unattached.socket.close(None).await.unwrap();
+    owner.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]
