@@ -286,6 +286,7 @@
   ["Bot token", "机器人令牌", "機器人權杖"],
   ["Bots", "机器人", "機器人"],
   ["Branch the latest message into a new chat", "从最新消息分支出新聊天", "從最新訊息建立聊天分支"],
+  ["Preview keeping the first N turns", "预览保留前 N 轮", "預覽保留前 N 輪"],
   ["Browser", "浏览器", "瀏覽器"],
   ["Browser profile and private network access", "浏览器配置和私有网络访问", "瀏覽器設定檔和私人網路存取"],
   ["Browser sign-in is waiting. Open Remote to approve it.", "浏览器登录正在等待审批。请打开“远程”进行批准。", "瀏覽器登入正在等待核准。請開啟「遠端」進行核准。"],

@@ -27,6 +27,7 @@ const EDITOR_ID: &str = "mercury-terminal-surface";
 #[derive(Clone)]
 pub enum Action {
     New,
+    Recover(u64),
     AttachExisting(String),
     AddToChat(String),
     Select(u64),
@@ -95,6 +96,9 @@ fn tab_label(name: &str) -> &str {
 }
 
 impl Tab {
+    fn expired(&self) -> bool {
+        self.commands.is_none() && self.notice.as_deref() == Some(tr("Terminal exited or expired"))
+    }
     fn refresh(&mut self) {
         let (r, c) = self.parser.screen().cursor_position();
         let mut contents = self.parser.screen().contents();
@@ -454,9 +458,45 @@ impl TerminalPane {
         Task::none()
     }
 
+    fn display_action(&mut self, action: text_editor::Action) -> Task<Action> {
+        match action {
+            text_editor::Action::Edit(text_editor::Edit::Paste(data)) => {
+                // IME commits use editor pastes; clipboard input uses Action::Pasted.
+                return self.update(Action::Input(data.as_bytes().to_vec()));
+            }
+            text_editor::Action::Scroll { lines } => {
+                if let Some(tab) = self.current_mut() {
+                    let offset = tab
+                        .parser
+                        .screen()
+                        .scrollback()
+                        .saturating_add_signed(-(lines as isize));
+                    tab.parser.screen_mut().set_scrollback(offset);
+                    tab.refresh();
+                }
+            }
+            action => {
+                if let Some(tab) = self.current_mut() {
+                    if !matches!(action, text_editor::Action::Edit(_)) {
+                        let selected = tab.editor.cursor().selection.is_some();
+                        tab.editor.perform(action);
+                        if selected && tab.editor.cursor().selection.is_none() { tab.refresh(); }
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
     pub fn update(&mut self, action: Action) -> Task<Action> {
         match action {
             Action::New => return self.new_shell(None),
+            Action::Recover(id) => {
+                if self.current == Some(id) && self.tabs.get(&id).is_some_and(Tab::expired) {
+                    self.forget(id);
+                    return self.new_shell(None);
+                }
+            }
             Action::AttachExisting(terminal_id) => return self.attach_existing(terminal_id),
             Action::Select(id) if self.tabs.contains_key(&id) => {
                 self.current = Some(id);
@@ -512,30 +552,7 @@ impl TerminalPane {
                 }
             }
             Action::AddToChat(_) => {}
-            Action::Display(text_editor::Action::Edit(text_editor::Edit::Paste(data))) => {
-                // IME commits use editor pastes; clipboard input uses Action::Pasted.
-                return self.update(Action::Input(data.as_bytes().to_vec()));
-            }
-            Action::Display(text_editor::Action::Scroll { lines }) => {
-                if let Some(tab) = self.current_mut() {
-                    let offset = tab
-                        .parser
-                        .screen()
-                        .scrollback()
-                        .saturating_add_signed(-(lines as isize));
-                    tab.parser.screen_mut().set_scrollback(offset);
-                    tab.refresh();
-                }
-            }
-            Action::Display(action) => {
-                if let Some(tab) = self.current_mut() {
-                    if !matches!(action, text_editor::Action::Edit(_)) {
-                        let selected = tab.editor.cursor().selection.is_some();
-                        tab.editor.perform(action);
-                        if selected && tab.editor.cursor().selection.is_none() { tab.refresh(); }
-                    }
-                }
-            }
+            Action::Display(action) => return self.display_action(action),
             Action::Input(bytes) => {
                 if bytes.len() > 1_048_576 {
                     self.error = Some(tr("Terminal input exceeds 1 MiB").into());
@@ -663,6 +680,9 @@ impl TerminalPane {
             );
             if let Some(end) = &tab.notice {
                 body = body.push(text(end).size(11));
+                if tab.expired() && let Some(id) = self.current {
+                    body = body.push(button(tr("New terminal")).on_press(Action::Recover(id)));
+                }
             }
         } else {
             body = body.push(container(button(tr("New terminal")).on_press(Action::New)).center(Fill));
@@ -749,6 +769,9 @@ fn navigation_key(key: Named, modifiers: iced::keyboard::Modifiers, application_
     };
     Some(sequence.into_bytes())
 }
+
+#[cfg(test)]
+mod branch_tests;
 
 #[cfg(test)]
 mod tests {
