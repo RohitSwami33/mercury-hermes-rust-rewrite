@@ -69,6 +69,14 @@ In an eligible native Reliquary chat, ask the assistant to remember something an
 
 The [backend parity plan](../BACKEND_PARITY_PLAN.md) gives contributors the implementation order and acceptance checks for Mercury’s gateway, runtime, and clients.
 
+## Local video previews
+
+Build Desktop with `cargo build --locked -p mercury-desktop --features video-frames`. For the desktop launcher use the same feature on `mercury-cliproxyapi-launcher`. Install FFmpeg on PATH. Both builds leave video support off by default.
+
+In a local chat, select a model whose current catalog entry confirms image input. Attach or drop an MP4 up to 4 MiB. The [optional video plugin](../crates/plugins/video/src/lib.rs) samples up to six frames about two seconds apart from the first twelve seconds. It builds one JPEG in chronological order from left to right, then top to bottom. Short clips can yield one frame. The preview omits audio, later footage and motion between samples. Some MP4 codecs and large frames are unsupported. Decoding has a ten-second timeout.
+
+Review the image and selected model before sending. [Desktop](../crates/desktop/src/attachments/video.rs) adds the JPEG to the draft under the normal file and message limits. Preparation sends no request. The source video stays local. Sending uses the normal image route, including eligible Responses models and the configured provider policy. A model or draft change during sampling discards the result.
+
 ## Team gateways
 
 Desktop can connect to multiple gateways. Each gateway accepts its enrolled owner's OAuth login. The stock Teams plugin adds member enrollment and role-based access over General, project, Bot and Group chats. An owner must enable member admission. Grants apply to specific scopes. Host shell access and unrestricted tool execution stay outside ordinary member access. Teams works with memory disabled and can also use governed Reliquary RELs. [Gateway setup](../crates/gateway/README.md#teams-member-profiles) · [Teams and governance spec](../docs/teams-governance-spec-2026-12-02.md)

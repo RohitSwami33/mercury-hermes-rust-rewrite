@@ -5606,6 +5606,7 @@ dependencies = [
  "mercury-library",
  "mercury-reliquary-plugin",
  "mercury-telegram",
+ "mercury-video-plugin",
  "mundy",
  "mutants",
  "objc2 0.6.5",
@@ -5984,6 +5985,17 @@ version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mercury-video-plugin"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "image",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
