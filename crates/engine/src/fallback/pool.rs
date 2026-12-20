@@ -180,6 +180,7 @@ impl Chain {
                 .collect();
             return Some(
                 provider
+                    .with_fallback_pdf(model.supports_pdf)
                     .with_pool_member(member)
                     .protect_fallback(protected),
             );

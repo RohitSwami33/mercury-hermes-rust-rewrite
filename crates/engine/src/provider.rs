@@ -1137,6 +1137,7 @@ enum FailureKind {
     Transient,
     Rejection,
     ModelNotFound,
+    UnsupportedInput,
     Overflow,
     /// Compact this request without lowering the learned token window.
     BodyTooLarge,
@@ -1173,12 +1174,17 @@ impl std::fmt::Display for ProviderFailure {
 }
 impl std::error::Error for ProviderFailure {}
 
+pub(crate) fn messages_have_pdf(messages: &[Value]) -> bool {
+    messages.iter().any(|message| message["tool_media"]["parts"].as_array().is_some_and(|parts|
+        parts.iter().any(|part| part["mime"] == "application/pdf")))
+}
+
 pub(crate) fn can_fallback(error: &anyhow::Error) -> bool {
     // A catalog failure is a discovery result, not a failed inference attempt. Its 401 maps to
     // a provider failure for display, but switching inference models cannot fix discovery.
     error.downcast_ref::<crate::models::CatalogFailure>().is_none()
         && error.downcast_ref::<ProviderFailure>().is_some_and(|failure| !failure.committed &&
-            matches!(failure.kind, FailureKind::Authentication | FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient | FailureKind::ModelNotFound))
+            matches!(failure.kind, FailureKind::Authentication | FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient | FailureKind::ModelNotFound | FailureKind::UnsupportedInput))
 }
 
 pub(crate) fn retry_until(error: &anyhow::Error) -> Option<Instant> {
@@ -1656,6 +1662,7 @@ pub(crate) struct Provider {
     unresolved: Option<Config>,
     cliproxyapi_route: crate::models::ModelRoute,
     fallback_credentials: Option<Vec<String>>,
+    fallback_lacks_pdf: bool,
     pub(crate) pool_member: Option<crate::fallback::Member>,
 }
 
@@ -1772,6 +1779,7 @@ impl Provider {
             unresolved: None,
             cliproxyapi_route: Default::default(),
             fallback_credentials: None,
+            fallback_lacks_pdf: false,
             pool_member: None,
         })
     }
@@ -1853,6 +1861,11 @@ impl Provider {
             endpoint.as_str(), self.protocol.path(), self.config.model.trim(),
             self.options.provider_group.as_deref().unwrap_or_default(), key.trim(),
         ])
+    }
+
+    pub(crate) fn with_fallback_pdf(mut self, supported: Option<bool>) -> Self {
+        self.fallback_lacks_pdf = supported != Some(true);
+        self
     }
 
     pub(crate) fn with_pool_member(mut self, member: crate::fallback::Member) -> Self {
@@ -2017,6 +2030,12 @@ impl Provider {
         checkpoint_required: bool,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
+        // A tool can add a document after this fallback answered a text-only round.
+        if self.fallback_lacks_pdf && messages_have_pdf(&messages) {
+            return Err(ProviderFailure::new(
+                FailureKind::UnsupportedInput, "Fallback model does not advertise PDF input",
+            ).into());
+        }
         if self.fallback_credentials.is_some() {
             let protected = self.failed_credentials();
             let keys = protected.iter().map(String::as_str).collect::<Vec<_>>();

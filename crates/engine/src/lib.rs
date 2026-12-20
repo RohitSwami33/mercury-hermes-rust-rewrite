@@ -590,6 +590,7 @@ impl Session {
             let required = fallback::RequiredCapabilities {
                 tools,
                 images: history_has_images,
+                pdf: false, // Check the actual replay after compaction and interrupted-call repair.
                 audio: self.sends_clip(skipped..self.history.turns.len()),
                 reasoning: options.requires_reasoning(),
                 structured_output: false,
@@ -1248,6 +1249,7 @@ impl Session {
                     Err(error) if !streamed && provider::can_fallback(&error) => {
                         fallbacks.set_tools(!advertised.is_empty());
                         fallbacks.set_images(messages_have_images(&messages));
+                        fallbacks.set_pdf(provider::messages_have_pdf(&messages));
                         fallbacks.set_audio(fallback::sends_audio(&provider, &messages));
                         tried.insert(provider.route_identity());
                         let protected = provider.failed_credentials();
