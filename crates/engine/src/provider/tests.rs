@@ -1197,6 +1197,103 @@ async fn ordinary_responses_chat_applies_the_output_cap_and_shows_item_only_text
 }
 
 #[test]
+fn reasoning_expiry_precedes_final_text_calls_and_replay() {
+    for kind in ["response.incomplete", "response.done", "response.completed"] {
+        let event = json!({"type":kind, "response":{
+            "status":"incomplete", "incomplete_details":{"reason":"reasoning_deadline_exceeded"},
+            "output":[
+                {"type":"message","content":[{"type":"output_text","text":"not complete"}]},
+                {"type":"function_call","call_id":"late","name":"read_file","arguments":"{}"}
+            ]
+        }});
+        let mut stream = ResponsesStream { keep_items:true, ..Default::default() };
+        let error = stream.accept(&event.to_string(), &mut |_| panic!("expired output")).unwrap_err();
+        assert!(error.to_string().contains("reasoning_deadline_exceeded"));
+        assert!(!can_fallback(&error));
+        assert!(!stream.done && stream.calls.is_empty() && stream.items.is_empty());
+    }
+    let mut stream = ResponsesStream::default();
+    let other = json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}});
+    let error = stream.accept(&other.to_string(), &mut |_| Ok(())).unwrap_err();
+    assert!(error.to_string().contains("max_output_tokens"));
+}
+
+#[test]
+fn reasoning_expiry_in_a_failed_envelope_does_not_release_buffered_calls() {
+    for kind in ["response.done", "response.completed", "response.failed", "response.error", "error"] {
+        let mut stream = ResponsesStream::default();
+        let call = json!({"type":"response.output_item.done","item":{
+            "type":"function_call","call_id":"pending","name":"read_file","arguments":"{}"
+        }});
+        stream.accept(&call.to_string(), &mut |_| Ok(())).unwrap();
+        assert_eq!(stream.calls.len(), 1);
+        let event = json!({"type":kind,"response":{
+            "status":"failed","error":{"code":"reasoning_deadline_exceeded"}
+        }});
+        let error = stream.accept(&event.to_string(), &mut |_| Ok(())).unwrap_err();
+        assert!(!can_fallback(&error));
+        assert!(error.to_string().contains("reasoning deadline expired"));
+        assert!(stream.finish().is_err());
+    }
+}
+
+#[tokio::test]
+async fn reasoning_expiry_before_output_does_not_retry_a_timeout_or_untyped_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::response::IntoResponse;
+    for timeout in [true, false] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let router = Router::new().route("/responses", post(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if timeout {
+                    (axum::http::StatusCode::GATEWAY_TIMEOUT, Json(json!({
+                        "error":{"code":"reasoning_deadline_exceeded","message":"deadline"}
+                    }))).into_response()
+                } else {
+                    sse("event: error\ndata: {\"code\":\"reasoning_deadline_exceeded\"}\n\n").into_response()
+                }
+            }
+        }));
+        let (base, server) = serve(router).await;
+        let mut provider = Provider::new(config(&base)).unwrap();
+        provider.protocol = Protocol::Responses;
+        provider.endpoint = format!("{base}/responses").parse().unwrap();
+        let error = provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap_err();
+        server.abort();
+        assert!(error.to_string().contains("reasoning deadline expired"), "{error}");
+        assert!(!can_fallback(&error));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn persistent_reasoning_expiry_never_restarts_a_turn() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let router = Router::new().route("/responses", post(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async { sse(concat!(
+            r#"data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"pending","name":"read_file","arguments":"{}"}}"#, "\n\n",
+            r#"data: {"type":"response.done","response":{"status":"incomplete","incomplete_details":{"reason":"reasoning_deadline_exceeded"}}}"#, "\n\n",
+        )) }
+    }));
+    let (base, server) = serve(router).await;
+    let mut config = config(&base);
+    config.model = "gpt-6.3-astra".into();
+    let mut provider = Provider::new(config).unwrap();
+    provider.protocol = Protocol::Responses;
+    provider.endpoint = format!("{base}/responses").parse().unwrap();
+    let error = provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap_err();
+    server.abort();
+    assert!(error.to_string().contains("reasoning deadline expired"), "{error}");
+    assert!(!can_fallback(&error));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn a_responses_refusal_is_shown_as_the_answer() {
     let mut stream = ResponsesStream::default();
     let mut shown = String::new();

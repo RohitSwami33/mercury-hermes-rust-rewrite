@@ -7,6 +7,18 @@ use serde_json::{Value, json};
 
 const REASONING_ORDER: &str = "_responses_reasoning_order";
 
+/// A provider may wrap an incomplete response in response.done. Stop before
+/// recording output or releasing calls. Retrying would start another budget.
+pub(super) fn check_deadline(event: &Value) -> anyhow::Result<()> {
+    const EXPIRED: &str = "reasoning_deadline_exceeded";
+    let expired = [&event["response"], event].iter().any(|item| {
+        item["incomplete_details"]["reason"] == EXPIRED
+            || item["error"]["code"] == EXPIRED || item["code"] == EXPIRED
+    });
+    anyhow::ensure!(!expired, "The reasoning deadline expired. Start a new turn to continue ({EXPIRED}).");
+    Ok(())
+}
+
 pub(crate) fn clear_replay(messages: &mut [Value]) {
     for message in messages {
         if let Some(fields) = message.as_object_mut() {
