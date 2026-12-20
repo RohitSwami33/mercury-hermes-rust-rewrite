@@ -438,6 +438,19 @@ mod keyboard_tests {
     }
 
     #[test]
+    fn escape_closes_welcome_above_a_recording_without_cancelling_it() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.voice.recording = true;
+            app.onboarding.open = true;
+            let Event::Keyboard(esc) = press(Key::Named(Named::Escape)) else { unreachable!() };
+            let _ = app.dispatch_keyboard(esc, iced::event::Status::Captured);
+            assert!(!app.onboarding.open);
+            assert!(app.voice.recording);
+        });
+    }
+
+    #[test]
     fn welcome_keys_follow_the_visible_page_and_preserve_the_draft() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Mercury::new();
