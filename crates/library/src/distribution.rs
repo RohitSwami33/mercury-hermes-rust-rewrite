@@ -234,6 +234,17 @@ struct Staged {
     _clone: Option<tempfile::TempDir>,
 }
 
+/// The folder a directory distribution was installed from, spelled so it still resolves after the
+/// operator's working directory changes: the canonical path, without the verbatim prefix Windows
+/// canonicalization adds (`\\?\C:\...`) - it names the same folder and reads better in a manifest.
+fn durable(root: &Path) -> String {
+    let text = root.to_string_lossy().into_owned();
+    match text.strip_prefix(r"\\?\") {
+        Some(plain) if !plain.starts_with("UNC\\") => plain.to_owned(),
+        _ => text,
+    }
+}
+
 impl Staged {
     fn resolve(raw: &str) -> Result<Self> {
         let raw = raw.trim();
@@ -243,7 +254,7 @@ impl Staged {
         }
         let root = Path::new(raw).canonicalize().with_context(|| format!("No directory at {raw}"))?;
         ensure!(root.is_dir(), "{raw} is not a directory");
-        Ok(Self { root, provenance: raw.to_owned(), _clone: None })
+        Ok(Self { provenance: durable(&root), root, _clone: None })
     }
 
     fn clone(url: &str) -> Result<Self> {
@@ -828,7 +839,10 @@ fn merge_jobs(shipped: &Path, home: &Path) -> Result<Vec<String>> {
     for mut job in shipped.jobs {
         let id = job.id.trim().to_owned();
         ensure!(!id.is_empty(), "The distribution's cron/jobs.json ships a job with no id");
-        match local.jobs.iter_mut().find(|existing| existing.id == id) {
+        // The trimmed id is what is stored and what is matched: a shipped " sync " is the same job
+        // as "sync" on the next update, not a new paused duplicate beside it.
+        job.id = id.clone();
+        match local.jobs.iter_mut().find(|existing| existing.id.trim() == id) {
             Some(existing) => {
                 job.enabled = existing.enabled;
                 job.state = existing.state.clone();

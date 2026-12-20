@@ -180,6 +180,27 @@ fn a_source_is_a_repository_or_a_directory() {
     assert_eq!(github_url(" git@example.com:acme/bot.git "), "git@example.com:acme/bot.git");
 }
 
+/// Moves the process to a directory for the length of a fixture and puts it back on drop.
+struct CurrentDir(std::path::PathBuf);
+
+impl CurrentDir {
+    fn set(path: &Path) -> Self {
+        let before = std::env::current_dir().unwrap();
+        std::env::set_current_dir(path).unwrap();
+        Self(before)
+    }
+
+    fn again(&mut self, path: &Path) {
+        std::env::set_current_dir(path).unwrap();
+    }
+}
+
+impl Drop for CurrentDir {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
 fn install(library: &Library, root: &Path) -> Report {
     library.install_distribution(&root.to_string_lossy(), None).unwrap()
 }
@@ -477,6 +498,51 @@ fn authored_second(root: &Path) {
         ],
     );
     fs::remove_file(root.join("skills/arxiv/references/guide.md")).unwrap();
+}
+
+#[test]
+fn a_job_id_with_stray_whitespace_is_stored_trimmed() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    write_files(&source, &[("cron/jobs.json", &JOB.replace("\"id\":\"daily\"", "\"id\":\" sync \""))]);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    let ids = |home: &Path| -> Vec<String> {
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(home.join("cron/jobs.json")).unwrap()).unwrap();
+        stored["jobs"].as_array().unwrap().iter().map(|job| job["id"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(ids(&home), vec!["sync".to_owned()], "the shipped id is stored trimmed");
+
+    let report = library.update_distribution("research-agent", false).unwrap();
+    assert_eq!(report.jobs, vec!["sync".to_owned()]);
+    assert_eq!(ids(&home), vec!["sync".to_owned()], "the second merge finds it and adds no duplicate");
+}
+
+#[test]
+fn a_relative_source_updates_from_another_directory() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "research-bot");
+    authored(&source);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    let elsewhere = directory(temporary.path(), "elsewhere");
+    let mut cwd = CurrentDir::set(temporary.path());
+    install(&library, Path::new("./research-bot"));
+    let recorded = library.distribution("research-agent").unwrap().unwrap();
+    assert!(
+        Path::new(&recorded.source).is_absolute() && Path::new(&recorded.source).is_dir(),
+        "a directory source is recorded as a durable path, not the relative spelling: {}",
+        recorded.source
+    );
+
+    cwd.again(&elsewhere);
+    authored_second(&source);
+    let report = library.update_distribution("research-agent", false).unwrap();
+    assert!(report.written.contains(&"SOUL.md".to_owned()), "{:?}", report.written);
+    assert!(report.written.contains(&"skills/arxiv/SKILL.md".to_owned()), "{:?}", report.written);
+    let home = library.profile_path("research-agent").unwrap();
+    assert_eq!(fs::read_to_string(home.join("SOUL.md")).unwrap(), "You research and cite.\n");
 }
 
 #[test]
