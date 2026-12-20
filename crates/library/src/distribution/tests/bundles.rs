@@ -295,3 +295,39 @@ fn editing_a_restored_reference_leaves_the_recovery_backup_unchanged() {
         .find(|entry| entry.file_name().to_string_lossy().starts_with(".recovered-skill-")).unwrap();
     assert_eq!(fs::read_to_string(saved.path().join("backup/tree")).unwrap(), "retired");
 }
+
+#[test]
+fn recovery_requires_the_exact_planned_skill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = directory(tmp.path(), "home");
+    let source = directory(tmp.path(), "source");
+    let file = "skills/arxiv/references/guide.md";
+    write_files(&source, &[(file, "new"), ("config.yaml", "model: demo")]);
+    let steps = plan(&source, &[file.into(), "config.yaml".into()], &mut Report::default()).unwrap();
+    let backup = directory(&home, SWAP);
+    fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+    for target in ["skills/other/references/guide.md", "config.yaml"] {
+        write_files(&backup, &[("target", target), ("tree", "retired")]);
+        let error = recover_skill(&home, &steps).unwrap_err();
+        assert!(error.to_string().contains("does not match the distribution"));
+        assert_eq!(fs::read_to_string(backup.join("tree")).unwrap(), "retired");
+        assert!(!home.join(file).exists());
+        assert!(!home.join("config.yaml").exists());
+    }
+}
+
+#[test]
+fn a_reference_only_approval_advances_the_baseline_without_claiming_local_edits() {
+    let files = |reference: &str, other: &str| Fingerprints::from([
+        ("SKILL.md".into(), "same".into()),
+        ("references/guide.md".into(), reference.into()),
+        ("references/other.md".into(), other.into()),
+    ]);
+    let mut state = ImportedSkill {
+        accepted: files("first", "original"),
+        offered: files("second", "original"),
+        ..Default::default()
+    };
+    state.reconcile("SKILL.md", &files("second", "local"), &files("third", "original"));
+    assert_eq!(state.accepted, files("second", "original"));
+}
