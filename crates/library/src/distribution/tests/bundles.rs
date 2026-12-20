@@ -278,6 +278,15 @@ fn matching_an_unoffered_guide_does_not_accept_other_references() {
 
 #[test]
 fn editing_a_restored_reference_leaves_the_recovery_backup_unchanged() {
+    assert_independent_backup(false);
+}
+
+#[test]
+fn retry_after_linked_rollback_detaches_the_retired_file() {
+    assert_independent_backup(true);
+}
+
+fn assert_independent_backup(already_linked: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let home = directory(tmp.path(), "home");
     let source = directory(tmp.path(), "source");
@@ -287,6 +296,7 @@ fn editing_a_restored_reference_leaves_the_recovery_backup_unchanged() {
     let backup = directory(&home, SWAP);
     write_files(&backup, &[("target", file), ("tree", "retired")]);
     fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+    if already_linked { fs::hard_link(backup.join("tree"), home.join(file)).unwrap(); }
     recover_skill(&home, &steps).unwrap();
     assert_eq!(fs::read_to_string(home.join(file)).unwrap(), "retired");
     assert!(!backup.exists());

@@ -740,15 +740,14 @@ fn recover_skill(home: &Path, steps: &[Step]) -> Result<()> {
     let dest = joined(home, step.rel());
     if !dest.try_exists()? {
         ensure!(if step.is_tree() { old.is_dir() } else { old.is_file() }, "Incomplete skill backup");
-        if step.is_tree() {
-            scan_links(&old, step.rel())?;
-            fs::rename(&old, &dest)?;
-        } else {
-            // The retained backup must not share a writable file with the restored profile.
-            let copy = tempfile::NamedTempFile::new_in(home)?;
-            fs::copy(&old, copy.path())?;
-            copy.persist_noclobber(&dest)?;
-        }
+        if step.is_tree() { scan_links(&old, step.rel())?; }
+        restore_entry(&old, &dest, &slot)?;
+    } else if !step.is_tree() && old.is_file() {
+        // An interrupted older rollback may already have linked the two names.
+        // Detach the backup without touching the live destination.
+        let copy = tempfile::NamedTempFile::new_in(&slot)?;
+        fs::copy(&old, copy.path())?;
+        copy.persist(&old)?;
     }
     // Preserve the previous revision after an interrupted publication for operator review.
     let recovered = tempfile::Builder::new().prefix(".recovered-skill-").tempdir_in(home)?;
@@ -985,6 +984,18 @@ fn publish_entry(from: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
+// A crash after restoring a regular file must leave an independent backup.
+fn restore_entry(old: &Path, dest: &Path, slot: &Path) -> Result<()> {
+    if fs::symlink_metadata(old)?.is_file() {
+        let copy = tempfile::NamedTempFile::new_in(slot)?;
+        fs::copy(old, copy.path())?;
+        copy.persist_noclobber(dest)?;
+    } else {
+        fs::rename(old, dest)?;
+    }
+    Ok(())
+}
+
 /// Put the freshly built folder where the retired one was, then let the retired folder go. A writer
 /// that recreates `dest` in between makes both renames fail; the retired folder is then the only
 /// copy of the profile's tree, so it is kept on disk (`TempDir::keep`) and named in the error with
@@ -996,7 +1007,7 @@ fn swap_in(fresh: &Path, dest: &Path, old: &Path, retired: tempfile::TempDir, be
         Ok(())
     };
     if let Err(error) = publish() {
-        return match publish_entry(old, dest) {
+        return match restore_entry(old, dest, retired.path()) {
             Ok(()) => Err(error).with_context(|| format!("Could not write {}", dest.display())),
             Err(restore) => {
                 let kept = retired.keep();
