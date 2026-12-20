@@ -101,7 +101,7 @@ function addChat(chat, first = false) {
 }
 async function list() {
   const generation = revision;
-  const reloadInbox = offset === 0 && el('inbox').open;
+  if (offset === 0 && el('inbox').open) refreshInbox();
   el('more').disabled = true;
   el('notice').textContent = 'Loading conversations…';
   try {
@@ -110,7 +110,6 @@ async function list() {
     for (const chat of data.sessions) addChat(chat);
     offset += data.sessions.length;
     el('more').hidden = !data.sessions.length || offset >= data.total;
-    if (reloadInbox && el('inbox').open) refreshInbox();
     el('notice').textContent = known.size ? '' : 'No conversations yet.';
   } catch {
     if (generation === revision) el('notice').textContent = 'Could not load conversations. Try Refresh.';

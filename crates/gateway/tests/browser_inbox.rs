@@ -105,7 +105,12 @@ async fn upgrade(
 
 fn routes(state: Fixture) -> Router {
     Router::new()
-        .route("/api/sessions", get(|| async {Json(json!({"sessions":[],"total":0}))}))
+        .route("/api/sessions", get(|State(state):State<Fixture>| async move {
+            if state.lock().unwrap().runs > 0 {
+                return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            }
+            Ok(Json(json!({"sessions":[],"total":0})))
+        }))
         .route("/api/sessions/{id}/messages", get(|Path(id):Path<String>,State(state):State<Fixture>| async move {
             state.lock().unwrap().chats.push(id.clone());
             Json(json!({"session_id":id,"messages":[{"role":"assistant","content":format!("from {id}")}],"pagination":{"has_more":false}}))
@@ -147,7 +152,7 @@ const SECOND: &str = r#"
   el('inbox').open = true;
   await wait('shared read', () => el('inbox-notice').textContent === '0 unread');
   el('refresh').click();
-  await wait('expanded refresh', () => el('results').children.length === 50);
+  await wait('expanded refresh', () => el('results').children.length === 50 && el('notice').textContent.includes('Could not load conversations'));
   el('older-results').click();
   await wait('older', () => el('results').children.length === 51);
   if (el('results').textContent.includes('Unread') || el('results').textContent.split('Daily').length !== 2) throw Error('duplicate or stale result');
