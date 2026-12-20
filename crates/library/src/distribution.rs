@@ -676,7 +676,11 @@ fn collect_carried(existing: &Path, shipped: &Path, rel: &[String], found: &mut 
                 "{} is a skill this profile installed, and the distribution ships files there; move one before updating",
                 child.join("/")
             );
-            if !ship.exists() {
+            if ship.exists() {
+                // Both sides carry a skill here, so the ship's copy replaces this folder - but what
+                // the operator owns below it is still theirs and still has to be carried.
+                collect_carried(&path, &ship, &child, found)?;
+            } else {
                 found.push((path, child));
             }
             continue;

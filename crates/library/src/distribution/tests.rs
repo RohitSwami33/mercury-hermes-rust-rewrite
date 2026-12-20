@@ -537,6 +537,13 @@ fn an_update_keeps_the_installers_own_files_inside_a_skill() {
         ],
     );
     authored_second(&source);
+    // The ship owns the skills root itself, so the folder holding the operator's .env is one of
+    // several it replaces and both sides carry a skill at that path.
+    write_files(&source, &[("skills/SKILL.md", "---
+name: root
+---
+Root skill.
+")]);
 
     let report = library.update_distribution("research-agent", false).unwrap();
     assert_eq!(
