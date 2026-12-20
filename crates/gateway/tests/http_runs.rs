@@ -22,6 +22,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+#[path = "http_runs/public.rs"]
+mod public;
+
 struct Provider {
     address: SocketAddr,
     requests: Arc<AtomicUsize>,
@@ -48,7 +51,17 @@ impl Provider {
                 bodies.lock().unwrap().push(request.clone());
                 let messages = request["messages"].as_array().unwrap();
                 let last = messages.last().unwrap();
-                let body = if last["role"] == "tool" {
+                if last["content"].as_str()==Some("provider refusal fixture"){
+                    return Response::builder().status(400)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({"error":{"message":"fixture refusal"}}).to_string())).unwrap();
+                }
+                let body = if last["role"]=="tool" && last["content"].as_str().is_some_and(|s|s.contains("choice-blue")){
+                    format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"index":0,"delta":{"content":"Blue confirmed."},"finish_reason":"stop"}]}))
+                }else if last["content"].as_str()==Some("ask my choice"){
+                    let call=json!({"index":0,"id":"choose","function":{"name":"clarify","arguments":json!({"question":"Which colour?"}).to_string()}});
+                    format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]}))
+                }else if last["role"] == "tool" {
                     let result: Value =
                         serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
                     assert_eq!(result["exit_code"], 0, "terminal failed: {result}");
@@ -695,6 +708,11 @@ async fn evicted_active_run_replay_returns_its_native_transcript_snapshot() {
     // exact run active while the GET has to fall back to its canonical transcript.
     let recovered = wait_for_open_request(&client, &gateway, &session, admission).await;
     assert_eq!(recovered["snapshot_required"], true);
+    let events = format!("{}/api/sessions/{session}/runs/{admission}/events", gateway.http_url());
+    let (_, snapshot) = public::frame(client.get(events).bearer_auth(gateway.token()), "run.snapshot").await;
+    assert_eq!(snapshot["receipt"], recovered["receipt"]);
+    assert_eq!(snapshot["messages"], recovered["messages"]);
+    assert_eq!(snapshot["pending_controls"], recovered["open_requests"]);
     assert!(
         recovered["messages"].as_array().is_some_and(|messages| {
             messages.iter().any(|message| {

@@ -1,0 +1,53 @@
+use super::*;
+
+pub(super) fn routes() -> Router<Arc<Shared>> {
+    Router::new()
+        .route("/v1/capabilities", get(capabilities))
+        .route("/v1/skills", get(skills))
+        .route("/v1/toolsets", get(toolsets))
+}
+
+async fn capabilities(
+    RunAccess(access): RunAccess,
+    State(shared): State<Arc<Shared>>,
+    q: Result<Query<ProfileQuery>, QueryRejection>,
+) -> Result<Response, Response> {
+    check_profile(&shared, query(q)?.profile.as_deref())?;
+    let jobs = access.provider_admin();
+    let local = jobs && access.audience == auth::Audience::Local;
+    let value = json!({"profile_id":shared.profile_id,"runs":true,"sessions":true,
+        "run_events":true,"resume_header":"Last-Event-ID","run_stop":true,
+        "run_approval":true,"run_clarify":true,"skills":true,"toolsets":true,
+        "jobs":jobs,"job_control_requires_private_ticket":local});
+    Ok(result(Ok(value), StatusCode::OK, &access))
+}
+
+async fn skills(
+    RunAccess(access): RunAccess,
+    State(shared): State<Arc<Shared>>,
+    q: Result<Query<ProfileQuery>, QueryRejection>,
+) -> Result<Response, Response> {
+    check_profile(&shared, query(q)?.profile.as_deref())?;
+    let root = shared.library.root().to_owned();
+    let value = tokio::task::spawn_blocking(move || {
+        mercury_engine::skill_catalog::profile_summaries(&root)
+    })
+    .await
+    .map_err(RpcError::internal)
+    .and_then(|result| result.map_err(RpcError::internal))
+    .map(Value::Array);
+    Ok(result(value, StatusCode::OK, &access))
+}
+
+async fn toolsets(
+    RunAccess(access): RunAccess,
+    State(shared): State<Arc<Shared>>,
+    q: Result<Query<ProfileQuery>, QueryRejection>,
+) -> Result<Response, Response> {
+    check_profile(&shared, query(q)?.profile.as_deref())?;
+    let value = shared
+        .dispatch("toolsets.list", &json!({}), &http_peer(&shared, &access))
+        .await
+        .map(|mut result| result["toolsets"].take());
+    Ok(result(value, StatusCode::OK, &access))
+}
