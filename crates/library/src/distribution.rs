@@ -16,7 +16,7 @@ use mercury_engine::profile_home::IDENTITY_FILE;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -303,14 +303,23 @@ fn github_url(raw: &str) -> String {
 }
 
 /// The profile-relative segments of a declared root, refusing anything that leaves the profile.
+/// Split a managed path into its parts after checking the spelling every host would read: on Unix
+/// `C:\outside` is one ordinary name and on Windows `\outside` is rooted, so a path that leaves the
+/// profile on one host may not be accepted on the other.
 fn parts_of(root: &str) -> Result<Vec<String>> {
-    let path = Path::new(root);
+    ensure!(!root.is_empty(), "A distribution-owned path is required");
+    let drive = root.as_bytes().get(1) == Some(&b':');
+    ensure!(
+        !root.starts_with('/') && !root.starts_with('\\') && !drive,
+        "A distribution-owned path cannot leave the profile: {root}"
+    );
     let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
-            _ => bail!("A distribution-owned path cannot leave the profile: {root}"),
+    for part in root.split(['/', '\\']) {
+        if part.is_empty() {
+            continue;
         }
+        ensure!(part != "." && part != "..", "A distribution-owned path cannot leave the profile: {root}");
+        parts.push(part.to_owned());
     }
     ensure!(!parts.is_empty(), "A distribution-owned path is required");
     Ok(parts)
@@ -437,6 +446,7 @@ fn on_disk(source: &Path, rel: &[String]) -> Result<Option<Vec<String>>> {
             Some(name) => name,
             None if folded.len() == 1 => folded.remove(0),
             None if folded.is_empty() => return Ok(None),
+            // `entries` is sorted by file name, so the names are listed in one order on every host.
             None => bail!(
                 "The distribution ships more than one name for {}: {}; distribution.yaml must name one",
                 part,

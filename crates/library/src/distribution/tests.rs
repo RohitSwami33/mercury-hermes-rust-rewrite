@@ -292,18 +292,24 @@ fn an_install_refuses_a_source_without_a_manifest_and_a_profile_that_already_exi
     assert!(default.contains("Invalid profile name"), "{default}");
 }
 
-/// Point `link` at `target`, so a fixture can ship one. A symlink where the host allows one, else a
-/// Windows directory junction (no privilege needed); `false` when neither is possible, and the
-/// fixture then reports that it could not run instead of passing quietly.
+/// Point `link` at `target`, so a fixture can ship one. A folder gets a directory symlink (a
+/// junction where that is what the host allows without a privilege), a file a file symlink; `false`
+/// when neither is possible, and the fixture then reports that it could not run instead of passing
+/// quietly.
 fn point_at(target: &Path, link: &Path) -> bool {
+    let folder = target.is_dir();
     #[cfg(unix)]
     {
+        let _ = folder;
         std::os::unix::fs::symlink(target, link).is_ok()
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::symlink_file;
-        if symlink_file(target, link).is_ok() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        if !folder {
+            return symlink_file(target, link).is_ok();
+        }
+        if symlink_dir(target, link).is_ok() {
             return true;
         }
         let target = target.to_string_lossy().replace('/', "\\");
@@ -400,7 +406,7 @@ fn a_linked_folder_inside_a_replaced_skill_is_refused() {
     let error = format!("{:#}", library.update_distribution("research-agent", false).unwrap_err());
     assert!(error.contains("skills/arxiv/leak is a link in this profile"), "{error}");
     assert_eq!(fs::read_to_string(home.join("skills/arxiv/SKILL.md")).unwrap(), before, "nothing was written before the refusal");
-    assert!(home.join("skills/arxiv/leak").exists(), "the operator's link is still there");
+    assert!(is_link_path(&home.join("skills/arxiv/leak")).unwrap(), "the operator's link is still there");
     assert_eq!(
         fs::read_to_string(outside.join("leak/SKILL.md")).unwrap(),
         "---\nname: leak\n---\nOutside.\n",
@@ -1114,7 +1120,38 @@ fn a_declared_root_that_names_two_shipped_files_is_refused() {
     let library = Library::open(temporary.path().join("library")).unwrap();
     let error = format!("{:#}", library.install_distribution(&source.to_string_lossy(), None).unwrap_err());
     assert!(error.contains("more than one name for CONFIG.YAML"), "{error}");
-    assert!(error.contains("config.yaml, Config.yaml"), "{error}");
+    assert!(error.contains("Config.yaml, config.yaml"), "{error}");
+    assert!(!library.root().join("profiles").join("agent").exists(), "a refused payload publishes nothing");
+}
+
+#[test]
+fn a_managed_root_in_another_hosts_spelling_is_refused() {
+    for spelling in ["C:\\outside", "C:/outside", "c:", "\\outside", "/outside", "..\\outside", "skills/../../outside", "skills/./demo", "\\\\server\\share"] {
+        let error = format!("{:#}", parts_of(spelling).unwrap_err());
+        assert!(error.contains("cannot leave the profile"), "{spelling}: {error}");
+    }
+    let safe = vec!["skills".to_owned(), "arxiv".to_owned()];
+    assert_eq!(parts_of("skills/arxiv").unwrap(), safe);
+    assert_eq!(parts_of("skills\\arxiv").unwrap(), safe, "a backslash separates on every host");
+    assert_eq!(parts_of("skills//arxiv/").unwrap(), safe);
+    let empty = format!("{:#}", parts_of("").unwrap_err());
+    assert!(empty.contains("A distribution-owned path is required"), "{empty}");
+}
+
+#[test]
+fn a_declared_root_in_a_drive_spelling_is_refused_before_any_write() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    write_files(
+        &source,
+        &[
+            ("distribution.yaml", "name: agent\ndistribution_owned:\n  - \"C:\\\\outside\"\n"),
+            ("SOUL.md", "Run.\n"),
+        ],
+    );
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    let error = format!("{:#}", library.install_distribution(&source.to_string_lossy(), None).unwrap_err());
+    assert!(error.contains("cannot leave the profile"), "{error}");
     assert!(!library.root().join("profiles").join("agent").exists(), "a refused payload publishes nothing");
 }
 
