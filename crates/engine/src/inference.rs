@@ -356,6 +356,11 @@ impl CompletionInference {
         &self.task.identity
     }
 
+    /// Whether the selected configuration supplied its own key before provider resolution.
+    pub fn has_explicit_key(&self) -> bool {
+        !self.primary.api_key.trim().is_empty()
+    }
+
     pub fn classification(&self) -> crate::fallback::RouteClassification {
         self.task.provider.classify()
     }
