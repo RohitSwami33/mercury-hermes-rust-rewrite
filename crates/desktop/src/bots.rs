@@ -48,7 +48,7 @@ impl GroupKey {
 
 /// One `groups.list_all` page.
 #[derive(Default, Deserialize)]
-struct HostPage { #[serde(default)] groups:Vec<RemoteGroup>, #[serde(default)] next_offset:Option<usize>, #[serde(default)] unread_profiles:Vec<String> }
+struct HostPage { groups:Vec<RemoteGroup>, #[serde(default)] next_offset:Option<usize>, #[serde(default)] unread_profiles:Vec<String> }
 
 /// What the roster listing came back as.
 #[derive(Clone, Debug)]
@@ -332,9 +332,19 @@ fn host_listing_unavailable(reason: Option<&str>) -> bool {
     matches!(reason, Some("method_not_found" | "unsupported_method" | "unsupported_control" | "permission_denied"))
 }
 
-/// The next page only when the gateway moved the offset forward.
-fn next_page(next_offset: Option<usize>, offset: usize) -> Option<usize> {
-    next_offset.filter(|next| *next > offset)
+/// Offsets index the combined inventory. If a store drops out mid-read, even
+/// the other profiles' rows can shift and the result cannot confirm removals.
+fn next_page(page: &mut HostPage, offset: usize, unread: &[String]) -> Result<Option<usize>, String> {
+    page.unread_profiles.sort_unstable();
+    page.unread_profiles.dedup();
+    if page.groups.len() > HOST_PAGE
+        || (offset != 0 && (page.groups.is_empty() || page.unread_profiles != unread))
+        || page.groups.iter().any(|row| page.unread_profiles.contains(&row.profile_key()))
+        || page.next_offset.is_some_and(|next| next <= offset || next != offset + page.groups.len())
+    {
+        return Err(tr("The gateway returned an incomplete group list. Refresh to try again.").into());
+    }
+    Ok(page.next_offset)
 }
 
 /// Read the host-wide group inventory, one page at a time, or fall back to the
@@ -343,13 +353,20 @@ async fn list_groups(conn: std::sync::Arc<super::remote::Connection>) -> Result<
     let mut offset = 0;
     let mut rows = Vec::new();
     let mut unread = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for _ in 0..HOST_PAGES {
         match conn.request_reason("groups.list_all", json!({"limit":HOST_PAGE,"offset":offset})).await {
             Ok(value) => {
-                let page = serde_json::from_value::<HostPage>(value).map_err(|_| tr("The gateway returned an invalid group list.").to_owned())?;
+                let mut page = serde_json::from_value::<HostPage>(value).map_err(|_| tr("The gateway returned an invalid group list.").to_owned())?;
+                let next = next_page(&mut page, offset, &unread)?;
+                // A rename can move a previously listed room onto this page and skip another.
+                if page.groups.iter().any(|row| !seen.insert(row.identity())) {
+                    return Err(tr("The gateway group list changed. Refresh to try again.").into());
+                }
                 rows.extend(page.groups);
-                unread.extend(page.unread_profiles);
-                match next_page(page.next_offset, offset) { Some(next) => offset = next, None => break }
+                unread = page.unread_profiles;
+                let Some(next) = next else { return Ok(GroupListing::Host { rows, unread }); };
+                offset = next;
             }
             Err((_, reason)) if host_listing_unavailable(reason.as_deref()) => {
                 let value = conn.request("groups.list", json!({})).await?;
@@ -360,7 +377,7 @@ async fn list_groups(conn: std::sync::Arc<super::remote::Connection>) -> Result<
             Err((error, _)) => return Err(error),
         }
     }
-    Ok(GroupListing::Host { rows, unread })
+    Err(tr("The gateway group list exceeded the page limit. The previous list was kept.").into())
 }
 
 /// Fold a host listing into the per-profile cache. A profile named in `unread`
@@ -890,10 +907,52 @@ mod host_tests {
     }
 
     #[test]
-    fn paging_stops_when_the_gateway_does_not_move_the_offset() {
-        assert_eq!(next_page(Some(200), 0), Some(200));
-        assert_eq!(next_page(Some(0), 0), None, "a repeated offset would loop");
-        assert_eq!(next_page(None, 0), None);
+    fn paging_requires_complete_contiguous_groups_and_stable_profile_coverage() {
+        assert!(serde_json::from_value::<HostPage>(json!({})).is_err());
+        assert_eq!(next_page(&mut HostPage::default(), 0, &[]), Ok(None));
+        assert!(next_page(&mut HostPage::default(), 1, &[]).is_err());
+        let mut page = HostPage {
+            groups: vec![row("g1", "Team", "alpha", "p1")],
+            unread_profiles: vec!["gamma".into(), "beta".into(), "beta".into()],
+            next_offset: Some(1),
+        };
+        assert_eq!(next_page(&mut page, 0, &[]), Ok(Some(1)));
+        let unread = page.unread_profiles.clone();
+        assert_eq!(unread, ["beta", "gamma"]);
+        for next in [0, 1, 3] {
+            page.next_offset = Some(next);
+            assert!(next_page(&mut page, 1, &unread).is_err());
+        }
+        page.next_offset = None;
+        assert_eq!(next_page(&mut page, 1, &unread), Ok(None));
+        assert!(next_page(&mut page, 1, &[]).is_err());
+        page.unread_profiles.clear();
+        assert!(next_page(&mut page, 1, &unread).is_err());
+        page.unread_profiles.push("alpha".into());
+        assert!(next_page(&mut page, 0, &[]).is_err());
+    }
+
+    #[test]
+    fn an_incomplete_group_listing_preserves_the_previous_roster_until_refresh() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let _ = remote_app(&mut app);
+            let key = app.chat.route_key().unwrap();
+            let epoch = app.run_id;
+            let revision = app.bots.remote_revision;
+            let reply = |result| Action::RemoteGroupsLoaded(key.clone(), epoch, revision, result);
+            let rows = vec![row("g1","Team","alpha","p1"), row("g1","Team","beta","p2")];
+            let _ = update_remote(&mut app, reply(Ok(GroupListing::Host { rows, unread: vec![] })));
+            let mut stalled = HostPage { next_offset: Some(1), ..Default::default() };
+            let error = next_page(&mut stalled, 1, &[]).unwrap_err();
+            let _ = update_remote(&mut app, reply(Err(error)));
+            assert!(app.bots.error.is_some());
+            assert_eq!(names(&app.bots.remote_groups), ["Team@alpha(g1)", "Team@beta(g1)"]);
+            let _ = update_remote(&mut app, reply(Ok(GroupListing::Host { rows: vec![], unread: vec!["beta".into()] })));
+            assert_eq!(names(&app.bots.remote_groups), ["Team@beta(g1)"]);
+            let _ = update_remote(&mut app, reply(Ok(GroupListing::Host { rows: vec![], unread: vec![] })));
+            assert!(app.bots.remote_groups.is_empty());
+        });
     }
 
     #[test]
@@ -1098,29 +1157,38 @@ mod host_tests {
         use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
         use std::sync::{Arc, Mutex};
         let calls = Arc::new(Mutex::new(Vec::<String>::new()));
-        let refusal = Arc::new(Mutex::new(true));
+        let scenario = Arc::new(Mutex::new("refuse"));
         let router = Router::new()
             .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket": "fixture"})) }))
             .route("/api/ws", get({
                 let calls = calls.clone();
-                let refusal = refusal.clone();
+                let scenario = scenario.clone();
                 move |ws: WebSocketUpgrade| {
                     let calls = calls.clone();
-                    let refusal = refusal.clone();
+                    let scenario = scenario.clone();
                     async move {
                         ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| {
                             let calls = calls.clone();
-                            let refusal = refusal.clone();
+                            let scenario = scenario.clone();
                             async move {
                                 while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
                                     let request: Value = serde_json::from_str(&text).unwrap();
                                     let method = request["method"].as_str().unwrap_or_default().to_owned();
                                     calls.lock().unwrap().push(method.clone());
                                     let reply = match method.as_str() {
-                                        "groups.list_all" if *refusal.lock().unwrap() => json!({"jsonrpc":"2.0","id":request["id"],
+                                        "groups.list_all" if *scenario.lock().unwrap() == "refuse" => json!({"jsonrpc":"2.0","id":request["id"],
                                             "error":{"code":4403,"message":"refused","data":{"reason":"permission_denied"}}}),
-                                        "groups.list_all" => json!({"jsonrpc":"2.0","id":request["id"],
+                                        "groups.list_all" if *scenario.lock().unwrap() == "broken" => json!({"jsonrpc":"2.0","id":request["id"],
                                             "error":{"code":-32603,"message":"broken","data":{"reason":"internal_error"}}}),
+                                        "groups.list_all" => {
+                                            let offset = request["params"]["offset"].as_u64().unwrap();
+                                            let mode = *scenario.lock().unwrap();
+                                            let owner = if mode == "moved" { 0 } else { offset };
+                                            let next = (offset == 0 || mode == "endless").then_some(offset + 1);
+                                            json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                                "groups":[{"id":"same","name":"Team","profile":format!("profile{owner}"),"profile_id":format!("p{owner}")}],
+                                                "next_offset":next}})
+                                        }
                                         "groups.list" => json!({"jsonrpc":"2.0","id":request["id"],"result":{"groups":[{"id":"g1","name":"Team"}]}}),
                                         _ => json!({"jsonrpc":"2.0","id":request["id"],
                                             "error":{"code":-32601,"message":"missing","data":{"reason":"method_not_found"}}}),
@@ -1143,8 +1211,13 @@ mod host_tests {
             GroupListing::Scoped(rows) => assert_eq!(rows.len(), 1, "a refused host listing keeps the profile list"),
             GroupListing::Host { .. } => panic!("a refused host listing is not host coverage"),
         }
-        *refusal.lock().unwrap() = false;
-        assert!(list_groups(conn.clone()).await.is_err(), "a broken host listing is reported, not replaced");
+        for mode in ["broken", "moved", "endless"] {
+            *scenario.lock().unwrap() = mode;
+            assert!(list_groups(conn.clone()).await.is_err(), "{mode} must not replace cached rooms");
+        }
+        *scenario.lock().unwrap() = "complete";
+        let GroupListing::Host { rows, .. } = list_groups(conn.clone()).await.unwrap() else { panic!("missing host listing") };
+        assert_eq!(names(&rows), ["Team@profile0(same)", "Team@profile1(same)"]);
         assert_eq!(calls.lock().unwrap().iter().filter(|method| *method == "groups.list").count(), 1,
             "the fallback ran once, for the refusal only");
         conn.close();
