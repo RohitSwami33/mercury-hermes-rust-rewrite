@@ -616,7 +616,7 @@ fn payload(source: &Path, home: &Path, manifest: &mut Manifest, preserve_config:
     validate(home, &checked)?;
     recover_skill(home, &steps)?;
     let prepared = prepare_skills(home, &steps, manifest, &mut report)?;
-    steps.retain(|step| !step.is_tree() && !report.kept.contains(&step.rel().join("/")));
+    steps.retain(|step| !names(&step.rel()[0], SKILLS_ROOT));
     // A root entry the installer owns is reported even when no authored root reaches it: the
     // distribution shipped a credential store or user data, and the operator should read that.
     for entry in sorted(source)? {
@@ -632,12 +632,7 @@ fn payload(source: &Path, home: &Path, manifest: &mut Manifest, preserve_config:
         report.jobs = ids;
         Some(file)
     } else { None };
-    for skill in &prepared {
-        if let Some(edit) = &skill.edit {
-            let state = manifest.imported_skills.get_mut(&skill.key).context("Missing import baseline")?;
-            propose_update(home, &skill.key, edit, state, &mut report)?;
-        }
-    }
+    propose_updates(home, &prepared, manifest, &mut report)?;
     for skill in prepared { skill.publish(home)?; }
     if let Some(jobs) = jobs {
         jobs.persist(home.join(CRON_ROOT).join(CRON_STORE)).context("Could not write the merged cron/jobs.json")?;
@@ -691,6 +686,9 @@ const SWAP: &str = ".mercury-skill-swap";
 type LocalTree = std::collections::BTreeMap<PathBuf, String>;
 
 fn local_tree(root: &Path, key: &str) -> Result<LocalTree> {
+    if root.is_file() {
+        return Ok(LocalTree::from([(PathBuf::new(), fingerprint(root)?)]));
+    }
     let mut files = LocalTree::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative) = pending.pop() {
@@ -737,12 +735,12 @@ fn recover_skill(home: &Path, steps: &[Step]) -> Result<()> {
     let old = slot.join("tree");
     ensure!(!is_link_path(&marker)? && !is_link_path(&old)?, "Invalid skill backup");
     let key = fs::read_to_string(marker).context("Skill backup path is occupied")?;
-    let step = steps.iter().find(|s| s.is_tree() && s.rel().join("/") == key)
+    let step = steps.iter().find(|s| names(&s.rel()[0], SKILLS_ROOT) && s.rel().join("/") == key)
         .context("Skill backup does not match the distribution. Review the backup before updating")?;
     let dest = joined(home, step.rel());
     if !dest.try_exists()? {
-        ensure!(old.is_dir(), "Incomplete skill backup");
-        scan_links(&old, step.rel())?;
+        ensure!(if step.is_tree() { old.is_dir() } else { old.is_file() }, "Incomplete skill backup");
+        if step.is_tree() { scan_links(&old, step.rel())?; }
         fs::rename(&old, &dest)?;
     }
     // Preserve the previous revision after an interrupted publication for operator review.
@@ -758,31 +756,36 @@ fn prepare_skills(home: &Path, steps: &[Step], manifest: &mut Manifest, report: 
     let mut prepared = Vec::new();
     let previous = std::mem::take(&mut manifest.skill_files);
     for step in steps {
-        let Step::Tree { src, rel } = step else {
-            if let Step::File { src, rel } = step && names(&rel[0], SKILLS_ROOT) {
-                let key = rel.join("/");
-                manifest.skill_files.insert(key.clone(), fingerprint(src)?);
-                let dest = joined(home, rel);
-                let mut carry = Carry { previous: &previous, incoming: &mut manifest.skill_files, report };
-                if dest.try_exists()? && carry.keep_local(&dest, &key)? {
-                    carry.report.kept.push(key);
-                }
-            }
-            continue;
-        };
+        let rel = step.rel();
+        if !names(&rel[0], SKILLS_ROOT) { continue; }
+        let key = rel.join("/");
         let dest = joined(home, rel);
         let stage = tempfile::Builder::new().prefix(".prepare-skill-").tempdir_in(home)?;
         let fresh = stage.path().join("tree");
+        let before = dest.try_exists()?.then(|| local_tree(&dest, &key)).transpose()?;
+        let src = match step {
+            Step::File { src, .. } => {
+                fs::copy(src, &fresh)?;
+                manifest.skill_files.insert(key.clone(), fingerprint(&fresh)?);
+                let mut carry = Carry { previous: &previous, incoming: &mut manifest.skill_files, report };
+                if before.is_some() && carry.keep_local(&dest, &key)? {
+                    carry.report.kept.push(key);
+                } else {
+                    carry.report.written.push(key.clone());
+                    prepared.push(PreparedSkill { stage, dest, key, edit: None, before });
+                }
+                continue;
+            }
+            Step::Tree { src, .. } => src,
+        };
         fs::create_dir(&fresh)?;
         let start = report.written.len();
         copy_tree(src, &fresh, rel, report)?;
-        let key = rel.join("/");
         for file in &report.written[start..] {
             let staged = fresh.join(&file[key.len()+1..]);
             manifest.skill_files.insert(file.clone(), fingerprint(&staged)?);
         }
         let edit = managed_update(home, &key, &fresh, &previous, manifest, report)?;
-        let before = dest.try_exists()?.then(|| local_tree(&dest, &key)).transpose()?;
         if before.is_some() {
             let mut carry = Carry { previous: &previous, incoming: &mut manifest.skill_files, report };
             carry.collect(&dest, &fresh, rel)?;
@@ -802,7 +805,6 @@ pub struct ImportedSkill {
 // Only a previously imported, matching guide identifies a managed copy. A plugin
 // document, a protected skill or a name alone never grants distribution ownership.
 fn managed_update(home: &Path, key: &str, fresh: &Path, previous: &Fingerprints, manifest: &mut Manifest, report: &mut Report) -> Result<Option<Operation>> {
-    use mercury_engine::managed_skills::ReviewStatus;
     let guide = format!("{key}/{SKILL_FILE}");
     if !previous.contains_key(&guide) { return Ok(None); }
     let name = key.rsplit('/').next().unwrap_or(key);
@@ -816,21 +818,21 @@ fn managed_update(home: &Path, key: &str, fresh: &Path, previous: &Fingerprints,
         .map(|(k, v)| (k.clone(), v.clone())).collect();
     let state = manifest.imported_skills.entry(key.to_owned())
         .or_insert_with(|| ImportedSkill { accepted: subset(previous), ..Default::default() });
-    if let Some(id) = state.pending.take() {
-        match store.review(&id)?.status {
-            ReviewStatus::Pending => {
-                report.managed_reviews.push(id.clone());
-                state.pending = Some(id);
-                return Ok(None);
-            }
-            ReviewStatus::Approved => state.accepted = std::mem::take(&mut state.offered),
-            ReviewStatus::Rejected => {}
-        }
-    }
-    if current.files.get(SKILL_FILE).map(|s| sha256(s.as_bytes())).as_ref() != state.accepted.get(&guide) {
+    if let Some(id) = &state.pending && store.reviews()?.iter().any(|r| &r.id == id) {
+        if !report.managed_reviews.contains(id) { report.managed_reviews.push(id.clone()); }
         return Ok(None);
     }
+    // Settled reviews are pruned. The active revision, including an approval that
+    // raced the last manifest write, tells us whether the offered changes landed.
+    state.pending = None;
     let offered = subset(&manifest.skill_files);
+    let live: Fingerprints = current.files.iter().map(|(path, text)| (format!("{prefix}{path}"), sha256(text.as_bytes()))).collect();
+    for candidate in [&state.offered, &offered] {
+        if candidate.contains_key(&guide) && applied(&live, &state.accepted, candidate) {
+            state.accepted = candidate.clone();
+        }
+    }
+    if live.get(&guide) != state.accepted.get(&guide) { return Ok(None); }
     if offered == state.offered { return Ok(None); }
     state.offered = offered;
     let incoming = &state.offered;
@@ -856,13 +858,23 @@ fn managed_update(home: &Path, key: &str, fresh: &Path, previous: &Fingerprints,
     }))
 }
 
-fn propose_update(home: &Path, key: &str, edit: &Operation, state: &mut ImportedSkill, report: &mut Report) -> Result<()> {
-    let fingerprint = sha256(&serde_json::to_vec(edit)?);
-    let request = sha256(format!("distribution-skill\0{}\0{key}\0{fingerprint}", report.source).as_bytes());
+fn applied(live: &Fingerprints, accepted: &Fingerprints, candidate: &Fingerprints) -> bool {
+    accepted.keys().chain(candidate.keys()).all(|path| {
+        accepted.get(path) == candidate.get(path) || live.get(path) == candidate.get(path)
+    })
+}
+
+fn propose_updates(home: &Path, prepared: &[PreparedSkill], manifest: &mut Manifest, report: &mut Report) -> Result<()> {
+    let edits: Vec<_> = prepared.iter().filter_map(|s| s.edit.clone()).collect();
+    if edits.is_empty() { return Ok(()); }
+    let fingerprint = sha256(&serde_json::to_vec(&edits)?);
+    let request = sha256(format!("distribution-skill\0{}\0{fingerprint}", report.source).as_bytes());
     let source = ProposalSource { origin: ProposalOrigin::ProfileImport, session_id: None };
-    let review = Store::new(home).propose_command_from(&request, &fingerprint, vec![edit.clone()], source)?;
+    let review = Store::new(home).propose_command_from(&request, &fingerprint, edits, source)?;
     if review.status == mercury_engine::managed_skills::ReviewStatus::Pending {
-        state.pending = Some(review.id.clone());
+        for skill in prepared.iter().filter(|s| s.edit.is_some()) {
+            manifest.imported_skills.get_mut(&skill.key).context("Missing import baseline")?.pending = Some(review.id.clone());
+        }
         report.managed_reviews.push(review.id);
     }
     Ok(())

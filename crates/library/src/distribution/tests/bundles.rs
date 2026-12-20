@@ -112,7 +112,7 @@ fn retry_recovers_a_complete_skill_at_each_publish_boundary() {
 
 #[test]
 fn managed_bundle_refresh_requires_a_matching_import_and_an_explicit_decision() {
-    for approve in [false, true] {
+    for (approve, early) in [(false, false), (true, false), (true, true)] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("store");
         let source = directory(tmp.path(), "source");
@@ -151,9 +151,20 @@ fn managed_bundle_refresh_requires_a_matching_import_and_an_explicit_decision() 
         assert_eq!(report.managed_reviews.len(), 1);
         // Retry after the swap and review commit but before the manifest write.
         fs::write(home.join(MANIFEST_FILE), &old).unwrap();
+        if early {
+            let review = store.review(&report.managed_reviews[0]).unwrap();
+            store.resolve(&review.id, &review.revision, true).unwrap();
+        }
         drop(library);
         let library = Library::open(&root).unwrap();
         let retry = library.update_distribution("research-agent", false).unwrap();
+        if early {
+            assert!(retry.managed_reviews.is_empty());
+            write_files(&source, &[("skills/arxiv/SKILL.md", &format!("{next} again"))]);
+            let later = library.update_distribution("research-agent", false).unwrap();
+            assert_eq!(later.managed_reviews.len(), 1);
+            continue;
+        }
         assert_eq!(retry.managed_reviews, report.managed_reviews);
         let store = Store::new(&home);
         assert_eq!(store.reviews().unwrap().len(), 1);
@@ -207,7 +218,8 @@ fn a_declared_reference_keeps_a_local_file_even_without_an_old_fingerprint() {
 
 #[test]
 fn a_late_edit_or_addition_restores_the_retired_copy() {
-    for file in ["skills/arxiv/references/guide.md", "skills/arxiv/references/mine.md"] {
+    for (file, direct) in [("skills/arxiv/references/guide.md", false), ("skills/arxiv/references/mine.md", false),
+        ("skills/arxiv/references/guide.md", true), ("skills/arxiv/references/mine.md", true)] {
         let tmp = tempfile::tempdir().unwrap();
         let source = directory(tmp.path(), "source");
         authored(&source);
@@ -218,6 +230,10 @@ fn a_late_edit_or_addition_restores_the_retired_copy() {
         let mut manifest = Manifest::read(&home).unwrap().unwrap();
         let mut report = Report::default();
         let steps = plan(&source, &manifest.owned_roots(), &mut report).unwrap();
+        let steps = if direct {
+            write_files(&source, &[(file, "new")]);
+            plan(&source, &[file.to_owned()], &mut report).unwrap()
+        } else { steps };
         let mut skills = prepare_skills(&home, &steps, &mut manifest, &mut report).unwrap();
         write_files(&home, &[(file, "late edit")]);
         assert!(skills.pop().unwrap().publish(&home).is_err());
