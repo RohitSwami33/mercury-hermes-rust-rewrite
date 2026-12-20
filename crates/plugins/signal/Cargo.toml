@@ -1,0 +1,10 @@
+[package]
+name = "mercury-signal-plugin"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+mercury-gateway-core = { path = "../../gateway/core" }
+serde_json = "1"
+uuid = "1"

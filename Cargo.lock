@@ -5736,6 +5736,7 @@ dependencies = [
  "mercury-library",
  "mercury-optimization-plugin",
  "mercury-reliquary-plugin",
+ "mercury-signal-plugin",
  "mercury-slack-plugin",
  "mercury-teams-plugin",
  "mercury-telegram-plugin",
@@ -5878,6 +5879,15 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "mercury-signal-plugin"
+version = "0.4.0"
+dependencies = [
+ "mercury-gateway-core",
+ "serde_json",
  "uuid",
 ]
 
