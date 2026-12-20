@@ -265,3 +265,13 @@ fn direct_file_publish_and_rollback_never_clobber_a_concurrent_file() {
     assert_eq!(fs::read_to_string(dest).unwrap(), "late edit");
     assert_eq!(fs::read_to_string(old).unwrap(), "original");
 }
+
+#[test]
+fn matching_an_unoffered_guide_does_not_accept_other_references() {
+    let files = |guide: &str, reference: &str| Fingerprints::from([
+        ("SKILL.md".into(), guide.into()), ("references/guide.md".into(), reference.into())
+    ]);
+    let mut state = ImportedSkill { accepted: files("A", "1"), ..Default::default() };
+    state.reconcile("SKILL.md", &files("B", "1"), &files("B", "2"));
+    assert_eq!(state.accepted, files("B", "1"));
+}

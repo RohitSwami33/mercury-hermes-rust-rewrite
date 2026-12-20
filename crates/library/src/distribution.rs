@@ -766,6 +766,9 @@ fn prepare_skills(home: &Path, steps: &[Step], manifest: &mut Manifest, report: 
         let src = match step {
             Step::File { src, .. } => {
                 fs::copy(src, &fresh)?;
+                // A regular-file swap needs atomic create-if-absent for both publication
+                // and rollback. Refuse unsupported volumes while the old file is live.
+                fs::hard_link(&fresh, stage.path().join("probe")).context("Skill reference updates need hard-link support")?;
                 manifest.skill_files.insert(key.clone(), fingerprint(&fresh)?);
                 let mut carry = Carry { previous: &previous, incoming: &mut manifest.skill_files, report };
                 if before.is_some() && carry.keep_local(&dest, &key)? {
@@ -827,13 +830,7 @@ fn managed_update(home: &Path, key: &str, fresh: &Path, previous: &Fingerprints,
     state.pending = None;
     let offered = subset(&manifest.skill_files);
     let live: Fingerprints = current.files.iter().map(|(path, text)| (format!("{prefix}{path}"), sha256(text.as_bytes()))).collect();
-    for candidate in [&state.offered, &offered] {
-        let changed_guide = candidate.get(&guide) != state.accepted.get(&guide);
-        if candidate.contains_key(&guide) && candidate.get(&guide) == live.get(&guide)
-            && (changed_guide || applied(&live, &state.accepted, candidate)) {
-            state.accepted = candidate.clone();
-        }
-    }
+    state.reconcile(&guide, &live, &offered);
     if live.get(&guide) != state.accepted.get(&guide) { return Ok(None); }
     if offered == state.offered { return Ok(None); }
     state.offered = offered;
@@ -858,6 +855,24 @@ fn managed_update(home: &Path, key: &str, fresh: &Path, previous: &Fingerprints,
         name: name.to_owned(), action: SkillAction::Edit,
         expected_revision: Some(current.skill.revision), files,
     }))
+}
+
+impl ImportedSkill {
+    fn reconcile(&mut self, guide: &str, live: &Fingerprints, incoming: &Fingerprints) {
+        let Some(hash) = live.get(guide) else { return };
+        if self.offered.get(guide) == Some(hash)
+            && (self.accepted.get(guide) != Some(hash) || applied(live, &self.accepted, &self.offered)) {
+            self.accepted = self.offered.clone();
+        }
+        if incoming.get(guide) == Some(hash) {
+            if applied(live, &self.accepted, incoming) {
+                self.accepted = incoming.clone();
+            } else {
+                // A manually reconciled guide does not settle unseen reference changes.
+                self.accepted.insert(guide.into(), hash.clone());
+            }
+        }
+    }
 }
 
 fn applied(live: &Fingerprints, accepted: &Fingerprints, candidate: &Fingerprints) -> bool {
