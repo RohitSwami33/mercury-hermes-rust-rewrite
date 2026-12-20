@@ -1,0 +1,1018 @@
+//! Agent distributions: one profile's authored content shipped as a repository.
+//!
+//! A directory is a distribution when its root holds `distribution.yaml`. Installing copies the
+//! distribution-owned paths into a new profile, and updating refreshes them in place. The
+//! installer's own data is never written from a distribution: sessions, memories, logs,
+//! workspaces and every credential store stay as that profile has them, a configuration the
+//! operator has tuned is kept unless they ask for the author's copy, and a replaced skill folder
+//! keeps the credential stores the operator put inside it. A protected name is compared without
+//! regard to case, because a case-insensitive filesystem cannot tell two spellings apart, and the
+//! profile's identity is the installer's own file, never the distribution's.
+
+use crate::Library;
+use anyhow::{Context, Result, bail, ensure};
+use mercury_engine::cron::Job;
+use mercury_engine::profile_home::IDENTITY_FILE;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+/// The manifest that marks a directory as a distribution and describes what it ships.
+pub const MANIFEST_FILE: &str = "distribution.yaml";
+/// The authored roots a distribution owns when its manifest names none.
+pub const DEFAULT_OWNED: [&str; 7] = ["SOUL.md", "config.yaml", "mcp.json", "skills", "cron", "distribution.yaml", ".env.template"];
+/// A shipped environment template lands under this name so it never shadows a real `.env`.
+pub const ENV_TEMPLATE_FILE: &str = ".env.template";
+pub const ENV_EXAMPLE_FILE: &str = ".env.EXAMPLE";
+/// The operator's own settings: distribution-owned, but theirs once they have edited it.
+const CONFIG_FILE: &str = "config.yaml";
+const SKILL_FILE: &str = "SKILL.md";
+const SKILLS_ROOT: &str = "skills";
+const CRON_ROOT: &str = "cron";
+const CRON_STORE: &str = "jobs.json";
+const DEFAULT_VERSION: &str = "0.1.0";
+
+/// Roots the installer owns. A distribution never writes one, at any depth.
+const USER_ROOTS: [&str; 12] = [
+    "memories",
+    "sessions",
+    "logs",
+    "plans",
+    "workspace",
+    "home",
+    "backups",
+    "uploads",
+    "cache",
+    "local",
+    "plugin-data",
+    "state-snapshots",
+];
+/// Files that hold or guard a credential. A distribution never writes one, at any depth.
+const CREDENTIAL_FILES: [&str; 5] = [".env", "auth.json", "accounts-oauth.json", ".mercury-storage-key", ".mercury-storage-key.lock"];
+/// The SQLite databases a profile keeps, and the sidecars SQLite opens beside them: the write-ahead
+/// log, the shared-memory index and the rollback journal. A lookalike such as `mercury.db.notes` is
+/// an ordinary file a distribution may own.
+const DATABASES: [&str; 2] = ["state.db", "mercury.db"];
+const DATABASE_SIDECARS: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
+/// Whether one segment names a credential store, the storage key or a database with its sidecars.
+fn is_protected_file(part: &str) -> bool {
+    if CREDENTIAL_FILES.iter().any(|name| names(part, name)) {
+        return true;
+    }
+    DATABASES.iter().any(|database| {
+        DATABASE_SIDECARS.iter().any(|sidecar| {
+            part.len() == database.len() + sidecar.len()
+                && part.get(..database.len()).is_some_and(|head| head.eq_ignore_ascii_case(database))
+                && part.get(database.len()..).is_some_and(|tail| tail.eq_ignore_ascii_case(sidecar))
+        })
+    })
+}
+
+fn default_version() -> String {
+    DEFAULT_VERSION.to_owned()
+}
+
+/// One environment variable a distribution needs from its installer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvRequirement {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Absent means required, as in the upstream manifest.
+    #[serde(default = "required_by_default")]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+fn required_by_default() -> bool {
+    true
+}
+
+/// `distribution.yaml`: what a distribution ships, and where it was installed from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_version")]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The app version the author built against. Mercury reports it; see the module docs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hermes_requires: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub license: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_requires: Vec<EnvRequirement>,
+    /// The authored roots this distribution owns. Empty means [`DEFAULT_OWNED`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub distribution_owned: Vec<String>,
+    /// Where the profile was installed from, so an update can pull it again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// When this profile last took a copy from `source`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub installed_at: String,
+}
+
+impl Manifest {
+    /// Read a manifest body, refusing the shapes the installer cannot act on.
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut manifest: Self = serde_yaml::from_str(text).context("distribution.yaml is not a valid manifest")?;
+        manifest.name = manifest.name.trim().to_owned();
+        ensure!(!manifest.name.is_empty(), "distribution.yaml names no distribution");
+        for requirement in &mut manifest.env_requires {
+            requirement.name = requirement.name.trim().to_owned();
+            ensure!(!requirement.name.is_empty(), "distribution.yaml has an env_requires entry with no name");
+        }
+        Ok(manifest)
+    }
+
+    /// The manifest a profile holds, or `None` when the profile is not a distribution.
+    pub fn read(home: &Path) -> Result<Option<Self>> {
+        let path = home.join(MANIFEST_FILE);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("Could not read {}", path.display())),
+        };
+        Self::parse(&text).map(Some)
+    }
+
+    /// Write the manifest beside the payload, so an interrupted install or update cannot demote a
+    /// profile to "not a distribution" over a truncated file.
+    fn write(&self, home: &Path) -> Result<()> {
+        use std::io::Write as _;
+        let body = serde_yaml::to_string(self).context("Could not render distribution.yaml")?;
+        let mut file = tempfile::NamedTempFile::new_in(home)?;
+        file.write_all(body.as_bytes())?;
+        file.persist(home.join(MANIFEST_FILE)).context("Could not write distribution.yaml")?;
+        Ok(())
+    }
+
+    /// The roots this distribution owns: what the manifest declares, or the defaults it inherits.
+    pub fn owned_roots(&self) -> Vec<String> {
+        let declared: Vec<String> =
+            self.distribution_owned.iter().map(|path| path.trim().trim_matches('/').to_owned()).filter(|path| !path.is_empty()).collect();
+        if declared.is_empty() {
+            return DEFAULT_OWNED.iter().map(|root| (*root).to_owned()).collect();
+        }
+        declared
+    }
+}
+
+/// What the ownership rules say about one site in a profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ownership {
+    /// Replaced from the distribution on every install and update.
+    Managed,
+    /// Distribution-owned, but the operator's copy is kept once they have one.
+    Overridden,
+    /// The installer's own data or a credential store: never read from a distribution, never written.
+    Preserved,
+}
+
+/// Whether one path segment names a given entry. The ownership rules describe one file, and a
+/// case-insensitive filesystem cannot tell `CONFIG.YAML` from `config.yaml`, so every comparison
+/// folds case on every platform: a protected name stays protected whatever spelling a distribution
+/// ships it under.
+fn names(part: &str, name: &str) -> bool {
+    part.eq_ignore_ascii_case(name)
+}
+
+/// Decide a profile-relative path against the documented ownership rules. `parts` are the path's
+/// segments below the profile root.
+pub fn ownership(parts: &[String]) -> Ownership {
+    let root = |list: &[&str]| parts.first().is_some_and(|first| list.iter().any(|name| names(first, name)));
+    if parts.iter().any(|part| is_protected_file(part)) || root(&USER_ROOTS) {
+        return Ownership::Preserved;
+    }
+    // The installer's own identity: a distribution never replaces the id minted for the profile,
+    // even when its manifest claims the file.
+    if parts.len() == 1 && names(&parts[0], IDENTITY_FILE) {
+        return Ownership::Preserved;
+    }
+    // A distribution owns its cron definitions, not the scheduler's own records beside them.
+    if parts.len() > 1 && names(&parts[0], CRON_ROOT) {
+        return if parts.len() == 2 && names(&parts[1], CRON_STORE) { Ownership::Managed } else { Ownership::Preserved };
+    }
+    // Root-level hidden entries under the skills root are the runtime's bookkeeping.
+    if parts.len() == 2 && names(&parts[0], SKILLS_ROOT) && parts[1].starts_with('.') {
+        return Ownership::Preserved;
+    }
+    if parts.len() == 1 && names(&parts[0], CONFIG_FILE) {
+        return Ownership::Overridden;
+    }
+    Ownership::Managed
+}
+
+/// What an install or update changed. It carries relative paths and job ids only, so a report can
+/// be handed to a client or a log without reviewing the payload for credentials.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub name: String,
+    pub version: String,
+    pub source: String,
+    /// Profile-relative paths written from the distribution.
+    pub written: Vec<String>,
+    /// Profile-relative paths the operator already has and the distribution does not replace.
+    pub kept: Vec<String>,
+    /// Shipped paths the installer never writes: credential stores and user data.
+    pub excluded: Vec<String>,
+    /// Cron job ids this install or update refreshed or added.
+    pub jobs: Vec<String>,
+    /// Whether `.env.EXAMPLE` was generated from the manifest's `env_requires`.
+    pub env_example: bool,
+}
+
+/// A staged distribution: the directory to read from, and where it came from.
+#[derive(Debug)]
+struct Staged {
+    root: PathBuf,
+    provenance: String,
+    /// Owns a clone's temporary checkout for as long as the payload is read from it.
+    _clone: Option<tempfile::TempDir>,
+}
+
+/// The folder a directory distribution was installed from, spelled so it still resolves after the
+/// operator's working directory changes: the canonical path, without the verbatim prefix Windows
+/// canonicalization adds (`\\?\C:\...`) - it names the same folder and reads better in a manifest.
+fn durable(root: &Path) -> String {
+    let text = root.to_string_lossy().into_owned();
+    match text.strip_prefix(r"\\?\") {
+        Some(plain) if !plain.starts_with("UNC\\") => plain.to_owned(),
+        _ => text,
+    }
+}
+
+impl Staged {
+    fn resolve(raw: &str) -> Result<Self> {
+        let raw = raw.trim();
+        ensure!(!raw.is_empty(), "A distribution source is required");
+        if is_git_source(raw) {
+            return Self::clone(raw);
+        }
+        let root = Path::new(raw).canonicalize().with_context(|| format!("No directory at {raw}"))?;
+        ensure!(root.is_dir(), "{raw} is not a directory");
+        Ok(Self { provenance: durable(&root), root, _clone: None })
+    }
+
+    fn clone(url: &str) -> Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("clone");
+        let url = github_url(url);
+        let output = Command::new("git")
+            .args(["clone", "--depth", "1", "--quiet"])
+            .arg(&url)
+            .arg(&root)
+            .output()
+            .context("git is required to install a distribution from a URL")?;
+        ensure!(output.status.success(), "Could not clone {url}: {}", String::from_utf8_lossy(&output.stderr).trim());
+        // A checkout's history is not distribution content.
+        fs::remove_dir_all(root.join(".git")).context("Could not remove the checkout's .git directory")?;
+        Ok(Self { root, provenance: url, _clone: Some(temp) })
+    }
+}
+
+/// Whether a source names a git repository rather than a local directory.
+pub fn is_git_source(raw: &str) -> bool {
+    let raw = raw.trim();
+    [".git", "git@", "ssh://", "git://", "http://", "https://", "file://"].iter().any(|prefix| raw.starts_with(prefix) || (prefix == &".git" && raw.ends_with(prefix)))
+        || github_shorthand(raw)
+}
+
+/// `github.com/owner/repo` is a repository; one with no owner and no repo is not.
+fn github_shorthand(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("github.com/") else { return false };
+    let mut segments = rest.trim_end_matches('/').split('/');
+    match (segments.next(), segments.next(), segments.next()) {
+        (Some(owner), Some(repo), None) => !owner.is_empty() && !repo.is_empty(),
+        _ => false,
+    }
+}
+
+/// A GitHub shorthand clones over HTTPS; every other source is handed to git as written.
+fn github_url(raw: &str) -> String {
+    if raw.starts_with("github.com/") {
+        return format!("https://{}", raw.trim_end_matches('/'));
+    }
+    raw.trim().to_owned()
+}
+
+/// The profile-relative segments of a declared root, refusing anything that leaves the profile.
+/// Split a managed path into its parts after checking the spelling every host would read: on Unix
+/// `C:\outside` is one ordinary name and on Windows `\outside` is rooted, so a path that leaves the
+/// profile on one host may not be accepted on the other.
+fn parts_of(root: &str) -> Result<Vec<String>> {
+    ensure!(!root.is_empty(), "A distribution-owned path is required");
+    let drive = root.as_bytes().get(1) == Some(&b':');
+    ensure!(
+        !root.starts_with('/') && !root.starts_with('\\') && !drive,
+        "A distribution-owned path cannot leave the profile: {root}"
+    );
+    let mut parts = Vec::new();
+    for part in root.split(['/', '\\']) {
+        if part.is_empty() {
+            continue;
+        }
+        ensure!(part != "." && part != "..", "A distribution-owned path cannot leave the profile: {root}");
+        parts.push(part.to_owned());
+    }
+    ensure!(!parts.is_empty(), "A distribution-owned path is required");
+    Ok(parts)
+}
+
+/// One write the payload will make.
+#[derive(Clone)]
+enum Step {
+    /// A shipped file.
+    File { src: PathBuf, rel: Vec<String> },
+    /// A skill folder, replaced as a whole so the files its author retired disappear.
+    Tree { src: PathBuf, rel: Vec<String> },
+}
+
+impl Step {
+    fn rel(&self) -> &[String] {
+        match self {
+            Self::File { rel, .. } | Self::Tree { rel, .. } => rel,
+        }
+    }
+
+    fn is_tree(&self) -> bool {
+        matches!(self, Self::Tree { .. })
+    }
+}
+
+/// Read the owned roots of a distribution and describe every write it would make, before anything
+/// in the profile is touched.
+fn plan(source: &Path, roots: &[String], report: &mut Report) -> Result<Vec<Step>> {
+    let mut steps = Vec::new();
+    for root in roots {
+        let declared = parts_of(root)?;
+        // A manifest may declare `CONFIG.YAML` where the disk holds `config.yaml`; every decision
+        // below reads the shipped spelling, so the ownership rules and the write agree on one name.
+        let Some(rel) = on_disk(source, &declared)? else { continue };
+        if ownership(&rel) == Ownership::Preserved {
+            report.excluded.push(rel.join("/"));
+            continue;
+        }
+        // The manifest is not payload: the installer writes its own, carrying the resolved name,
+        // the source and the install time.
+        if rel.len() == 1 && rel[0] == MANIFEST_FILE {
+            continue;
+        }
+        let path = joined(source, &rel);
+        let metadata = fs::symlink_metadata(&path).with_context(|| format!("Could not read {}", path.display()))?;
+        ensure!(!is_link_path(&path)?, "A profile distribution cannot contain links: {}", rel.join("/"));
+        if metadata.is_dir() {
+            walk(&path, &rel, report, &mut steps)?;
+        } else {
+            steps.push(Step::File { src: path, rel });
+        }
+    }
+    let steps = dedupe(steps);
+    one_cron_store(&steps)?;
+    Ok(steps)
+}
+
+/// One shipped store, or none. `cron/JOBS.JSON` and `cron/jobs.json` are two source entries and one
+/// profile file, so the second would be copied over the merged store: refuse both rather than pick
+/// one.
+fn one_cron_store(steps: &[Step]) -> Result<()> {
+    let stores: Vec<String> = steps.iter().filter(|step| is_cron_store(step.rel())).map(|step| step.rel().join("/")).collect();
+    ensure!(
+        stores.len() <= 1,
+        "The distribution ships more than one cron store; keep one: {}",
+        stores.join(", ")
+    );
+    Ok(())
+}
+
+/// One step per destination. A manifest may name a folder and a file inside it - `cron` beside
+/// `cron/jobs.json` is how an author says "these two, nothing else" - and the folder's own walk
+/// already plans that file, so the second copy would be written after the merge and undo it. The
+/// first mention of a destination wins, and a folder step owns everything below it.
+fn dedupe(steps: Vec<Step>) -> Vec<Step> {
+    let mut kept: Vec<Step> = Vec::with_capacity(steps.len());
+    for step in steps {
+        let rel = step.rel();
+        if kept.iter().any(|existing| existing.rel() == rel || (existing.is_tree() && rel.starts_with(existing.rel()))) {
+            continue;
+        }
+        if step.is_tree() {
+            kept.retain(|existing| !existing.rel().starts_with(rel));
+        }
+        kept.push(step);
+    }
+    kept
+}
+
+/// The path as the distribution spells it. An exact segment wins; otherwise the single shipped
+/// entry that differs only in case stands for it, so a manifest written for a case-insensitive
+/// filesystem means the same file everywhere. Two shipped names for one declared path is refused,
+/// and a declared root the distribution does not ship is skipped.
+fn on_disk(source: &Path, rel: &[String]) -> Result<Option<Vec<String>>> {
+    let mut spelling = Vec::with_capacity(rel.len());
+    let mut dir = source.to_owned();
+    for part in rel {
+        // The leaf check below cannot catch a linked parent, so every selected directory is checked
+        // before it is descended.
+        ensure!(!is_link_path(&dir)?, "A profile distribution cannot contain links: {}", spelling.join("/"));
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => {
+                let mut entries = entries.collect::<std::io::Result<Vec<_>>>().with_context(|| format!("Could not read {}", dir.display()))?;
+                entries.sort_by_key(fs::DirEntry::file_name);
+                entries
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("Could not read {}", dir.display())),
+        };
+        let mut folded = Vec::new();
+        let mut exact = None;
+        for entry in &entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if &name == part {
+                exact = Some(name);
+                break;
+            }
+            if name.to_lowercase() == part.to_lowercase() {
+                folded.push(name);
+            }
+        }
+        let name = match exact {
+            Some(name) => name,
+            None if folded.len() == 1 => folded.remove(0),
+            None if folded.is_empty() => return Ok(None),
+            // `entries` is sorted by file name, so the names are listed in one order on every host.
+            None => bail!(
+                "The distribution ships more than one name for {}: {}; distribution.yaml must name one",
+                part,
+                folded.join(", ")
+            ),
+        };
+        dir.push(&name);
+        spelling.push(name);
+    }
+    ensure!(!spelling.is_empty(), "distribution.yaml names the distribution root as one of its owned paths");
+    Ok(Some(spelling))
+}
+
+/// Walk one shipped directory, collecting its files and skill folders.
+fn walk(dir: &Path, rel: &[String], report: &mut Report, steps: &mut Vec<Step>) -> Result<()> {
+    if rel.first().is_some_and(|root| names(root, SKILLS_ROOT)) && dir.join(SKILL_FILE).is_file() {
+        // The folder is copied as a whole, so `walk` never reaches its children: scan them here,
+        // before anything is written, or a shipped link reads the host into the profile.
+        scan_links(dir, rel)?;
+        steps.push(Step::Tree { src: dir.to_owned(), rel: rel.to_vec() });
+        return Ok(());
+    }
+    for entry in sorted(dir)? {
+        let mut child = rel.to_vec();
+        child.push(entry.file_name().to_string_lossy().into_owned());
+        // `file_type().is_symlink()` only knows the symlink and mount-point reparse tags on Windows;
+        // any other reparse point reads as an ordinary file or folder, so the reparse bit decides
+        // before the metadata is asked whether this entry is a folder to descend into.
+        ensure!(!is_link(&entry)?, "A profile distribution cannot contain links: {}", child.join("/"));
+        let metadata = entry.metadata().with_context(|| format!("Could not read {}", entry.path().display()))?;
+        if ownership(&child) == Ownership::Preserved {
+            report.excluded.push(child.join("/"));
+            continue;
+        }
+        if metadata.is_dir() {
+            walk(&entry.path(), &child, report, steps)?;
+        } else {
+            steps.push(Step::File { src: entry.path(), rel: child });
+        }
+    }
+    Ok(())
+}
+
+/// Whether a path is a link. `symlink_metadata` reads the entry itself rather than what it points
+/// at, so it never follows one, and a missing path is not a link. A Windows reparse point is a link
+/// too: a directory junction reports as a directory, and reading or writing through one reaches
+/// outside the profile.
+/// Windows marks a symlink, and a junction, with the reparse-point attribute; without it a junction
+/// reads as an ordinary folder. Kept out of `cfg(windows)` so the attribute test runs everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_reparse(attributes: u32) -> bool {
+    const REPARSE_POINT: u32 = 0x400;
+    attributes & REPARSE_POINT != 0
+}
+
+fn is_link_path(path: &Path) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("Could not read {}", path.display())),
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if is_reparse(metadata.file_attributes()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_link(entry: &fs::DirEntry) -> Result<bool> {
+    is_link_path(&entry.path())
+}
+
+/// Refuse a link anywhere below a shipped folder. The scan reads each entry's own type, so it
+/// neither follows a link nor descends through one.
+fn scan_links(dir: &Path, rel: &[String]) -> Result<()> {
+    for entry in sorted(dir)? {
+        let mut child = rel.to_vec();
+        child.push(entry.file_name().to_string_lossy().into_owned());
+        ensure!(!is_link(&entry)?, "A profile distribution cannot contain links: {}", child.join("/"));
+        if entry.file_type()?.is_dir() {
+            scan_links(&entry.path(), &child)?;
+        }
+    }
+    Ok(())
+}
+
+fn sorted(dir: &Path) -> Result<Vec<fs::DirEntry>> {
+    let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    Ok(entries)
+}
+
+/// Refuse every write this profile cannot take before the first one lands: a link at a managed
+/// site is the operator's own configuration, and a file never replaces a directory (or the other
+/// way round), so a refused payload leaves the profile exactly as it was.
+fn validate(home: &Path, steps: &[Step]) -> Result<()> {
+    for step in steps {
+        let rel = step.rel();
+        let mut path = home.to_owned();
+        for (index, part) in rel.iter().enumerate() {
+            path.push(part);
+            let last = index + 1 == rel.len();
+            ensure!(!is_link_path(&path)?, "{} is a link in this profile; remove it before installing this distribution", rel.join("/"));
+            if !last {
+                ensure!(
+                    !path.is_file(),
+                    "{} is a file in this profile, and the distribution ships {} below it",
+                    rel[..=index].join("/"),
+                    rel.join("/")
+                );
+            } else if step.is_tree() {
+                ensure!(!path.is_file(), "{} is a file in this profile and the distribution ships a directory", rel.join("/"));
+            } else {
+                ensure!(!path.is_dir(), "{} is a directory in this profile and the distribution ships a file", rel.join("/"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copy one distribution into a profile, reporting what landed where. The manifest is written by
+/// the caller, last.
+fn payload(source: &Path, home: &Path, manifest: &Manifest, preserve_config: bool) -> Result<Report> {
+    let mut report = Report {
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        source: manifest.source.clone(),
+        ..Default::default()
+    };
+    let mut steps = destinations(plan(source, &manifest.owned_roots(), &mut report)?, home)?;
+    // The environment example is written after the payload, so its destination is checked with the
+    // rest: a link or a directory there would otherwise fail half way through the update.
+    let example = vec![ENV_EXAMPLE_FILE.to_owned()];
+    // Only a file already in place, or one the plan itself supplies, keeps the example out of the
+    // plan: a directory or a link there is the operator's to clear, and it is refused below rather
+    // than skipped.
+    let supplied_example = steps.iter().any(|step| step.rel() == [ENV_EXAMPLE_FILE.to_owned()]);
+    let generate_example =
+        !manifest.env_requires.is_empty() && !supplied_example && !home.join(ENV_EXAMPLE_FILE).is_file();
+    let mut checked = steps.clone();
+    if generate_example {
+        checked.push(Step::File { src: PathBuf::new(), rel: example.clone() });
+    }
+    validate(home, &checked)?;
+    preflight_trees(home, &steps)?;
+    // A root entry the installer owns is reported even when no authored root reaches it: the
+    // distribution shipped a credential store or user data, and the operator should read that.
+    for entry in sorted(source)? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if ownership(&[name.clone()]) == Ownership::Preserved {
+            report.excluded.push(name);
+        }
+    }
+    // The cron merge is the one step that can still refuse shipped content, so it runs before any
+    // file is replaced: a refused job leaves the profile whole.
+    let store = steps.iter().position(|step| is_cron_store(step.rel()));
+    if let Some(index) = store {
+        let Step::File { src, .. } = steps.remove(index) else { unreachable!("the cron store is a file") };
+        report.jobs = merge_jobs(&src, home)?;
+    }
+    for step in &steps {
+        write(home, step, preserve_config, &mut report)?;
+    }
+    if generate_example {
+        fs::write(home.join(ENV_EXAMPLE_FILE), env_template(&manifest.env_requires)).context("Could not write .env.EXAMPLE")?;
+        report.env_example = true;
+    }
+    report.written.sort();
+    report.kept.sort();
+    report.excluded.sort();
+    report.excluded.dedup();
+    report.jobs.sort();
+    Ok(report)
+}
+
+fn write(home: &Path, step: &Step, preserve_config: bool, report: &mut Report) -> Result<()> {
+    match step {
+        Step::Tree { src, rel } => replace_tree(src, &joined(home, rel), rel, report)?,
+        Step::File { src, rel } => {
+            let dest = joined(home, rel);
+            let kept_config = preserve_config && dest.exists() && ownership(rel) == Ownership::Overridden;
+            if kept_config {
+                report.kept.push(rel.join("/"));
+                return Ok(());
+            }
+            fs::create_dir_all(dest.parent().context("A profile path has no parent")?)?;
+            fs::copy(src, &dest).with_context(|| format!("Could not write {}", dest.display()))?;
+            report.written.push(rel.join("/"));
+        }
+    }
+    Ok(())
+}
+
+/// Replace one shipped folder with its new content, keeping the installer's own entries inside it.
+/// The new folder is built beside the old one and swapped in with two renames, so a failed copy
+/// leaves the profile's copy whole and retired managed files leave with the old folder.
+fn replace_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) -> Result<()> {
+    let parent = dest.parent().context("A profile path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new().prefix(".replace-").tempdir_in(parent)?;
+    let fresh = staging.path().join("tree");
+    fs::create_dir(&fresh)?;
+    copy_tree(src, &fresh, rel, report)?;
+    let mut kept = Vec::new();
+    if dest.is_dir() {
+        kept = carried_entries(dest, src, rel)?;
+    }
+    for (from, child) in kept {
+        copy_entry(&from, &joined(&fresh, &child[rel.len()..]))?;
+        report.kept.push(child.join("/"));
+    }
+    if !dest.exists() {
+        return fs::rename(&fresh, dest).with_context(|| format!("Could not write {}", dest.display()));
+    }
+    let retired = tempfile::Builder::new().prefix(".retired-").tempdir_in(parent)?;
+    let old = retired.path().join("tree");
+    fs::rename(dest, &old).with_context(|| format!("Could not replace {}", dest.display()))?;
+    swap_in(&fresh, dest, &old, retired)
+}
+
+/// Put the freshly built folder where the retired one was, then let the retired folder go. A writer
+/// that recreates `dest` in between makes both renames fail; the retired folder is then the only
+/// copy of the profile's tree, so it is kept on disk (`TempDir::keep`) and named in the error with
+/// both failures, and whatever the other writer put at `dest` is left alone.
+fn swap_in(fresh: &Path, dest: &Path, old: &Path, retired: tempfile::TempDir) -> Result<()> {
+    if let Err(error) = fs::rename(fresh, dest) {
+        return match fs::rename(old, dest) {
+            Ok(()) => Err(error).with_context(|| format!("Could not write {}", dest.display())),
+            Err(restore) => {
+                let kept = retired.keep();
+                Err(error).with_context(|| {
+                    format!(
+                        "Could not write {} and the folder it replaces could not be moved back ({}); it is kept at {} - recover its contents from there",
+                        dest.display(),
+                        restore,
+                        kept.display()
+                    )
+                })
+            }
+        };
+    }
+    Ok(())
+}
+
+/// What a replacement must carry over: the installer's own data, and a skill folder it installed
+/// inside the one being replaced (`skills/research/mine` when the ship now owns
+/// `skills/research`). A managed file is not collected, so the ones the author retired disappear.
+///
+/// A skill folder the ship also ships files under - but without a `SKILL.md` of its own - is a
+/// collision this cannot resolve, so it is refused rather than carried or dropped.
+fn carried_entries(existing: &Path, shipped: &Path, rel: &[String]) -> Result<Vec<(PathBuf, Vec<String>)>> {
+    let mut found = Vec::new();
+    collect_carried(existing, shipped, rel, &mut found)?;
+    Ok(found)
+}
+
+fn collect_carried(existing: &Path, shipped: &Path, rel: &[String], found: &mut Vec<(PathBuf, Vec<String>)>) -> Result<()> {
+    for entry in sorted(existing)? {
+        let mut child = rel.to_vec();
+        child.push(entry.file_name().to_string_lossy().into_owned());
+        let path = entry.path();
+        let ship = shipped.join(entry.file_name());
+        // A link below a replaced folder would take the copy outside the profile, so it is refused
+        // before anything is read through it - including the skill marker itself, which a linked
+        // directory answers for.
+        ensure!(!is_link(&entry)?, "{} is a link in this profile; move it before updating", child.join("/"));
+        if ownership(&child) == Ownership::Preserved {
+            found.push((path, child));
+            continue;
+        }
+        // The same name is not the same owner: a skill this profile installed stays here even when
+        // the distribution ships files under that folder.
+        if path.join(SKILL_FILE).is_file() {
+            ensure!(
+                !ship.exists() || ship.join(SKILL_FILE).is_file(),
+                "{} is a skill this profile installed, and the distribution ships files there; move one before updating",
+                child.join("/")
+            );
+            if !ship.exists() {
+                // Nothing of the ship's under this name: the folder is carried whole.
+                found.push((path, child));
+                continue;
+            }
+            // Both sides carry the skill: the ship's copy replaces the folder, and what the
+            // installer owns below it is still carried by the one recursion below.
+        }
+        if entry.file_type()?.is_dir() {
+            collect_carried(&path, &ship, &child, found)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a collision the replacement cannot resolve before the first write: a folder that is a
+/// skill here and only files there.
+fn preflight_trees(home: &Path, steps: &[Step]) -> Result<()> {
+    for step in steps {
+        let Step::Tree { src, rel } = step else { continue };
+        let dest = joined(home, rel);
+        if dest.is_dir() {
+            carried_entries(&dest, src, rel)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy one preserved entry, a file or a whole folder, into the folder replacing its old home.
+fn copy_entry(from: &Path, to: &Path) -> Result<()> {
+    ensure!(!is_link_path(from)?, "{} is a link in this profile; move it before updating", from.display());
+    if from.is_dir() {
+        fs::create_dir_all(to)?;
+        for entry in sorted(from)? {
+            copy_entry(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(to.parent().context("A profile path has no parent")?)?;
+    fs::copy(from, to).with_context(|| format!("Could not write {}", to.display()))?;
+    Ok(())
+}
+
+/// Copy a skill folder's contents, leaving the installer's credential stores at any depth alone.
+fn copy_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) -> Result<()> {
+    for entry in sorted(src)? {
+        let mut child = rel.to_vec();
+        child.push(entry.file_name().to_string_lossy().into_owned());
+        if ownership(&child) == Ownership::Preserved {
+            report.excluded.push(child.join("/"));
+            continue;
+        }
+        let path = dest.join(entry.file_name());
+        // `walk` refuses a link below a shipped folder before the first write, and the check is
+        // repeated here because the source can change between the plan and the copy.
+        ensure!(!is_link(&entry)?, "A profile distribution cannot contain links: {}", child.join("/"));
+        if entry.file_type()?.is_dir() {
+            fs::create_dir_all(&path)?;
+            copy_tree(&entry.path(), &path, &child, report)?;
+        } else {
+            fs::copy(entry.path(), &path).with_context(|| format!("Could not write {}", path.display()))?;
+            report.written.push(child.join("/"));
+        }
+    }
+    Ok(())
+}
+
+/// The destination every step writes: the shipped template lands as the example, and a reserved
+/// name under the spelling the profile already holds. Both are decided before [`validate`] runs, so
+/// the path that is checked is the path that is written.
+fn destinations(steps: Vec<Step>, home: &Path) -> Result<Vec<Step>> {
+    let mut planned = Vec::with_capacity(steps.len());
+    for step in steps {
+        let mut rel = step.rel().to_vec();
+        if rel.len() == 1 {
+            if names(&rel[0], ENV_TEMPLATE_FILE) {
+                rel[0] = ENV_EXAMPLE_FILE.to_owned();
+            }
+            if ownership(&rel) == Ownership::Overridden {
+                if let Some(held) = held_name(home, &rel[0])? {
+                    rel[0] = held;
+                }
+            }
+        }
+        // The merge writes this one path, so the check has to read it: a ship that spells the
+        // parent `CRON` still lands in `cron/jobs.json`.
+        if is_cron_store(&rel) {
+            rel = vec![CRON_ROOT.to_owned(), CRON_STORE.to_owned()];
+        }
+        if rel == step.rel() {
+            planned.push(step);
+            continue;
+        }
+        planned.push(match step {
+            Step::File { src, .. } => Step::File { src, rel },
+            Step::Tree { src, .. } => Step::Tree { src, rel },
+        });
+    }
+    Ok(planned)
+}
+
+/// The spelling this profile already holds for a root-level entry, if it holds one. A protected
+/// name is one file: on a case-insensitive filesystem both spellings are the same entry, and on a
+/// case-sensitive one writing the ship's spelling beside the held one would leave two of them.
+fn held_name(dir: &Path, name: &str) -> Result<Option<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("Could not read {}", dir.display())),
+    };
+    let mut folded = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("Could not read {}", dir.display()))?;
+        let held = entry.file_name().to_string_lossy().into_owned();
+        if held == name {
+            return Ok(Some(held));
+        }
+        if held.eq_ignore_ascii_case(name) {
+            folded.push(held);
+        }
+    }
+    Ok(if folded.len() == 1 { folded.pop() } else { None })
+}
+
+/// Whether a step is the profile's cron store: the one file the merge owns.
+fn is_cron_store(rel: &[String]) -> bool {
+    rel.len() == 2 && names(&rel[0], CRON_ROOT) && names(&rel[1], CRON_STORE)
+}
+
+/// One shipped cron store, and the profile's own beside it.
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct JobStore {
+    #[serde(default)]
+    jobs: Vec<Job>,
+}
+
+/// Merge a distribution's cron definitions by job id. Shipped definitions refresh in place and
+/// every job keeps the installer's own run state; a newly shipped job arrives paused, so nothing
+/// starts running behind the operator's back.
+fn merge_jobs(shipped: &Path, home: &Path) -> Result<Vec<String>> {
+    let shipped_bytes = fs::read(shipped).with_context(|| format!("Could not read {}", shipped.display()))?;
+    let shipped: JobStore = serde_json::from_slice(&shipped_bytes).context("The distribution's cron/jobs.json is not valid JSON")?;
+    let store = home.join(CRON_ROOT).join(CRON_STORE);
+    let mut local: JobStore = match fs::read(&store) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("This profile's cron/jobs.json is not valid JSON; fix or remove it and retry")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => JobStore::default(),
+        Err(error) => return Err(error).with_context(|| format!("Could not read {}", store.display())),
+    };
+    let mut ids = Vec::new();
+    for mut job in shipped.jobs {
+        let id = job.id.trim().to_owned();
+        ensure!(!id.is_empty(), "The distribution's cron/jobs.json ships a job with no id");
+        // The trimmed id is what is stored and what is matched: a shipped " sync " is the same job
+        // as "sync" on the next update, not a new paused duplicate beside it.
+        job.id = id.clone();
+        match local.jobs.iter_mut().find(|existing| existing.id.trim() == id) {
+            Some(existing) => {
+                job.enabled = existing.enabled;
+                job.state = existing.state.clone();
+                job.paused_at = existing.paused_at.clone();
+                job.next_run_at = existing.next_run_at.clone();
+                job.last_run_at = existing.last_run_at.clone();
+                job.last_status = existing.last_status.clone();
+                job.last_error = existing.last_error.clone();
+                job.created_at = existing.created_at.clone();
+                *existing = job;
+            }
+            None => {
+                job.enabled = false;
+                job.state = "paused".to_owned();
+                job.paused_at = Some(stamp());
+                job.next_run_at = None;
+                local.jobs.push(job);
+            }
+        }
+        ids.push(id);
+    }
+    fs::create_dir_all(home.join(CRON_ROOT))?;
+    let body = serde_json::to_vec_pretty(&local)?;
+    use std::io::Write as _;
+    let mut file = tempfile::NamedTempFile::new_in(home.join(CRON_ROOT))?;
+    file.write_all(&body)?;
+    file.persist(&store).context("Could not write the merged cron/jobs.json")?;
+    Ok(ids)
+}
+
+/// The `.env.EXAMPLE` body for a manifest that lists its environment.
+fn env_template(requires: &[EnvRequirement]) -> String {
+    let mut lines = vec![
+        "# Environment variables required by this distribution.".to_owned(),
+        "# Copy to `.env` and fill in your own values before running.".to_owned(),
+        String::new(),
+    ];
+    for requirement in requires {
+        if !requirement.description.is_empty() {
+            lines.push(format!("# {}", requirement.description));
+        }
+        let value = requirement.default.as_deref().unwrap_or_default();
+        if requirement.required {
+            lines.push("# (required)".to_owned());
+            lines.push(format!("{}={value}", requirement.name));
+        } else {
+            lines.push("# (optional)".to_owned());
+            lines.push(format!("# {}={value}", requirement.name));
+        }
+        lines.push(String::new());
+    }
+    let mut body = lines.join("\n");
+    body.truncate(body.trim_end_matches('\n').len());
+    body.push('\n');
+    body
+}
+
+fn joined(base: &Path, parts: &[String]) -> PathBuf {
+    parts.iter().fold(base.to_owned(), |path, part| path.join(part))
+}
+
+/// The install/update record's timestamp: one second's precision, always UTC.
+fn stamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+impl Library {
+    /// Install a distribution into a new profile. `name` overrides the manifest's name, so two
+    /// operators can run the same distribution side by side.
+    pub fn install_distribution(&self, source: &str, name: Option<&str>) -> Result<Report> {
+        let staged = Staged::resolve(source)?;
+        let mut manifest = Manifest::read(&staged.root)?.with_context(|| format!("{source} ships no {MANIFEST_FILE}, so it is not a profile distribution"))?;
+        let name = name.map(str::trim).filter(|name| !name.is_empty()).unwrap_or(&manifest.name);
+        ensure!(
+            crate::profiles::valid_name(name),
+            "Invalid profile name: use lowercase letters, digits, hyphens and underscores, starting with a letter or digit, and not \"default\""
+        );
+        let _lock = self.lock_profiles()?;
+        let target = self.profile_path(name)?;
+        ensure!(!target.exists(), "A profile named {name} already exists; update it instead of installing over it");
+        let profiles = self.ensure_profiles_dir()?;
+        // The profile is finished in staging and published with one move, so a payload that fails
+        // to apply leaves no half-made profile behind and the same source can be tried again.
+        let staging = tempfile::Builder::new().prefix(".install-").tempdir_in(&profiles)?;
+        let home = staging.path().join(name);
+        fs::create_dir(&home)?;
+        mercury_engine::profile_home::write_identity(&home)?;
+        manifest.name = name.to_owned();
+        manifest.source = staged.provenance.clone();
+        manifest.installed_at = stamp();
+        let report = payload(&staged.root, &home, &manifest, false)?;
+        manifest.write(&home)?;
+        fs::rename(&home, &target).context("Could not add the installed profile")?;
+        Ok(report)
+    }
+
+    /// Refresh an installed distribution from its recorded source: distribution-owned files are
+    /// replaced, the operator's data is never touched, and `config.yaml` is kept unless
+    /// `force_config` asks for the author's copy.
+    pub fn update_distribution(&self, name: &str, force_config: bool) -> Result<Report> {
+        let _lock = self.lock_profiles()?;
+        let home = self.profile_path(name)?;
+        ensure!(home.is_dir(), "No such profile");
+        let existing = Manifest::read(&home)?.with_context(|| format!("{name} is not a distribution: it has no {MANIFEST_FILE}"))?;
+        ensure!(!existing.source.trim().is_empty(), "{name} records no source; install it again from its repository");
+        let staged = Staged::resolve(&existing.source)?;
+        let mut manifest = Manifest::read(&staged.root)?.with_context(|| format!("{} ships no {MANIFEST_FILE}", existing.source))?;
+        manifest.name = name.to_owned();
+        manifest.source = existing.source;
+        manifest.installed_at = stamp();
+        let report = payload(&staged.root, &home, &manifest, !force_config)?;
+        manifest.write(&home)?;
+        Ok(report)
+    }
+
+    /// The distribution a profile was installed from, when it has a manifest.
+    pub fn distribution(&self, name: &str) -> Result<Option<Manifest>> {
+        Manifest::read(&self.profile_path(name)?)
+    }
+}
+
+#[cfg(test)]
+#[path = "distribution/tests.rs"]
+mod tests;

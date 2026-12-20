@@ -137,7 +137,7 @@
     "crates/gateway/src/methods/plugins_manage.rs#rpc_plugins_manage": 53,
     "crates/gateway/src/native_command_runner.rs#run_native_command": 71,
     "crates/gateway/src/native_commands.rs#parse_loop_command": 34,
-    "crates/gateway/src/owner/cli.rs#serve": 41,
+    "crates/gateway/src/owner/cli.rs#serve": 38,
     "crates/gateway/src/owner/cli/admin.rs#request": 32,
     "crates/gateway/src/owner/cli/chat.rs#follow": 47,
     "crates/gateway/src/owner/cli/chat.rs#parse": 34,
