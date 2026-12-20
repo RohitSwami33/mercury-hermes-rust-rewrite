@@ -42,7 +42,7 @@ fn an_interrupting_send_names_the_running_turn_and_never_queues() {
             app.running = true;
             app.chat.active_admission = Some("turn-one".into());
 
-            let _task = app.update(Message::Submit(Delivery::Interrupt));
+            let task = app.update(Message::Submit(Delivery::Interrupt));
             let pending = app.chat.pending.as_ref().expect("the interrupt is journaled like any send");
             assert_eq!(pending.params["interrupt_admission_id"], json!("turn-one"));
             assert_eq!(pending.params["text"], json!("replace this"));
@@ -54,6 +54,20 @@ fn an_interrupting_send_names_the_running_turn_and_never_queues() {
             assert!(!app.stopping);
             assert_eq!(app.composer.text().trim(), "replace this");
             assert_eq!(app.draft_files.files.len(), 1);
+
+            // The journal keeps the client's copy, without the server-only keys, so the queue flag
+            // is only visible on the wire: a gateway refuses an interrupt that also asks to queue.
+            let mut stream = iced_runtime::task::into_stream(task).unwrap();
+            let sent = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while let Some(action) = stream.next().await {
+                    if let iced_runtime::Action::Output(message) = action
+                        && let Message::Gateway(_, remote::Update::Submitted(_, result)) = &message {
+                        return result.clone();
+                    }
+                }
+                panic!("the interrupt produced no submission response");
+            }).await.unwrap();
+            assert!(sent.is_ok(), "an interrupt is admitted on its own, never as a queued send: {sent:?}");
             conn.close();
             host.shutdown().await.unwrap();
         });

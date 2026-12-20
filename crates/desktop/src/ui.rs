@@ -1132,7 +1132,8 @@ impl Mercury {
                         _ => {}
                     }
                 }
-                if capturing_shortcut || bindings.action_for_key(&press.key, press.physical_key, press.modifiers, true).is_some() { None }
+                let bound = bindings.action_for_key(&press.key, press.physical_key, press.modifiers, true).is_some();
+                if composer_yields_key(capturing_shortcut, bound) { None }
                 else if let Some(message) = composer_enter(&press.key, press.modifiers) { Some(text_editor::Binding::Custom(message)) }
                 else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::SHIFT { Some(text_editor::Binding::Paste) }
                 else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::CTRL { Some(text_editor::Binding::Copy) }
@@ -1616,6 +1617,12 @@ impl<'a> markdown::Viewer<'a, Message> for Reply {
 #[path = "tool_summary_view_tests.rs"]
 mod tool_summary_view_tests;
 
+/// A key the host already owns — one pressed while a shortcut is being captured, or one that has
+/// a binding — never reaches the composer's own Enter, Insert or native binding decision.
+fn composer_yields_key(capturing_shortcut: bool, bound: bool) -> bool {
+    capturing_shortcut || bound
+}
+
 /// What Enter does in the composer: Alt+Enter replaces the running reply with the draft,
 /// Command/Ctrl+Enter queues (Shift resumes the queue), and plain Enter sends. Shift on its
 /// own stays a newline for the editor, and every other key keeps its own binding.
@@ -1634,6 +1641,15 @@ fn composer_enter(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option
     } else {
         Some(Message::Send)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_captured_or_bound_key_never_reaches_the_composer() {
+    assert!(composer_yields_key(true, false), "a shortcut being captured owns every key");
+    assert!(composer_yields_key(false, true), "a bound shortcut is the host's");
+    assert!(composer_yields_key(true, true));
+    assert!(!composer_yields_key(false, false), "an unbound key is the composer's own");
 }
 
 #[cfg(test)]
