@@ -86,6 +86,7 @@ pub struct RouteClassification {
     pub tools: Option<bool>,
     pub reasoning: Option<bool>,
     pub images: Option<bool>,
+    pub pdf: Option<bool>,
     pub audio: Option<bool>,
     pub structured_output: Option<bool>,
     pub context_window: Option<u64>,
@@ -96,6 +97,7 @@ pub struct RouteClassification {
 pub struct RequiredCapabilities {
     pub tools: bool,
     pub images: bool,
+    pub pdf: bool,
     /// The request carries an attached audio clip.
     pub audio: bool,
     pub reasoning: bool,
@@ -104,14 +106,16 @@ pub struct RequiredCapabilities {
 
 impl RequiredCapabilities {
     /// Rejects a cataloged model only when it explicitly advertises `Some(false)` for a
-    /// required capability; uncataloged (`None`) capabilities remain eligible. Audio is the
-    /// exception: a clip only moves to a fallback whose catalog entry lists audio input.
+    /// required capability. Audio and PDF input require a positive catalog entry.
     pub fn check_model(&self, model: &Model) -> Result<(), &'static str> {
         if self.tools && model.supports_tools == Some(false) {
             return Err("model does not advertise tool calling");
         }
         if self.images && model.supports_vision == Some(false) {
             return Err("model does not advertise image input");
+        }
+        if self.pdf && model.supports_pdf != Some(true) {
+            return Err("model does not advertise PDF input");
         }
         if self.audio && model.supports_audio != Some(true) {
             return Err("model does not advertise audio input");
@@ -126,10 +130,11 @@ impl RequiredCapabilities {
     }
 
     /// Checks a fallback against its catalog entry. A route whose catalog does not list the model
-    /// stays eligible, except for a turn that carries a clip: nothing says that model hears it.
+    /// stays eligible for requests without audio or PDF input.
     fn check_route(&self, model: Option<&Model>) -> Result<(), &'static str> {
         match model {
             Some(model) => self.check_model(model),
+            None if self.pdf => Err("model does not advertise PDF input"),
             None if self.audio => Err("model does not advertise audio input"),
             None => Ok(()),
         }
@@ -170,6 +175,7 @@ pub(crate) fn classify_route(provider: &Provider) -> RouteClassification {
         tools: model.as_ref().and_then(|m| m.supports_tools),
         reasoning: model.as_ref().and_then(|m| m.supports_reasoning),
         images: model.as_ref().and_then(|m| m.supports_vision),
+        pdf: model.as_ref().and_then(|m| m.supports_pdf),
         audio: model.as_ref().and_then(|m| m.supports_audio),
         structured_output: model.as_ref().and_then(|m| m.supports_structured_output),
         context_window: model.as_ref().and_then(|m| m.context_length),
@@ -534,6 +540,10 @@ impl Chain {
         self.required.images = images;
     }
 
+    pub(crate) fn set_pdf(&mut self, pdf: bool) {
+        self.required.pdf = pdf;
+    }
+
     pub(crate) fn set_audio(&mut self, audio: bool) {
         self.required.audio = audio;
     }
@@ -666,7 +676,7 @@ impl Chain {
                 continue;
             }
             if seen.insert(identity) {
-                return Some(provider);
+                return Some(provider.with_fallback_pdf(model_meta.and_then(|model| model.supports_pdf)));
             }
         }
         None
@@ -828,6 +838,22 @@ mod route_selection_tests {
     }
 
     #[test]
+    fn pdf_fallback_requires_document_input_independently_of_vision() {
+        let mut chain = Chain::new(Config::default(), GenerationOptions::default(), Vec::new());
+        chain.set_pdf(true);
+        let refused = Err("model does not advertise PDF input");
+        assert_eq!(chain.required.check_route(None), refused);
+        for supports_pdf in [None, Some(false)] {
+            let images = Model { supports_vision: Some(true), supports_pdf, ..Default::default() };
+            assert_eq!(chain.required.check_route(Some(&images)), refused);
+        }
+        let pdf = Model { supports_vision: Some(false), supports_pdf: Some(true), ..Default::default() };
+        assert!(chain.required.check_route(Some(&pdf)).is_ok());
+        chain.set_pdf(false);
+        assert!(chain.required.check_route(None).is_ok());
+    }
+
+    #[test]
     fn provider_routing_policy_validates_merges_and_checks_cost_privacy_and_capabilities() {
         let mut policy = ProviderRoutingPolicy {
             defaults: RoutingRule {
@@ -890,7 +916,7 @@ mod route_selection_tests {
         assert!(RequiredCapabilities { reasoning: true, ..Default::default() }.check_model(&text_only).is_err());
         assert!(RequiredCapabilities { structured_output: true, ..Default::default() }.check_model(&text_only).is_err());
         let uncataloged = Model { id: "custom".into(), ..Default::default() };
-        assert!(RequiredCapabilities { tools: true, images: true, audio: false, reasoning: true, structured_output: true }.check_model(&uncataloged).is_ok());
+        assert!(RequiredCapabilities { tools: true, images: true, pdf: false, audio: false, reasoning: true, structured_output: true }.check_model(&uncataloged).is_ok());
 
         let mut chain = Chain::new(Config::default(), GenerationOptions::default(), Vec::new());
         assert!(chain.required.check_model(&text_only).is_ok());

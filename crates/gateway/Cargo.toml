@@ -13,6 +13,7 @@ harness = false
 
 [features]
 acp = ["dep:mercury-acp-plugin"]
+signal-delivery = ["dep:mercury-signal-plugin"]
 warlock = ["mercury-gateway-core/warlock"]
 default = ["reliquary", "optimization", "kanban-github"]
 kanban-github = ["mercury-kanban-plugin/github-checks"]
@@ -27,6 +28,7 @@ anyhow.workspace = true
 mercury-gateway-core = { path = "core" }
 mercury-discord-plugin = { path = "../plugins/discord" }
 mercury-telegram-plugin = { path = "../plugins/telegram" }
+mercury-signal-plugin = { path = "../plugins/signal", optional = true }
 mercury-slack-plugin = { path = "../plugins/slack" }
 mercury-teams-plugin = { path = "../plugins/teams" }
 mercury-kanban-plugin = { path = "../plugins/kanban" }
