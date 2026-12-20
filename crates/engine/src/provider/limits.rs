@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 /// The limit a refusal reports, in the terms its recovery depends on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Limit {
+enum Limit {
     /// The request body is over a byte cap. Compaction brings it under.
     Bytes,
     /// The request is over a token or context cap. Compaction brings it under.
@@ -133,13 +133,25 @@ pub(crate) fn byte_cap(message: &str) -> bool {
             .any(|word| matches!(word, "request" | "requestsize" | "byte" | "bytes"))
 }
 
+/// Structured size codes carry the same limit information as HTTP 413.
+/// Keep the original status on the failure for diagnostics and retry policy.
+pub(super) fn classify(status: Option<u16>, message: &str, size_code: bool) -> Option<super::FailureKind> {
+    use super::FailureKind;
+    let status = if size_code { Some(413) } else { status };
+    refused(status, message).map(|limit| match limit {
+        Limit::Bytes => FailureKind::BodyTooLarge,
+        Limit::Tokens => FailureKind::Overflow,
+        Limit::Throttle => FailureKind::RateLimit,
+    })
+}
+
 /// The limit a refusal reports, or `None` for a message that names no size and no quota.
 ///
 /// A 413 names a size but not which one: bytes stay a byte cap even beside quota words,
 /// context wording compacts, a timed quota waits, and an unnamed cap compacts. A 400 carrying
 /// the same body wording is the same byte cap, which is why a byte-limited gateway cannot
 /// turn a compactable turn into a permanent rejection.
-pub(super) fn refused(status: Option<u16>, message: &str) -> Option<Limit> {
+fn refused(status: Option<u16>, message: &str) -> Option<Limit> {
     let text = message.to_ascii_lowercase();
     match status {
         Some(413) if found(&TOKEN_CAP, &text) && !names_throttle(&text) => Some(Limit::Tokens),
