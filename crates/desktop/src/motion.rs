@@ -138,6 +138,8 @@ mod tests {
         reveal.sync(Some("menu".into()), start);
         assert!(reveal.animating());
         assert!((reveal.rise() - RISE).abs() < 0.01 && reveal.scrim(0.22) < 0.01);
+        reveal.sync(Some("menu".into()), start + BASE);
+        assert!(reveal.animating(), "the scrim still needs frames after the surface settles");
         reveal.sync(Some("menu".into()), start + SLOW);
         assert!(!reveal.animating());
         assert!(reveal.rise() < 0.01 && (reveal.scrim(0.22) - 0.22).abs() < 0.001);
