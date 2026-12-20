@@ -171,6 +171,7 @@
   ["Apply discovery settings before scanning.", "请先应用发现设置，再开始扫描。", "請先套用探索設定，再開始掃描。"],
   ["Apply group override", "应用组设置", "套用群組設定"],
   ["Apply model and provider changes through this gateway's own controls", "请使用此网关自己的控件更改模型和提供商", "請使用此閘道的控制項變更模型和供應商"],
+  ["Apply provider settings on the gateway to refresh usage.", "请在网关上应用提供商设置以刷新用量。", "請在閘道上套用供應商設定以重新整理用量。"],
   ["Applying chat settings — wait before sending", "正在应用聊天设置，请稍后发送", "正在套用聊天設定，請稍後傳送"],
   ["Applying chat settings…", "正在应用聊天设置…", "正在套用聊天設定…"],
   ["Applying…", "正在应用…", "正在套用…"],
