@@ -269,10 +269,7 @@ impl Staged {
             .context("git is required to install a distribution from a URL")?;
         ensure!(output.status.success(), "Could not clone {url}: {}", String::from_utf8_lossy(&output.stderr).trim());
         // A checkout's history is not distribution content.
-        match fs::remove_dir_all(root.join(".git")) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error).context("Could not remove the checkout's .git directory"),
-            _ => {}
-        }
+        fs::remove_dir_all(root.join(".git")).context("Could not remove the checkout's .git directory")?;
         Ok(Self { root, provenance: url, _clone: Some(temp) })
     }
 }
@@ -491,6 +488,14 @@ fn walk(dir: &Path, rel: &[String], report: &mut Report, steps: &mut Vec<Step>) 
 /// at, so it never follows one, and a missing path is not a link. A Windows reparse point is a link
 /// too: a directory junction reports as a directory, and reading or writing through one reaches
 /// outside the profile.
+/// Windows marks a symlink, and a junction, with the reparse-point attribute; without it a junction
+/// reads as an ordinary folder. Kept out of `cfg(windows)` so the attribute test runs everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_reparse(attributes: u32) -> bool {
+    const REPARSE_POINT: u32 = 0x400;
+    attributes & REPARSE_POINT != 0
+}
+
 fn is_link_path(path: &Path) -> Result<bool> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -503,8 +508,7 @@ fn is_link_path(path: &Path) -> Result<bool> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & REPARSE_POINT != 0 {
+        if is_reparse(metadata.file_attributes()) {
             return Ok(true);
         }
     }

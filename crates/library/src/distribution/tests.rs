@@ -1125,6 +1125,50 @@ fn a_declared_root_that_names_two_shipped_files_is_refused() {
 }
 
 #[test]
+fn a_missing_folder_is_absent_but_one_that_cannot_be_read_is_an_error() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    write_files(&source, &[("skills", "not a folder\n")]);
+
+    // A folder the distribution does not ship is absent, not an error.
+    assert_eq!(on_disk(&source, &["missing".to_owned()]).unwrap(), None);
+    assert_eq!(held_name(&source.join("missing"), "config.yaml").unwrap(), None, "a folder that is not there holds no spelling");
+
+    // A path that exists but cannot be read is an error: it is never taken for an absent one.
+    let error = format!("{:#}", on_disk(&source, &["skills".to_owned(), "arxiv".to_owned()]).unwrap_err());
+    assert!(error.contains("Could not read"), "{error}");
+    let error = format!("{:#}", held_name(&source.join("skills"), "config.yaml").unwrap_err());
+    assert!(error.contains("Could not read"), "{error}");
+}
+
+#[test]
+fn a_cron_store_that_cannot_be_read_is_not_taken_for_an_empty_one() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = directory(temporary.path(), "home");
+    fs::create_dir_all(home.join("cron/jobs.json")).unwrap();
+    let shipped = directory(temporary.path(), "shipped");
+    write_files(&shipped, &[("jobs.json", JOB)]);
+
+    let error = format!("{:#}", merge_jobs(&shipped.join("jobs.json"), &home).unwrap_err());
+    assert!(error.contains("Could not read"), "{error}");
+}
+
+#[test]
+fn a_verbatim_path_loses_its_prefix_except_for_a_unc_share() {
+    assert_eq!(durable(Path::new(r"\\?\C:\work")), r"C:\work");
+    assert_eq!(durable(Path::new(r"\\?\UNC\server\share")), r"\\?\UNC\server\share", "a UNC share keeps its prefix");
+    assert_eq!(durable(Path::new("/work/distribution")), "/work/distribution");
+}
+
+#[test]
+fn an_attribute_with_the_reparse_bit_is_a_link() {
+    assert!(is_reparse(0x400), "the bit alone");
+    assert!(is_reparse(0x400 | 0x20), "the bit beside another attribute");
+    assert!(!is_reparse(0x20), "another attribute is not a link");
+    assert!(!is_reparse(0));
+}
+
+#[test]
 fn a_managed_root_in_another_hosts_spelling_is_refused() {
     for spelling in ["C:\\outside", "C:/outside", "c:", "\\outside", "/outside", "..\\outside", "skills/../../outside", "skills/./demo", "\\\\server\\share"] {
         let error = format!("{:#}", parts_of(spelling).unwrap_err());
