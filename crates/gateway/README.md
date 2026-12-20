@@ -240,7 +240,7 @@ These routes use the same mounted gateway, authentication, admission ledger and 
 
 #### Discovery and scheduled jobs
 
-`GET /v1/capabilities`, `GET /v1/skills` and `GET /v1/toolsets` report the connected profile's capabilities, enabled skill metadata and toolset settings. Workspace-specific skill files stay outside the profile list.
+`GET /v1/capabilities`, `GET /v1/skills` and `GET /v1/toolsets` report the connected profile's capabilities, enabled skill metadata and toolset settings. Capabilities include `approval_mode` and `tool_policy_enforceable` (true only in manual approval mode, when every tool can reach the approval boundary). Workspace-specific skill files stay outside the profile list.
 
 Profile operators can inspect `GET /api/jobs` and `GET /api/jobs/{id}`. A change requires the local owner token and a fresh `X-Mercury-Job-Ticket` from `OwnerConnection::job_ticket()` on the private control socket. A ticket lasts 30 seconds, works once on that profile and cannot open a WebSocket. Use the owner's local API base and refuse redirects.
 
@@ -250,6 +250,20 @@ Profile operators can inspect `GET /api/jobs` and `GET /api/jobs/{id}`. A change
 | `POST /api/jobs/{id}/pause` or `/resume` | Suspend or resume future firings. |
 | `POST /api/jobs/{id}/run` | Fire once. Repeat the same `Idempotency-Key` with a new private ticket to recover that firing. |
 | `DELETE /api/jobs/{id}` | Remove the definition and request cancellation of its active firings. |
+
+#### Python SDK and batch workloads
+
+A thin supported client library and resumable batch runner are available in [`clients/python`](../../clients/python). The client uses standard library HTTP requests to drive public session runs, server-sent events, approvals, cancellation, and tool discovery without embedding the agent runtime.
+
+Install the client package:
+
+```bash
+pip install clients/python
+```
+
+1. Use `MercuryClient` to start runs, stream SSE frames, resolve approvals or clarifications, and cancel turns over `POST /v1/runs`, `GET /v1/runs/{id}/events`, and `POST /v1/runs/{id}/stop`.
+2. Use `BatchRunner` or the `mercury-batch` CLI to process JSONL prompt datasets into ShareGPT-format trajectories (`data/<run_name>/trajectories.jsonl`), with checkpoint resumption (`checkpoint.json`), single-retention deduplication of completed prompts, failure reason capture, and normalized trajectory reproducibility (`--normalize`).
+3. Tool restrictions follow each target profile's settings (such as `agent-settings.json`). Multiple batch workloads targeting different profiles execute concurrently and write their outputs separately.
 
 ### Named MCP servers
 
