@@ -1125,7 +1125,17 @@ pub(super) mod mobile {
                         .map(|id| {
                             let entry = entries.get(id.as_str());
                             let name = id.rsplit('/').next().unwrap_or(id);
+                            let provenance = if id.starts_with("plugin/") {
+                                "external"
+                            } else if mercury_engine::skill_catalog::is_builtin(id) {
+                                "bundled"
+                            } else if entry.is_some() {
+                                "hub"
+                            } else {
+                                "agent"
+                            };
                             json!({"id":id,"name":name,"enabled":!status.disabled.contains(id),
+                        "provenance":provenance,"usage":0,
                         "description":entry.map_or("",|e|e.description.as_str()),
                         "category":entry.map_or("general",|e|e.category.as_str())})
                         })
@@ -1228,6 +1238,8 @@ pub(super) mod mobile {
                 assert!(rows.is_array(), "{path}");
                 if path == "skills" {
                     assert!(rows[0]["enabled"].is_boolean());
+                    assert!(rows.as_array().unwrap().iter().all(|row| row["provenance"].is_string()));
+                    assert_eq!(rows[0]["usage"], 0);
                 }
                 if path == "providers" {
                     assert_eq!(rows[0]["model"], "fixture");

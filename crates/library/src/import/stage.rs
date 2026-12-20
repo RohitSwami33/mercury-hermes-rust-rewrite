@@ -3,7 +3,6 @@
 //! nothing imported is used before the operator accepts it.
 use super::*;
 use mercury_engine::managed_skills::{FileEdit, Operation, ReviewSummary, SkillAction, Store};
-use std::io::Write as _;
 
 /// What happened to one kept persona, note or skill.
 pub(super) enum Staged {
@@ -30,7 +29,9 @@ impl Library {
             .filter(|item| item.disposition != Disposition::Skip)
         {
             staged.push(match item.kind {
-                PreviewKind::Persona | PreviewKind::Memory => self.copy_profile_file(root, item)?,
+                PreviewKind::Persona | PreviewKind::Memory => {
+                    memory::copy_reviewed(self, root, item, preview)?
+                }
                 PreviewKind::Skill => self.propose_skill(root, item)?,
                 _ => continue,
             });
@@ -40,47 +41,6 @@ impl Library {
         Ok(staged)
     }
 
-    /// Copy one profile-relative file unless Mercury already holds different text there.
-    fn copy_profile_file(&self, root: &Path, item: &PreviewItem) -> Result<Staged> {
-        let relative = item
-            .origin
-            .strip_prefix("upstream:file:")
-            .context("A copied file in the preview has no path")?;
-        let source = root.join(relative);
-        ensure!(
-            !fs::symlink_metadata(&source)?.file_type().is_symlink(),
-            "{relative} is a link and is not copied"
-        );
-        let bytes = fs::read(&source).with_context(|| format!("Could not read {relative}"))?;
-        let target = self.root().join(relative);
-        match fs::read(&target) {
-            Ok(existing) if existing == bytes => return Ok(Staged::Copied(item.clone())),
-            Ok(existing) if !String::from_utf8_lossy(&existing).trim().is_empty() => {
-                return Ok(Staged::Pending(PreviewItem {
-                    reason: format!(
-                        "This Mercury profile already has its own {relative}; compare the two and merge them by hand"
-                    ),
-                    ..item.clone()
-                }));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Could not read the Mercury profile's {relative}"));
-            }
-        }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut file =
-            tempfile::NamedTempFile::new_in(target.parent().context("Missing parent directory")?)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        file.persist(&target)
-            .with_context(|| format!("Could not write {relative}"))?;
-        Ok(Staged::Copied(item.clone()))
-    }
 
     /// Stage one skill folder as a managed-skill review. The same folder proposed again returns
     /// its first review instead of a second one.

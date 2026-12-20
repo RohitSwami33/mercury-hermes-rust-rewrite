@@ -202,12 +202,21 @@ fn private_command() -> RpcError {
     )
 }
 
+/// A legacy socket needs full profile-owner authority to use chat commands.
+pub(super) fn legacy_chat_commands(peer: &Peer) -> bool {
+    !peer.canonical
+        && peer.provider_admin
+        && peer.principal.is_some()
+        && peer.member.is_none()
+        && !peer.scoped()
+}
+
 fn command_allowed(peer: &Peer, definition: &Definition) -> bool {
-    peer.canonical || matches!(definition.action, Action::Status)
+    peer.canonical || (legacy_chat_commands(peer) && matches!(definition.action, Action::Status | Action::Compress))
 }
 
 fn command_reader(peer: &Peer) -> Result<(), RpcError> {
-    if peer.canonical || peer.stock_profile_reader() {
+    if peer.canonical || legacy_chat_commands(peer) {
         Ok(())
     } else {
         Err(RpcError::new(
@@ -487,7 +496,7 @@ impl Shared {
         Ok(json!({"type":"exec","output":output,"result":catalog.manifest()}))
     }
 
-    async fn command_chat(
+    pub(super) async fn command_chat(
         &self,
         params: &Value,
         peer: &Peer,

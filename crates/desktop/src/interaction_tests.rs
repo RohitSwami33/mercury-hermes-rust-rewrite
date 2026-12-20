@@ -78,8 +78,51 @@ impl Drop for Window {
     }
 }
 
+#[tokio::test]
+async fn an_archive_notice_restores_the_native_chat_without_replacing_the_new_draft() {
+    if !in_isolated_profile() { return; }
+    let root = std::path::PathBuf::from(std::env::var_os("MERCURY_DATA_DIR").unwrap());
+    let config = mercury_engine::Config {
+        base_url: "http://127.0.0.1:1/v1".into(), model: "archive-fixture".into(),
+        api_key: String::new(), ..Default::default()
+    };
+    Preferences::save(&config, None).unwrap();
+    let gateway = mercury_gateway::GatewayHost::bind(([127, 0, 0, 1], 0).into()).await.unwrap();
+    let _owner = gateway.start_profile(mercury_gateway::GatewayConfig::new(&root, config)).await.unwrap();
+    let mut window = Window::new();
+    window.until(|app| app.chat.ready).await;
+    let original = window.app.current.as_ref().unwrap().id.clone();
+    window.dispatch(Message::ArchiveSession(original.clone(), true));
+    window.until(|app| app.chat.ready
+        && app.current.as_ref().is_some_and(|chat| chat.id != original)
+        && crate::archive_undo::available(app).is_some()).await;
+    let library = window.app.library.as_ref().unwrap().clone();
+    assert!(library.session(&original).unwrap().archived);
+    let new_chat = window.app.current.as_ref().unwrap().id.clone();
+    assert_ne!(new_chat, original);
+    window.app.composer = iced::widget::text_editor::Content::with_text("Keep the next draft");
+    let token = crate::archive_undo::available(&window.app).unwrap().token.clone();
+    window.dispatch(Message::UndoArchive(token.clone()));
+    assert!(window.app.banner.as_ref().unwrap().undo.is_some(), "native restore awaits the owner");
+    assert!(crate::archive_undo::available(&window.app).is_none(), "a pending restore disables another click");
+    window.dispatch(Message::UndoArchive(token.clone()));
+    window.until(|app| app.banner.as_ref().is_some_and(|banner| banner.undo.is_none())
+        && !library.session(&original).unwrap().archived).await;
+    assert_eq!(window.app.current.as_ref().unwrap().id, new_chat);
+    assert_eq!(window.app.composer.text(), "Keep the next draft");
+    assert!(!mercury_library::Library::open(library.root()).unwrap().session(&original).unwrap().archived);
+    window.dispatch(Message::UndoArchive(token));
+    assert!(!library.session(&original).unwrap().archived);
+    window.dispatch(Message::Close);
+    drop(window);
+    gateway.shutdown().await.unwrap();
+}
+
 #[path = "../../engine/test_support/terminal_host.rs"]
 mod fixture_host;
+#[cfg(test)]
+#[path = "interaction_tests/archive_restore_tests.rs"]
+mod archive_restore;
 
 fn test_root() -> PathBuf {
     let path = PathBuf::from(
@@ -464,50 +507,10 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
         .await;
 }
 
-/// Desktop startup selects its profile from the process environment.
-/// Reruns the calling test alone in a child process with a new empty profile, because the desktop
-/// profile is process-wide. Returns `true` in the child, where the test body runs, and `false` in the
-/// parent once the child passed. The test is found by its thread name, so call it on the test thread.
-pub(crate) fn in_isolated_profile() -> bool {
-    in_profile_with(&[])
-}
-
-pub(super) fn in_profile_with(vars: &[(&str, &str)]) -> bool {
-    const CHILD: &str = "MERCURY_ISOLATED_UI_TEST";
-    let current = std::thread::current();
-    let name = current.name().unwrap();
-    if std::env::var(CHILD).as_deref() == Ok(name) {
-        return true;
-    }
-    let scratch = tempfile::tempdir().unwrap();
-    let profile = scratch.path().join("native");
-    std::fs::create_dir(&profile).unwrap();
-    let result = isolated_command()
-        .args(["--exact", name, "--include-ignored", "--nocapture"])
-        .env(CHILD, name)
-        .env("MERCURY_DATA_DIR", &profile)
-        .env("HERMES_HOME", scratch.path().join("stock"))
-        .env("TZ", "America/New_York")
-        .envs(vars.iter().copied())
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    // A filter that matches nothing also exits 0, so require the one test to have run.
-    assert!(
-        result.status.success() && stdout.contains("test result: ok. 1 passed"),
-        "{name} failed in its isolated profile:\n{stdout}\n{}",
-        String::from_utf8_lossy(&result.stderr),
-    );
-    false
-}
-
 mod profile_environment;
-
-pub(super) fn isolated_ui_test(run: impl FnOnce()) {
-    if in_isolated_profile() {
-        run();
-    }
-}
+#[path = "interaction_tests/isolation_tests.rs"]
+mod isolation;
+pub(crate) use isolation::{in_isolated_profile, in_profile_with, isolated_ui_test};
 
 /// Where the label of the control under the pointer `at` is drawn, in a window of size `window`.
 pub(super) fn label_shown(mut element: Element<'_, Message>, window: iced::Size, at: iced::Point) -> iced::Rectangle {

@@ -24,6 +24,7 @@ const PROFILE_FILES: &[&str] = &[
     "desktop-keybinds.json",
     "project-discovery.json",
     "providers/model-options.json",
+    "SOUL.md",
     "memories/MEMORY.md",
     "memories/USER.md",
     "cron/jobs.json",
@@ -82,6 +83,17 @@ pub struct NativeBackupPlan {
 impl NativeBackupPlan {
     pub fn summary(&self) -> &NativeBackupSummary {
         &self.summary
+    }
+
+    /// Text available for manual recovery. Import never activates a provider
+    /// or installs these files over the receiving profile's current state.
+    pub fn memory_recovery_files(&self) -> Vec<&str> {
+        self.archive
+            .profile
+            .iter()
+            .map(|blob| blob.path.as_str())
+            .filter(|path| matches!(*path, "SOUL.md" | "memories/MEMORY.md" | "memories/USER.md"))
+            .collect()
     }
 }
 #[derive(Debug, Clone)]
@@ -228,7 +240,9 @@ impl Library {
             &serde_json::json!({
                 "format":FORMAT,"version":1,"source_sha256":plan.digest,"created_at":plan.archive.created_at,
                 "imported_at":now(),"projects":plan.archive.projects,
-                "scope":"New detached sessions; settings, memory and queued work are recovery copies only. No credentials or workspace files."
+                "scope":"New detached sessions. Settings, persona, notes and queued work are recovery copies only.",
+                "memory_recovery_files":plan.memory_recovery_files(),
+                "memory_scope":"Manual recovery only. Reliquary records, shared project grants, approved identity, external and plugin stores and their sign-ins stay with their owners."
             }),
         )?;
         snapshot.as_file().sync_all()?;
@@ -637,6 +651,9 @@ fn write_blob(root: &Path, blob: &Blob, target: &str) -> Result<()> {
     File::open(parent)?.sync_all()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod memory_tests;
 
 #[cfg(test)]
 mod tests {
