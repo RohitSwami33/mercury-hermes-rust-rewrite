@@ -1266,7 +1266,7 @@ impl Mercury {
             };
         }
         if self.tray.open && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.update(Message::Tray(tray::Action::Close)); }
-        if self.onboarding.open && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.update(Message::Onboarding(onboarding::Action::Close)); }
+        if onboarding::unobstructed(self) && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return onboarding::escape(self, event); }
         if self.usage_stats.dialog && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.update(Message::UsageStats(usage_stats::Action::Close)); }
         // The portal Library's open image: Escape steps back, the arrows walk the images.
         if status == iced::event::Status::Ignored && self.artwork.is_some() && self.screen == Screen::Artifacts

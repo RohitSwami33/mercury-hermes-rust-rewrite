@@ -3,9 +3,13 @@
 //! Shown once per library; reopened from the command palette. Someone who already had chats when
 //! the library first met this splash gets "Mercury got a new look" (rename-splash.tsx) instead: each
 //! classic name beside its new one, what it is for and their own count of it.
+mod keys;
+
 use crate::i18n::tr;
 use super::{Mercury, Message, ui};
-use crate::appearance::{DISPLAY_FONT, text};
+use crate::appearance::{self, DISPLAY_FONT, Mode, text};
+use crate::color_picker::Which;
+use iced::keyboard;
 use iced::{Alignment, Color, Element, Fill, Padding, widget::{Space, button, column, container, opaque, row}};
 use std::path::Path;
 
@@ -44,17 +48,27 @@ pub(super) fn newcomer(app: &Mercury) -> bool { completed(app) && app.onboarding
 pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<Message> {
     match action {
         Action::Next => app.onboarding.step = Step::Style,
-        Action::Back => app.onboarding.step = Step::Places,
+        Action::Back => {
+            close_picker(app);
+            app.onboarding.step = Step::Places;
+        }
         Action::Close => {
+            close_picker(app);
             app.onboarding.open = false; app.onboarding.step = Step::Places;
             if let Some(library) = &app.library {
                 let _ = std::fs::write(library.root().join(DONE), b"1\n");
                 if app.onboarding.kind == Kind::Rename { let _ = std::fs::write(library.root().join(RENAMED), b"1\n"); }
             }
+            if app.screen == super::Screen::Chat {
+                return iced::widget::operation::focus(super::COMPOSER_ID);
+            }
         }
         Action::Go(screen) => {
             let _ = update(app, Action::Close);
-            return app.update(Message::Navigate(screen));
+            let navigate = app.update(Message::Navigate(screen));
+            return if screen == super::Screen::Chat {
+                navigate.chain(iced::widget::operation::focus(super::COMPOSER_ID))
+            } else { navigate };
         }
     }
     iced::Task::none()
@@ -87,7 +101,7 @@ fn rename_body(app: &Mercury) -> Element<'_, Message> {
         if index > 0 { rows = rows.push(container(Space::new().height(1).width(Fill)).style(move |_| ui::panel(p.ink(0.05), 0.0, None))); }
         let mut label = row![text(tr(classic)).size(14).font(ui::medium()), ui::icon("arrow-right", 12, p.muted), text(tr(current)).size(14).font(ui::medium())].spacing(8).align_y(Alignment::Center);
         if let Some(count) = renamed_count(app, index) { label = label.push(Space::new().width(Fill)).push(text(count.to_string()).size(12).color(p.ink(0.5))); }
-        rows = rows.push(button(row![ui::icon(glyph, 16, p.muted), column![label, text(tr(line)).size(13).color(p.muted)].spacing(2).width(Fill)].spacing(14).align_y(Alignment::Center))
+        rows = rows.push(button(row![text((index + 1).to_string()).size(13).color(p.muted), ui::icon(glyph, 16, p.muted), column![label, text(tr(line)).size(13).color(p.muted)].spacing(2).width(Fill)].spacing(14).align_y(Alignment::Center))
             .width(Fill).padding([12, 16]).on_press(Message::Onboarding(Action::Go(screen)))
             .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| p.ink(0.04).into()), text_color: p.foreground, ..Default::default() }));
     }
@@ -97,7 +111,7 @@ fn rename_body(app: &Mercury) -> Element<'_, Message> {
         column![text(tr("Mercury got a new look")).size(40).font(DISPLAY_FONT).line_height(1.1),
             text(tr("New names, familiar concepts. Select a row to find its new home.")).size(14).color(p.muted)].spacing(8),
         container(rows).width(Fill).style(move |_| ui::panel(p.ink(0.04), 4.0, Some(p.ink(0.06)))),
-        text(tr("Select a row or press Esc to close. Reopen from Notifications.")).size(12).color(p.ink(0.5)),
+        text(tr("1–5 to open a row · ← → language · Enter or Esc to close")).size(12).color(p.ink(0.5)),
         row![Space::new().width(Fill), button(text(tr("Let’s get to work")).size(14).font(ui::medium())).padding([10, 18]).on_press(Message::Onboarding(Action::Close))],
     ].spacing(20).into()
 }
@@ -132,7 +146,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
                 column![title(tr("Welcome to Mercury")), subtitle(tr("Give it a task. It learns how you work and keeps going while you’re away."))].spacing(8),
                 card(places.into()),
                 column![text(tr("Select your style")).size(15).font(ui::medium()), text(tr("Theme and choose your Mercury artwork.")).size(13).color(p.muted)].spacing(4),
-                row![Space::new().width(Fill), action(tr("Make it yours"), Message::Onboarding(Action::Next))],
+                row![text(tr("← → language · Enter to continue")).size(12).color(p.muted), Space::new().width(Fill), action(tr("Make it yours"), Message::Onboarding(Action::Next))],
             ].spacing(20).into()
         }
         Step::Style => column![
@@ -142,14 +156,91 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             column![title(tr("Make it yours")), subtitle(tr("Give it a task. It learns how you work and keeps going while you’re away."))].spacing(8),
             super::appearance::make_it_yours(app),
             column![text(tr("Ready to get started?")).size(15).font(ui::medium()), text(tr("Find this again in the command palette.")).size(13).color(p.muted)].spacing(4),
-            row![Space::new().width(Fill), action(tr("Let’s get to work"), Message::Onboarding(Action::Close))],
+            row![text(tr("← → theme · Backspace to go back · Enter to finish")).size(12).color(p.muted), Space::new().width(Fill), action(tr("Let’s get to work"), Message::Onboarding(Action::Close))],
         ].spacing(20).into(),
     } };
     let panel = container(super::settings::quiet_scroll(container(body).padding(Padding { top: 40.0, right: 40.0, bottom: 40.0, left: 40.0 }).max_width(640)))
         .max_width(640).max_height(720)
         .style(move |_| ui::panel(p.background, 8.0, Some(p.ink(0.08))));
-    opaque(container(panel).center_x(Fill).center_y(Fill).width(Fill).height(Fill)
-        .style(|_| iced::widget::container::Style { background: Some(Color { a: 0.45, ..Color::BLACK }.into()), ..Default::default() }))
+    let card = opaque(container(panel).center_x(Fill).center_y(Fill).width(Fill).height(Fill)
+        .style(|_| iced::widget::container::Style { background: Some(Color { a: 0.45, ..Color::BLACK }.into()), ..Default::default() }));
+    with_keys(app, card)
+}
+
+fn with_keys<'a>(app: &'a Mercury, card: Element<'a, Message>) -> Element<'a, Message> {
+    // These overlays handle uncaptured navigation keys through the window listener.
+    if keyboard_overlay(app) { return card; }
+    let keys = keys::Keys { active: !dialog_open(app), action: |key: &keyboard::Key| shortcut(app, key.as_ref()) };
+    iced::widget::stack![Element::new(keys), card].into()
+}
+
+fn keyboard_overlay(app: &Mercury) -> bool {
+    app.commands.is_open() || app.models.picker || app.reasoning.anchor.is_some()
+        || (app.screen == crate::Screen::Artifacts && app.artifacts.portal_lightbox().is_some())
+}
+
+fn dialog_open(app: &Mercury) -> bool {
+    app.tray.open || app.usage_stats.dialog || app.bot_screen.live_open() || app.tls_prompt.is_some()
+}
+
+pub(super) fn unobstructed(app: &Mercury) -> bool {
+    app.onboarding.open && !dialog_open(app) && !keyboard_overlay(app)
+}
+
+fn editing_color(app: &Mercury) -> bool {
+    app.onboarding.step == Step::Style && (app.color_picker.is_open(Which::Accent) || app.color_picker.is_open(Which::Background))
+}
+
+fn close_picker(app: &mut Mercury) {
+    if editing_color(app) {
+        let _ = crate::color_picker::update(app, crate::color_picker::Action::Close);
+    }
+}
+
+pub(super) fn escape(app: &mut Mercury, event: keyboard::Event) -> iced::Task<Message> {
+    if matches!(event, keyboard::Event::KeyPressed { repeat: true, .. }) {
+        return iced::Task::none();
+    }
+    if editing_color(app) {
+        app.update(Message::ColorPicker(crate::color_picker::Action::Close))
+    } else {
+        app.update(Message::Onboarding(Action::Close))
+    }
+}
+
+fn shortcut(app: &Mercury, key: keyboard::Key<&str>) -> Option<Message> {
+    use keyboard::{Key, key::Named};
+    let rename = app.onboarding.kind == Kind::Rename;
+    let style = !rename && app.onboarding.step == Step::Style;
+    if editing_color(app) {
+        return None;
+    }
+    match key {
+        Key::Named(Named::Enter) => Some(Message::Onboarding(if style || rename { Action::Close } else { Action::Next })),
+        Key::Named(Named::Backspace) if style => Some(Message::Onboarding(Action::Back)),
+        Key::Character(digit) if rename => {
+            let index = digit.parse::<usize>().ok()?.checked_sub(1)?;
+            let (_, _, _, _, screen) = *RENAMED_PLACES.get(index)?;
+            Some(Message::Onboarding(Action::Go(screen)))
+        }
+        Key::Named(direction @ (Named::ArrowLeft | Named::ArrowRight)) => {
+            let prefs = &app.appearance.preferences;
+            let forward = direction == Named::ArrowRight;
+            let change = if style {
+                appearance::Action::Mode(adjacent(&[Mode::Light, Mode::Dark, Mode::System], prefs.mode, forward))
+            } else {
+                appearance::Action::Language(adjacent(&appearance::language_choices(), prefs.language, forward))
+            };
+            Some(Message::Appearance(change))
+        }
+        _ => None,
+    }
+}
+
+fn adjacent<T: Copy + Eq>(choices: &[T], current: T, forward: bool) -> T {
+    let at = choices.iter().position(|&item| item == current).unwrap_or_default();
+    let offset = if forward { 1 } else { choices.len() - 1 };
+    choices[(at + offset) % choices.len()]
 }
 
 #[cfg(test)]
@@ -284,6 +375,113 @@ mod tests {
             let _ = update(&mut app, Action::Close);
             assert!(matches!(click(&app, &mut renderer, None).as_slice(),
                 [Message::Navigate(super::super::Screen::Provider)]));
+        });
+    }
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+    use crate::{COMPOSER_ID, Screen, appearance::InterfaceLanguage, i18n::Language, onboarding};
+    use iced::{Event, Renderer, Size, mouse, advanced::{clipboard, input_method, renderer::Headless, widget::{Id, operation::focusable}},
+        keyboard::{Key, key::{Named, NativeCode, Physical}}};
+
+    fn press(key: Key) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(), modified_key: key, physical_key: Physical::Unidentified(NativeCode::Unidentified),
+            location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(), text: None, repeat: false,
+        })
+    }
+
+    #[test]
+    fn a_welcome_key_cannot_type_or_send_in_the_composer_below_it() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.onboarding.open = true;
+            app.onboarding.kind = Kind::Welcome;
+            app.onboarding.step = Step::Style;
+            app.composer = iced::widget::text_editor::Content::with_text("Unsent");
+            let mut renderer = iced::futures::executor::block_on(
+                Renderer::new(appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+            ).unwrap();
+            let release = Event::Keyboard(keyboard::Event::KeyReleased {
+                key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+                physical_key: Physical::Unidentified(NativeCode::Unidentified),
+                location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(),
+            });
+            let mut repeat = press(Key::Named(Named::Enter));
+            if let Event::Keyboard(keyboard::Event::KeyPressed { repeat, .. }) = &mut repeat { *repeat = true; }
+            let mut typed = press(Key::Character("a".into()));
+            if let Event::Keyboard(keyboard::Event::KeyPressed { text, .. }) = &mut typed { *text = Some("a".into()); }
+            let events = [
+                Event::InputMethod(input_method::Event::Commit("中文".into())), typed,
+                release.clone(), press(Key::Named(Named::Enter)), repeat,
+            ];
+            for covered in [false, true] {
+                app.usage_stats.dialog = covered;
+                let mut messages = Vec::new();
+                let mut ui = iced_runtime::UserInterface::build(
+                    iced::widget::stack![app.composer_view(), onboarding::view(&app)],
+                    Size::new(1200.0, 800.0), Default::default(), &mut renderer,
+                );
+                ui.operate(&renderer, &mut focusable::focus(Id::new(COMPOSER_ID)));
+                let _ = ui.update(&events, mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+                assert!(messages.is_empty(), "held Enter must not dismiss the card or submit a draft");
+                let _ = ui.update(std::slice::from_ref(&release), mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+                if covered {
+                    assert!(messages.is_empty(), "the higher dialog owns the keyboard");
+                } else {
+                    assert!(matches!(messages.as_slice(), [Message::Onboarding(Action::Close)]), "{messages:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn welcome_keys_follow_the_visible_page_and_preserve_the_draft() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.onboarding.open = true;
+            app.onboarding.kind = Kind::Welcome;
+            app.appearance.preferences.language = InterfaceLanguage(None);
+            app.appearance.preferences.mode = Mode::System;
+            app.composer = iced::widget::text_editor::Content::with_text("Unsent");
+            app.usage_stats.dialog = true;
+            let Event::Keyboard(mut esc) = press(Key::Named(Named::Escape)) else { unreachable!() };
+            let _ = app.dispatch_keyboard(esc.clone(), iced::event::Status::Captured);
+            assert!(!app.usage_stats.dialog && app.onboarding.open);
+            let key = |app: &mut Mercury, name| {
+                let message = shortcut(app, Key::Named(name)).unwrap();
+                let _ = app.update(message);
+            };
+            key(&mut app, Named::ArrowLeft);
+            assert_eq!(app.appearance.preferences.language.0, Some(Language::Traditional));
+            key(&mut app, Named::ArrowRight);
+            assert_eq!(app.appearance.preferences.language.0, None);
+            key(&mut app, Named::Enter);
+            key(&mut app, Named::ArrowRight);
+            assert_eq!(app.appearance.preferences.mode, Mode::Light);
+            let _ = app.update(Message::ColorPicker(crate::color_picker::Action::Open(Which::Accent)));
+            assert!(shortcut(&app, Key::Named(Named::Enter)).is_none());
+            let _ = app.dispatch_keyboard(esc.clone(), iced::event::Status::Captured);
+            if let keyboard::Event::KeyPressed { repeat, .. } = &mut esc { *repeat = true; }
+            let _ = app.dispatch_keyboard(esc, iced::event::Status::Captured);
+            assert!(app.onboarding.open && !editing_color(&app));
+            key(&mut app, Named::Backspace);
+            assert!(app.onboarding.step == Step::Places);
+            key(&mut app, Named::Enter);
+            key(&mut app, Named::Enter);
+            assert!(!app.onboarding.open);
+            assert_eq!(app.composer.text(), "Unsent");
+            app.onboarding.kind = Kind::Rename;
+            app.onboarding.open = true;
+            assert!(matches!(shortcut(&app, Key::Character("4")), Some(Message::Onboarding(Action::Go(Screen::Cron)))));
+            assert!(shortcut(&app, Key::Character("0")).is_none());
+            assert!(shortcut(&app, Key::Character("6")).is_none());
+            let task = update(&mut app, Action::Go(Screen::Chat));
+            assert!(task.units() > 0);
+            assert!(!app.onboarding.open);
+            assert_eq!(app.screen, Screen::Chat);
         });
     }
 }
