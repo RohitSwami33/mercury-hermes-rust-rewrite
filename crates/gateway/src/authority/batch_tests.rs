@@ -364,6 +364,40 @@ third");
     }
 
     #[test]
+    fn unknown_replacement_blocks_waiting_admissions() {
+        let mut a = queue(vec![receipt("b", "older"), receipt("c", "replace")]);
+        a.receipts[1].priority = true;
+        assert_eq!(ids(&claim(&mut a)), ["c"]);
+        a.fence_execution_unknown("c", &json!({"status":"unknown"}));
+        assert!(a.claim(1, 8, false, true, || true, &|_| true).is_none());
+        a.resolve_unknown_execution("c").unwrap();
+        assert_eq!(ids(&claim(&mut a)), ["b"]);
+    }
+
+    #[test]
+    fn a_reopened_session_keeps_an_unknown_replacement_ahead_of_the_queue() {
+        let mut authority = queue(vec![receipt("b", "older"), receipt("c", "replace")]);
+        authority.receipts[1].priority = true;
+        assert_eq!(ids(&claim(&mut authority)), ["c"]);
+        authority.fence_execution_unknown("c", &json!({"status":"unknown"}));
+
+        // The statuses are what a restart reads back, so the reopened authority has to refuse the
+        // queue for the same reason the running one does.
+        let stored = serde_json::to_value(&authority).expect("the authority is persisted");
+        let mut reopened: Authority = serde_json::from_value(stored).expect("recovery reads it back");
+        assert!(reopened.claim(1, 8, false, true, || true, &|_| true).is_none(),
+            "a reopened session still waits behind the unresolved replacement");
+
+        // Resolving it is what releases the waiting admission, and it releases it once.
+        reopened.resolve_unknown_execution("c").expect("the replacement resolves");
+        assert_eq!(ids(&claim(&mut reopened)), ["b"]);
+        assert!(reopened.claim(1, 8, false, true, || true, &|_| true).is_none(),
+            "the released admission is claimed once");
+        assert!(reopened.receipts.iter().all(|row| row.id != "c" || row.status == "terminal"),
+            "the resolved replacement stays settled");
+    }
+
+    #[test]
     fn a_follower_must_share_the_head_execution_scope() {
         let changes: Vec<(&str, fn(&mut Receipt))> = vec![
             ("model", |row| row.model = "another-model".into()),

@@ -597,7 +597,19 @@ impl Authority {
     /// The admission the next execution starts. An interrupting send takes the slot ahead
     /// of older queued work; every other case leaves the first unfinished admission where
     /// it is, so a parked or unknown head still blocks the queue instead of being skipped.
+    ///
+    /// A replacement that a lost worker left unresolved keeps that slot even when it was
+    /// stored behind older rows, because the waiting batch must not run in the place it
+    /// took before a client resolves it. Parking is a deliberate suspension and keeps the
+    /// old behaviour: `park_queued` parks the queue with it.
     fn next_execution(&self) -> Option<usize> {
+        if let Some(unresolved) = self
+            .receipts
+            .iter()
+            .position(|item| item.priority && item.status == "unknown")
+        {
+            return Some(unresolved);
+        }
         let first = self.receipts.iter().position(|item| item.status != "terminal")?;
         if self.receipts[first].status != "queued" {
             return Some(first);
