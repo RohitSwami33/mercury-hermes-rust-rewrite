@@ -664,6 +664,10 @@ fn collect_carried(existing: &Path, shipped: &Path, rel: &[String], found: &mut 
         child.push(entry.file_name().to_string_lossy().into_owned());
         let path = entry.path();
         let ship = shipped.join(entry.file_name());
+        // A link below a replaced folder would take the copy outside the profile, so it is refused
+        // before anything is read through it - including the skill marker itself, which a linked
+        // directory answers for.
+        ensure!(!is_link(&entry)?, "{} is a link in this profile; move it before updating", child.join("/"));
         if ownership(&child) == Ownership::Preserved {
             found.push((path, child));
             continue;
@@ -676,16 +680,15 @@ fn collect_carried(existing: &Path, shipped: &Path, rel: &[String], found: &mut 
                 "{} is a skill this profile installed, and the distribution ships files there; move one before updating",
                 child.join("/")
             );
-            if ship.exists() {
-                // Both sides carry a skill here, so the ship's copy replaces this folder - but what
-                // the operator owns below it is still theirs and still has to be carried.
-                collect_carried(&path, &ship, &child, found)?;
-            } else {
+            if !ship.exists() {
+                // Nothing of the ship's under this name: the folder is carried whole.
                 found.push((path, child));
+                continue;
             }
-            continue;
+            // Both sides carry the skill: the ship's copy replaces the folder, and what the
+            // installer owns below it is still carried by the one recursion below.
         }
-        if !is_link(&entry)? && entry.file_type()?.is_dir() {
+        if entry.file_type()?.is_dir() {
             collect_carried(&path, &ship, &child, found)?;
         }
     }

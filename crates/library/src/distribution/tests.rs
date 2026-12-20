@@ -350,6 +350,44 @@ fn a_distribution_may_not_ship_a_link_inside_a_skill_folder() {
 }
 
 #[test]
+fn a_linked_folder_inside_a_replaced_skill_is_refused() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    // The operator keeps a skill folder behind a link.
+    let outside = directory(temporary.path(), "outside");
+    write_files(&outside, &[("leak/SKILL.md", "---\nname: leak\n---\nOutside.\n")]);
+    if !point_at(&outside.join("leak"), &home.join("skills/arxiv/leak")) {
+        eprintln!("skipped: this host does not allow creating a link");
+        return;
+    }
+    let before = fs::read_to_string(home.join("skills/arxiv/SKILL.md")).unwrap();
+    authored_second(&source);
+    // The ship takes over the skills root and carries a skill of that name too, so the marker
+    // check alone would see a skill on both sides and descend through the link.
+    write_files(
+        &source,
+        &[
+            ("skills/SKILL.md", "---\nname: root\n---\nRoot skill.\n"),
+            ("skills/arxiv/leak/SKILL.md", "---\nname: leak\n---\nShipped.\n"),
+        ],
+    );
+
+    let error = format!("{:#}", library.update_distribution("research-agent", false).unwrap_err());
+    assert!(error.contains("skills/arxiv/leak is a link in this profile"), "{error}");
+    assert_eq!(fs::read_to_string(home.join("skills/arxiv/SKILL.md")).unwrap(), before, "nothing was written before the refusal");
+    assert!(home.join("skills/arxiv/leak").exists(), "the operator's link is still there");
+    assert_eq!(
+        fs::read_to_string(outside.join("leak/SKILL.md")).unwrap(),
+        "---\nname: leak\n---\nOutside.\n",
+        "the link's target is untouched"
+    );
+}
+
+#[test]
 fn a_link_below_a_shipped_folder_is_refused_at_any_depth() {
     let temporary = tempfile::tempdir().unwrap();
     let outside = directory(temporary.path(), "outside");
