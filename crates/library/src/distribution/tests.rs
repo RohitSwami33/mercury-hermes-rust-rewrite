@@ -201,6 +201,11 @@ impl Drop for CurrentDir {
     }
 }
 
+/// The source a directory install records: the canonical path, the way `durable` spells it.
+fn installed_source(path: &Path) -> String {
+    durable(&path.canonicalize().unwrap())
+}
+
 fn install(library: &Library, root: &Path) -> Report {
     library.install_distribution(&root.to_string_lossy(), None).unwrap()
 }
@@ -242,7 +247,8 @@ fn an_install_copies_the_authored_paths_and_leaves_the_installers_data_alone() {
     assert!(!serialized.contains("installer memory") && !serialized.contains("runtime state"));
 
     let recorded = library.distribution("research-agent").unwrap().unwrap();
-    assert_eq!((recorded.name.as_str(), recorded.source.as_str()), ("research-agent", source.to_string_lossy().as_ref()));
+    let expected = installed_source(&source);
+    assert_eq!((recorded.name.as_str(), recorded.source.as_str()), ("research-agent", expected.as_str()));
     assert!(recorded.installed_at.ends_with('Z') && recorded.installed_at.contains('T'), "{}", recorded.installed_at);
     let job: serde_json::Value = serde_json::from_slice(&fs::read(home.join("cron/jobs.json")).unwrap()).unwrap();
     assert_eq!(job["jobs"][0]["enabled"], serde_json::json!(false), "a shipped job arrives paused");
@@ -1117,11 +1123,45 @@ fn a_declared_root_that_names_two_shipped_files_is_refused() {
             ("Config.yaml", "two\n"),
         ],
     );
+    let spellings = fs::read_dir(&source)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case("config.yaml"))
+        .count();
+    if spellings < 2 {
+        eprintln!("skipped: this host folds the two spellings into one file");
+        return;
+    }
     let library = Library::open(temporary.path().join("library")).unwrap();
     let error = format!("{:#}", library.install_distribution(&source.to_string_lossy(), None).unwrap_err());
     assert!(error.contains("more than one name for CONFIG.YAML"), "{error}");
     assert!(error.contains("Config.yaml, config.yaml"), "{error}");
     assert!(!library.root().join("profiles").join("agent").exists(), "a refused payload publishes nothing");
+}
+
+#[test]
+fn a_github_shorthand_needs_an_owner_and_a_repository() {
+    assert!(is_git_source("github.com/owner/repo"));
+    assert!(is_git_source("github.com/owner/repo/"), "a trailing slash does not add a part");
+    assert!(!is_git_source("github.com//repo"), "no owner");
+    assert!(!is_git_source("github.com/owner/"), "no repository");
+    assert!(!is_git_source("github.com//"));
+    assert!(!is_git_source("github.com/owner/repo/extra"), "three parts is not a shorthand");
+}
+
+#[test]
+fn a_manifest_that_cannot_be_read_is_an_error_not_an_absent_one() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = directory(temporary.path(), "home");
+    assert!(Manifest::read(&home).unwrap().is_none(), "a profile with no manifest is not a distribution");
+    fs::create_dir_all(home.join(MANIFEST_FILE)).unwrap();
+
+    let error = format!("{:#}", Manifest::read(&home).unwrap_err());
+    assert!(error.contains("Could not read"), "{error}");
+    assert!(
+        is_link_path(Path::new("bad\0name")).is_err(),
+        "a path that cannot be inspected is an error, not a non-link"
+    );
 }
 
 #[test]
@@ -1296,14 +1336,15 @@ fn a_rename_and_an_archive_both_keep_the_install_record() {
     library.rename_profile("research-agent", "research-desk").unwrap();
     let renamed = library.distribution("research-desk").unwrap().unwrap();
     assert_eq!(renamed.name, "research-agent", "the authored name is what the manifest records");
-    assert_eq!(renamed.source, source.to_string_lossy());
+    assert_eq!(renamed.source, installed_source(&source));
 
     let archive = temporary.path().join("research.tar.gz");
     library.export_profile("research-desk", &archive).unwrap();
     library.delete_profile("research-desk").unwrap();
     assert_eq!(library.import_profile(&archive).unwrap(), "research-desk");
     let restored = library.distribution("research-desk").unwrap().unwrap();
-    assert_eq!((restored.name.as_str(), restored.source.as_str()), ("research-agent", source.to_string_lossy().as_ref()));
+    let expected = installed_source(&source);
+    assert_eq!((restored.name.as_str(), restored.source.as_str()), ("research-agent", expected.as_str()));
     let home = library.profile_path("research-desk").unwrap();
     assert_eq!(fs::read_to_string(home.join("SOUL.md")).unwrap(), "You research carefully.\n");
     assert!(home.join("skills/arxiv/SKILL.md").is_file(), "the authored payload rides along");
@@ -1393,7 +1434,7 @@ fn an_install_from_a_repository_clones_it() {
 
     let library = Library::open(temporary.path().join("library")).unwrap();
     let report = library.install_distribution(&staged.provenance, None).unwrap();
-    assert_eq!(report.source, checkout.to_string_lossy());
+    assert_eq!(report.source, installed_source(&checkout));
     assert!(library.profile_path("research-agent").unwrap().join("SOUL.md").is_file());
 }
 

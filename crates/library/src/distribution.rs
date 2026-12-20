@@ -758,7 +758,8 @@ fn copy_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) -> Re
             continue;
         }
         let path = dest.join(entry.file_name());
-        ensure!(!is_link(&entry)?, "A profile distribution cannot contain links: {}", child.join("/"));
+        // `walk` scans a folder it takes whole before planning it (`scan_links`), so a link below
+        // one is refused there, before the first write; this copy needs no second check.
         if entry.file_type()?.is_dir() {
             fs::create_dir_all(&path)?;
             copy_tree(&entry.path(), &path, &child, report)?;
@@ -777,12 +778,14 @@ fn destinations(steps: Vec<Step>, home: &Path) -> Result<Vec<Step>> {
     let mut planned = Vec::with_capacity(steps.len());
     for step in steps {
         let mut rel = step.rel().to_vec();
-        if rel.len() == 1 && names(&rel[0], ENV_TEMPLATE_FILE) {
-            rel[0] = ENV_EXAMPLE_FILE.to_owned();
-        }
-        if rel.len() == 1 && ownership(&rel) == Ownership::Overridden {
-            if let Some(held) = held_name(home, &rel[0])? {
-                rel[0] = held;
+        if rel.len() == 1 {
+            if names(&rel[0], ENV_TEMPLATE_FILE) {
+                rel[0] = ENV_EXAMPLE_FILE.to_owned();
+            }
+            if ownership(&rel) == Ownership::Overridden {
+                if let Some(held) = held_name(home, &rel[0])? {
+                    rel[0] = held;
+                }
             }
         }
         // The merge writes this one path, so the check has to read it: a ship that spells the

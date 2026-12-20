@@ -168,10 +168,11 @@ env_requires:
         assert!(!installed.contains("fixture-value-not-a-key"), "the report carries no shipped value: {installed}");
 
         fs::write(source.join("SOUL.md"), "Second.\n").unwrap();
+        let recorded = Library::open(&store).unwrap().distribution("research").unwrap().unwrap();
         let updated = execute(&store, &words(&["update", "research"])).unwrap();
         assert_eq!(
             updated,
-            format!("Installed research 1.0.0 from {}\n  written: SOUL.md\n  kept: config.yaml\n  excluded: .env\n", source.display()),
+            format!("Installed research 1.0.0 from {}\n  written: SOUL.md\n  kept: config.yaml\n  excluded: .env\n", recorded.source),
             "{updated}"
         );
         assert_eq!(fs::read_to_string(store.join("profiles/research/SOUL.md")).unwrap(), "Second.\n");
@@ -216,7 +217,8 @@ env_requires:
             ),
             "{shown}"
         );
-        assert_eq!(lines[4], format!("Source: {}", source.display()), "{shown}");
+        let recorded = Library::open(&store).unwrap().distribution("desk").unwrap().unwrap();
+        assert_eq!(lines[4], format!("Source: {}", recorded.source), "{shown}");
         assert!(lines[5].starts_with("Installed: ") && lines[5].ends_with('Z'), "{shown}");
         assert_eq!(lines.len(), 9, "{shown}");
         let json = execute(&store, &words(&["show", "desk", "--json"])).unwrap();
@@ -243,11 +245,12 @@ env_requires:
         }
 
         let text = execute(&store, &words(&["install", &source.to_string_lossy()])).unwrap();
+        let recorded = Library::open(&store).unwrap().distribution("agent").unwrap().unwrap();
         assert_eq!(
             text,
             format!(
                 "Installed agent 1.0.0 from {}\n  written: SOUL.md\n  wrote .env.EXAMPLE from the manifest's env_requires\n",
-                source.display()
+                recorded.source
             ),
             "{text}"
         );

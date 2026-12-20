@@ -1261,10 +1261,9 @@ pub(super) mod mobile {
             let source = tempfile::tempdir().unwrap();
             std::fs::write(source.path().join("distribution.yaml"), "name: research\nversion: 1.0.0\n").unwrap();
             std::fs::write(source.path().join("SOUL.md"), "Research.\n").unwrap();
-            mercury_library::Library::open(registry.path())
-                .unwrap()
-                .install_distribution(&source.path().to_string_lossy(), Some("desk"))
-                .unwrap();
+            let library = mercury_library::Library::open(registry.path()).unwrap();
+            library.install_distribution(&source.path().to_string_lossy(), Some("desk")).unwrap();
+            let installed = library.distribution("desk").unwrap().unwrap();
             let gateway = Gateway::start(GatewayConfig::new(
                 registry.path().join("profiles").join("desk"),
                 Config {
@@ -1288,7 +1287,7 @@ pub(super) mod mobile {
             assert_eq!(profile["profiles"][0]["name"], json!("desk"));
             assert_eq!(profile["profiles"][0]["distribution_name"], json!("desk"));
             assert_eq!(profile["profiles"][0]["distribution_version"], json!("1.0.0"));
-            assert_eq!(profile["profiles"][0]["distribution_source"], json!(source.path().to_string_lossy()));
+            assert_eq!(profile["profiles"][0]["distribution_source"], json!(installed.source));
         }
 
         #[tokio::test]
