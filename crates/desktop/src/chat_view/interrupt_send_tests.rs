@@ -161,6 +161,50 @@ fn an_interrupting_send_waits_for_a_loading_attachment() {
 }
 
 #[test]
+fn an_idle_slash_command_stays_local_instead_of_becoming_a_prompt() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let (mut app, _boot) = Mercury::new();
+            let (conn, host) = attach(&mut app, "/help", None).await;
+            app.running = false;
+
+            let _task = app.update(Message::Submit(Delivery::Interrupt));
+            assert!(app.chat.pending.is_none(),
+                "an idle /help is answered here, never sent to a provider");
+            assert_eq!(app.composer.text().trim(), "/", "the command leaves the composer answered");
+
+            // The alias `/compact` resolves to `/compress` and must stay local the same way.
+            app.composer = text_editor::Content::with_text("/compact");
+            let _task = app.update(Message::Submit(Delivery::Interrupt));
+            assert!(app.chat.pending.is_none(),
+                "an idle /compact is answered here, never sent to a provider");
+            conn.close();
+            host.shutdown().await.unwrap();
+        });
+    });
+}
+
+#[test]
+fn an_idle_interrupt_holds_a_starter_prompt_instead_of_sending_it() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        app.artwork = Some(crate::shell_art::Artwork::Ascend);
+        let _ = app.update(Message::Onboarding(crate::onboarding::Action::Close));
+        app.config = app.portal_config();
+        app.portal_connected = false;
+        app.free_tier.status = None;
+        assert!(crate::starter::sign_up_required(&app), "the fixture starts signed out");
+        app.composer = text_editor::Content::with_text("Plan my week");
+
+        let _task = app.update(Message::Submit(Delivery::Interrupt));
+        assert_eq!(app.starter.held.as_deref(), Some("Plan my week"),
+            "an idle interrupt holds the prompt for sign-up instead of sending it");
+        assert!(app.chat.pending.is_none(), "nothing is sent while sign-up is pending");
+        assert!(app.composer.text().trim().is_empty(), "the held prompt leaves the composer");
+    });
+}
+
+#[test]
 fn a_snapshot_names_the_turn_an_interrupt_would_replace() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
