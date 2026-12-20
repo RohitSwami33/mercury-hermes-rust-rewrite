@@ -916,6 +916,7 @@ mod memory_picker_tests {
             app.profile_settings.inventory_request = Some(earlier);
             let _ = update(&mut app, Action::SetMemoryProviderId("plugin:journal".into()));
             let _ = update(&mut app, Action::MemoryProviderSet(root.clone(), Some(earlier), Ok(inventory("available"))));
+            assert!(app.profile_settings.inventory_request.is_none());
             let _ = update(&mut app, Action::MemoryProvidersLoaded(root.clone(), earlier, Ok(json!({"selected":"notes"}))));
             assert_eq!(app.profile_settings.saved.memory_provider.as_id(), "plugin:journal");
 
@@ -1008,6 +1009,8 @@ mod memory_picker_tests {
                 let _ = update(&mut app, Action::MemoryProvidersLoaded(path, id, Ok(inventory("available"))));
                 assert_eq!(app.profile_settings.inventory_request, Some(current));
             }
+            let _ = update(&mut app, Action::MemoryProviderSet(root.join("other"), Some(current), Ok(inventory("available"))));
+            assert_eq!(app.profile_settings.inventory_request, Some(current));
             let _ = update(&mut app, Action::MemoryProvidersLoaded(root.clone(), current, Err("offline".into())));
             assert!(app.profile_settings.inventory_request.is_none());
             assert_eq!(app.profile_settings.feedback, Some(Err("offline".into())));

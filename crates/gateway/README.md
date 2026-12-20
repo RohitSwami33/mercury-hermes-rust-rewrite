@@ -145,6 +145,18 @@ To remove the saved credential, run `mercury-gateway admin --data-dir "$home" --
 
 Saving and disconnecting require a local owner. Use `--data-dir` or `--profile` to select it when `MERCURY_GATEWAY_URL` is set. Remote connections can check status.
 
+### Install and update a profile distribution
+
+`profile install` and `profile update` work on the profile store before any gateway starts, so they need no running owner. `profile show` prints the distribution a profile came from.
+
+```sh
+mercury-gateway profile install github.com/acme/research-bot --name research
+mercury-gateway profile update research --json
+mercury-gateway profile show research
+```
+
+Install accepts a git URL (`github.com/owner/repo`, `https://`, `git@`, `ssh://`, `file://`) or a directory whose root holds `distribution.yaml`, and `--name` installs the same distribution under a second profile. Update re-stages the source the profile recorded and refreshes only the distribution-owned paths: the profile keeps its settings, skills, sessions, memories and credential stores, and `config.yaml` is kept unless `--force-config` is given. `--data-dir PATH` selects a store other than the current profile, and `--json` prints the report or the manifest. The ownership table is in the [library reference](../library/README.md#install-a-profile-distribution).
+
 ## Connect
 
 Native clients first send authenticated `POST /api/auth/ws-ticket`, using either `Authorization: Bearer <gateway token>` or `X-Hermes-Session-Token: <gateway token>`. The reply is `{"ticket":"…","ttl_seconds":30}` with `Cache-Control: no-store`.
@@ -202,7 +214,7 @@ mercury-gateway gateway password --data-dir /path/to/profile --username operator
 
 Restart the standalone listener for the selected profile. To rotate its password, supply the new value and omit `--username` to keep the current name. The command writes a salted scrypt hash. If the deployment supplies sign-in credentials in the environment, update them at their source. A profile mounted on a shared local listener accepts private tickets and has no published password to rotate.
 
-After authenticating, read `/api/profiles` or `/api/profiles/active` to identify the listener's configured profile. Session lists are available at `/api/sessions`, `/api/profiles/sessions`, and `/api/profiles/sessions/sidebar`. `GET /api/sessions/{id}/messages` uses the canonical transcript projection. Its default is the latest 500 rows, ordered chronologically within the page. Use `order=latest` and `offset` to page backward, or use an explicit `limit` with the default oldest-first paging. A `latest` page also returns `has_more` and a `next_cursor`; send that cursor back as `before_cursor` to read the page before it, which keeps its place while messages are appended.
+After authenticating, read `/api/profiles` or `/api/profiles/active` to identify the listener's configured profile. A row reports `distribution_name`, `distribution_version` and `distribution_source` for a profile installed from a [distribution](../library/README.md#install-a-profile-distribution), and `null` for one built by hand. Session lists are available at `/api/sessions`, `/api/profiles/sessions`, and `/api/profiles/sessions/sidebar`. `GET /api/sessions/{id}/messages` uses the canonical transcript projection. Its default is the latest 500 rows, ordered chronologically within the page. Use `order=latest` and `offset` to page backward, or use an explicit `limit` with the default oldest-first paging. A `latest` page also returns `has_more` and a `next_cursor`; send that cursor back as `before_cursor` to read the page before it, which keeps its place while messages are appended.
 
 Add `tool_preview_chars=N` to preview long tool results. Plain text keeps the first N characters. For recognized JSON results, the gateway shortens text fields inside the object and preserves status and paging metadata. When both `stdout` and `stderr` are present they share the text budget. Structured cards and plugin results needed by an assistant's `MEDIA:` reply stay whole, even across pages.
 
