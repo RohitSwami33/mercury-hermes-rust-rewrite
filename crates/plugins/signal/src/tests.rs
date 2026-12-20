@@ -120,6 +120,36 @@ fn ambiguous_network_and_missing_recipient_do_not_erase_accepted_members() {
 }
 
 #[test]
+fn a_matching_reply_cannot_confirm_an_ineligible_group_send() {
+    let success = reply(json!([row(A, "SUCCESS"), row(B, "SUCCESS")]), false);
+    let check = |send: SendAttempt| {
+        assert_eq!(
+            group_send_result(&send, 7, TIME, &success),
+            DeliveryResult::Uncertain
+        );
+    };
+    let mut direct = attempt();
+    direct.payload.room.kind = RoomKind::Direct;
+    check(direct);
+    let mut threaded = attempt();
+    threaded.payload.room.thread = Some("thread".into());
+    check(threaded);
+    let mut replay = attempt();
+    replay.effect.retransmission = true;
+    check(replay);
+}
+
+#[test]
+fn a_malformed_rpc_error_cannot_confirm_delivery() {
+    let mut error = reply(json!([row(A, "SUCCESS"), row(B, "SUCCESS")]), true);
+    error["error"]["code"] = json!("-1");
+    assert_eq!(
+        group_send_result(&attempt(), 7, TIME, &error),
+        DeliveryResult::Uncertain
+    );
+}
+
+#[test]
 fn mismatched_receipts_and_contradictory_envelopes_remain_uncertain() {
     let message = reply(json!([row(A, "SUCCESS"), row(B, "SUCCESS")]), false);
     for (field, value) in [
