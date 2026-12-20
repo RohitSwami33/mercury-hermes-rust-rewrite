@@ -773,6 +773,10 @@ The desktop checks for an enabled copy before saving a briefing that depends on 
 
 Successful reads of a managed skill through either `skill_view` or `skill_manage` count toward its recorded use. The idle curator uses recent activity when considering that skill for archival.
 
+Profile imports stage enabled guides for review in the destination profile. Desktop labels the proposal **Profile import**. The private `skill.review.get` response and the approved managed skill identify the origin as `profile_import`. Approval records the destination's copy. Later edits and reviewed rollbacks preserve that origin. Older records keep their recorded attribution.
+
+The preview identifies disabled guides that stay at the source. The import report flags a same-name conflict and leaves the destination copy unchanged. While Mercury retains a matching rejected review, repeating the import reports the rejection. After that review expires, importing again creates a new proposal that still needs approval.
+
 The native `skill_manage` tool lists and reads profile-managed skills and stages changes for review. A proposal can create, edit, archive, or restore a skill. Edits carry the current skill revision and a list of supporting file changes. Approved active skills appear in `skills_list` with a `managed:<name>` ID and can be opened with `skill_view`.
 
 In a private native conversation, `/learn <material>` drafts a skill from supplied text and native `@` references on the first line. `/refine [focus]` drafts a lesson from recent completed prompts and replies. Add `--skill <name>` before the material or focus to propose an edit to an active managed skill. The command returns the pending review ID and revision for the existing approval flow.

@@ -167,6 +167,48 @@ fn approve_named(store: &Store, operation: Operation) -> u64 {
 }
 
 #[test]
+fn rolling_back_a_managed_guide_leaves_its_plugin_namesake_and_other_profiles_alone() {
+    use crate::{plugins, skill_catalog};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let store = Store::new(root);
+    let first = approve_named(&store, create("deploy", "Original"));
+    approve_named(&store, change("deploy", first, "Updated"));
+    let sibling_root = tempfile::tempdir().unwrap();
+    let other = Store::new(sibling_root.path());
+    let revision = approve_named(&other, create("deploy", "Other profile"));
+    let unrelated = approve_named(&store, create("build", "Keep this guide"));
+    let review = store.propose_rollback("deploy", first).unwrap();
+
+    let id = "plugin/kit/deploy";
+    let checkout = root.join("plugins/kit");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(checkout.join("plugin.json"), r#"{"name":"kit"}"#).unwrap();
+    let publish = |text: &str, enabled| {
+        let owner = plugins::stamp_fixture(root, plugins::Installed {
+            name: "kit".into(), enabled, skills: vec!["deploy".into()], ..Default::default()
+        });
+        skill_catalog::publish_plugin_documents(
+            root, "plugin/kit/", vec![(id.into(), skill_md(text))], false, || {
+                std::fs::write(root.join("plugins/installed.json"), serde_json::to_vec(&[owner])?)?;
+                Ok(())
+            },
+        ).unwrap();
+    };
+    publish("Plugin v1", true);
+    assert!(!skill_catalog::status(root).unwrap().disabled.contains(id));
+    publish("Plugin v2", false);
+    Store::new(root).resolve(&review.id, &review.revision, true).unwrap();
+    assert_eq!(store.read_snapshot("deploy").unwrap().files["SKILL.md"], skill_md("Original"));
+    assert_eq!(skill_catalog::document(root, id).unwrap(), Some(skill_md("Plugin v2")));
+    assert!(skill_catalog::status(root).unwrap().disabled.contains(id));
+    assert_eq!(store.read_snapshot("build").unwrap().skill.revision, unrelated);
+    let sibling = other.read_snapshot("deploy").unwrap();
+    assert_eq!(sibling.skill.revision, revision);
+    assert_eq!(sibling.files["SKILL.md"], skill_md("Other profile"));
+}
+
+#[test]
 fn a_revision_digest_keeps_the_skill_the_revision_and_the_bytes_apart() {
     let build = "Build, then ship.";
     assert_eq!(
