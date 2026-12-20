@@ -291,9 +291,10 @@ impl Request {
         mut ui: Sender<Action>,
     ) {
         let result = self.pump(tab, generation, input, &mut ui).await;
+        let expired = result.as_ref().is_err_and(|reason| reason == EXPIRED);
         let reason = result.err().map(display_reason);
         let _ = ui
-            .send(Action::Disconnected(tab, generation, reason))
+            .send(Action::Disconnected(tab, generation, reason, expired))
             .await;
     }
 
@@ -412,7 +413,7 @@ mod tests {
         request.stream(7, 42, input, ui).await;
         activate(None);
         assert!(matches!(events.next().await,
-            Some(Action::Disconnected(7, 42, Some(reason))) if reason == "終端機閘道地址無效"));
+            Some(Action::Disconnected(7, 42, Some(reason), false)) if reason == "終端機閘道地址無效"));
         assert!(events.next().await.is_none());
     }
 

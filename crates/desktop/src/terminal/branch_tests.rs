@@ -45,6 +45,8 @@ async fn branch_project_rewind_and_terminal_survive_a_window_reopen() {
     let child = window.app.current.as_ref().unwrap().clone();
     assert_eq!(window.app.workspace().as_ref(), Some(&b.path));
     assert_eq!(child.project_id.as_ref(), Some(&b.id));
+    assert_eq!(window.app.project.as_ref().unwrap().id, b.id);
+    assert!(window.app.sessions.iter().any(|s| s.id == child.id));
     assert_eq!(window.app.history.turns.len(), 2);
     let terminal = if live_terminal {
         window.dispatch(Message::Terminal(Action::New));
@@ -60,8 +62,13 @@ async fn branch_project_rewind_and_terminal_survive_a_window_reopen() {
     window.until(|app| app.banner.as_ref().is_some_and(|banner| banner.text.contains("/rewind confirm"))).await;
     assert_eq!(window.app.history.turns.len(), 2);
     window.send("/rewind confirm");
+    assert!(!window.app.can_attach_file());
+    window.dispatch(Message::Attachment(crate::attachments::Action::Drop(root.join("late"))));
+    assert_eq!(window.app.draft_files.pending, 0);
+    window.send("keep this draft");
     window.until(|app| app.chat.ready && app.history.turns.len() == 1).await;
     assert_eq!(window.app.history.turns[0].prompt, "keep");
+    assert_eq!(window.app.composer.text(), "keep this draft");
     drop(window);
 
     let mut reopened = Window::new();
@@ -82,6 +89,9 @@ async fn branch_project_rewind_and_terminal_survive_a_window_reopen() {
         reopened.dispatch(Message::Terminal(Action::Close(tab)));
         reopened.until(|app| app.terminal.current.is_none()).await;
     }
+    reopened.dispatch(Message::NewChat);
+    reopened.until(|app| app.chat.ready && app.current.as_ref().is_some_and(|s| s.id != child.id)).await;
+    assert_eq!(reopened.app.current.as_ref().unwrap().project_id.as_ref(), Some(&b.id));
     reopened.dispatch(Message::SelectChat(parent.id.clone()));
     reopened.until(|app| app.chat.ready && app.history.turns.len() == 2).await;
     assert_eq!(reopened.app.workspace().as_ref(), Some(&a.path));
@@ -101,7 +111,7 @@ fn branch_project_rewind_expired_terminal_needs_an_explicit_replacement() {
     let _ = pane.update(Action::AttachExisting("A".repeat(43)));
     let old = pane.current.unwrap();
     let bookmark = pane.tabs[&old].bookmark.clone();
-    let _ = pane.update(Action::Disconnected(old, 1, Some(tr("Terminal exited or expired").into())));
+    let _ = pane.update(Action::Disconnected(old, 1, Some("終端機已結束".into()), true));
     assert!(pane.tabs[&old].expired());
     assert!(bookmark.exists());
     let _ = pane.update(Action::Recover(old));

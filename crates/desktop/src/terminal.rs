@@ -38,7 +38,7 @@ pub enum Action {
     Display(text_editor::Action),
     Attached(u64, u64, String, String),
     Output(u64, u64, Arc<[u8]>),
-    Disconnected(u64, u64, Option<String>),
+    Disconnected(u64, u64, Option<String>, bool),
     Closed(u64, u64, Result<(), String>),
     Resize(Size),
 }
@@ -86,6 +86,7 @@ struct Tab {
     parser: vt100::Parser,
     editor: text_editor::Content,
     notice: Option<String>,
+    expired: bool,
 }
 // A connected shell supplies its own name. Translate only Mercury's initial titles.
 fn tab_label(name: &str) -> &str {
@@ -97,7 +98,7 @@ fn tab_label(name: &str) -> &str {
 
 impl Tab {
     fn expired(&self) -> bool {
-        self.commands.is_none() && self.notice.as_deref() == Some(tr("Terminal exited or expired"))
+        self.commands.is_none() && self.expired
     }
     fn refresh(&mut self) {
         let (r, c) = self.parser.screen().cursor_position();
@@ -264,6 +265,7 @@ impl TerminalPane {
                     closing: false,
                     parser: vt100::Parser::new(self.rows, self.cols, 1000),
                     editor: text_editor::Content::new(),
+                    expired: false,
                     notice: Some(tr("Select to reattach").into()),
                 },
             );
@@ -331,6 +333,7 @@ impl TerminalPane {
                 closing: false,
                 parser: vt100::Parser::new(self.rows, self.cols, 1000),
                 editor: text_editor::Content::new(),
+                expired: false,
                 notice: None,
             },
         );
@@ -371,6 +374,7 @@ impl TerminalPane {
             closing: false,
             parser: vt100::Parser::new(self.rows, self.cols, 1000),
             editor: text_editor::Content::new(),
+            expired: false,
             notice: Some(tr("Connecting…").into()),
         };
         self.tabs.insert(id, tab);
@@ -412,6 +416,7 @@ impl TerminalPane {
         }
         tab.commands = Some(commands);
         tab.parser = vt100::Parser::new(self.rows, self.cols, 1000);
+        tab.expired = false;
         tab.notice = Some(tr("Connecting…").into());
         Task::batch([
             Task::run(
@@ -514,6 +519,7 @@ impl TerminalPane {
                         tab.name = shell;
                     }
                     tab.terminal_id = Some(terminal_id);
+                    tab.expired = false;
                     tab.notice = None;
                 }
             }
@@ -527,7 +533,7 @@ impl TerminalPane {
                     tab.refresh();
                 }
             }
-            Action::Disconnected(id, generation, reason) => {
+            Action::Disconnected(id, generation, reason, expired) => {
                 if let Some(tab) = self
                     .tabs
                     .get_mut(&id)
@@ -535,6 +541,7 @@ impl TerminalPane {
                 {
                     tab.commands = None;
                     tab.closing = false;
+                    tab.expired = expired;
                     tab.notice = reason;
                 }
             }
@@ -794,7 +801,7 @@ mod tests {
     fn process_output_keeps_selected_text_available_to_copy() {
         let mut tab = Tab { name: "fixture".into(), bookmark: PathBuf::new(), terminal_id:None,
             generation:0, commands:None, closing:false, parser:vt100::Parser::new(4,30,0),
-            editor:text_editor::Content::new(), notice:None };
+            editor:text_editor::Content::new(), notice:None, expired:false };
         tab.parser.process(b"select me");
         tab.refresh();
         tab.editor.move_to(text_editor::Cursor { position:text_editor::Position { line:0, column:6 },

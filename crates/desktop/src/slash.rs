@@ -90,7 +90,7 @@ const TERMINAL_ONLY: &[&str] = &["/busy", "/clear", "/copy", "/cron", "/exit", "
 pub(super) struct Item { pub name: String, pub description: String, pub group: &'static str }
 
 #[derive(Default)]
-pub(super) struct State { pub index: usize, pub dismissed_for: Option<String>, catalog: Vec<Item>, catalog_profile: Option<String>, plugin_no_args: std::collections::HashSet<String>, skill_request: Option<SkillRequest>, history_busy: Option<u64>, rewind: Option<(u64, serde_json::Value)> }
+pub(super) struct State { pub index: usize, pub dismissed_for: Option<String>, catalog: Vec<Item>, catalog_profile: Option<String>, plugin_no_args: std::collections::HashSet<String>, skill_request: Option<SkillRequest>, pub(super) history_busy: Option<u64>, rewind: Option<(u64, serde_json::Value)> }
 #[derive(Clone)]
 struct SkillRequest {
     connection: Arc<super::remote::Connection>,
@@ -648,7 +648,7 @@ fn history_request(app: &Mercury, sid: &str, branch: bool, arg: &str) -> Result<
 }
 
 fn change_history(app: &mut Mercury, branch: bool, arg: &str, clear: impl FnOnce(&mut Mercury)) -> Task<Message> {
-    let Some(conn) = app.chat.connection().filter(|_| !app.chat.is_remote() && app.chat.ready && !app.running && app.draft_files.pending == 0) else {
+    let Some(conn) = app.chat.connection().filter(|_| !app.chat.is_remote() && app.chat.ready && !app.running && !app.chat.submitting && !app.picking_file() && app.draft_files.pending == 0) else {
         app.error(crate::tr_format!("Open an idle local chat first.", "请先打开空闲的本地对话。", "請先開啟閒置的本機對話。"));
         return Task::none();
     };
@@ -685,7 +685,12 @@ fn history_result(app: &mut Mercury, kind: HistoryChange, mut result: serde_json
         return;
     };
     if matches!(kind, HistoryChange::Rewind) { app.chat.ready = false; }
+    let opened = chat.id.clone();
     app.open_chat(chat);
+    if app.current.as_ref().is_some_and(|s| s.id == opened) {
+        app.project = app.chat_project().cloned();
+        app.refresh_sessions();
+    }
 }
 
 fn send_command_prompt(app: &mut Mercury, prompt: String, from_composer: bool, queued: bool) -> Task<Message> {

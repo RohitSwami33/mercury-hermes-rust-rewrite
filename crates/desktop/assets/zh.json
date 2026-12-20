@@ -1,4 +1,5 @@
 [
+  ["Wait for the chat history update to finish.", "请等待聊天记录更新完成。", "請等候聊天記錄更新完成。"],
   ["\n\n[Diff preview truncated at 512 KiB. Select an individual file to inspect a smaller diff.]\n", "\n\n[差异预览已截断至 512 KiB。请选择单个文件以查看较小的差异。]\n", "\n\n[差異預覽已截斷至 512 KiB。請選擇單個檔案以檢視較小的差異。]\n"],
   ["  New section…", "  新建分区…", "  新增分區…"],
   [" (denied)", "（已拒绝）", "（已拒絕）"],

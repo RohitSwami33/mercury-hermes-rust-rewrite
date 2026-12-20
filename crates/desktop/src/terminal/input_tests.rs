@@ -18,6 +18,7 @@ fn connected_pane() -> (TerminalPane, async_channel::Receiver<Command>) {
         closing: false,
         parser: vt100::Parser::new(24, 80, 1000),
         editor: text_editor::Content::new(),
+        expired: false,
         notice: None,
     };
     tab.parser.process(b"ready");
