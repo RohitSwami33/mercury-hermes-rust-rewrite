@@ -83,8 +83,15 @@ impl State {
     }
 }
 
+fn draft_metadata(summary:&SessionSummary)->bool {
+    !summary.archived && summary.title=="New chat"
+        && matches!(summary.source,SessionSource::Native|SessionSource::LegacyRust)
+}
+pub(super) fn draft_surface(summary:&SessionSummary,history:&mercury_engine::History)->bool {
+    draft_metadata(summary) && history.turns.is_empty()
+}
 pub(super) fn empty_native(summary:&SessionSummary)->bool {
-    if summary.title!="New chat"||!matches!(summary.source,SessionSource::Native|SessionSource::LegacyRust){return false}
+    if !draft_metadata(summary){return false}
     mercury_engine::saved_conversation(&summary.directory).ok().flatten().is_some_and(|(history,_)|history.turns.is_empty())
 }
 pub(super) fn pristine(summary:&SessionSummary)->bool {
@@ -161,6 +168,35 @@ pub(super) fn menu_layout(tab_offset: f32, scroll_x: f32, available_width: f32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_active_native_empty_chats_are_drafts() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let mut chat = library.create_session(None, Some("New chat")).unwrap();
+        let (writer, history) = mercury_engine::ConversationWriter::open(&chat.directory).unwrap();
+        writer.save(&history).unwrap();
+        drop(writer);
+        for (source, native) in [
+            (SessionSource::Native, true),
+            (SessionSource::LegacyRust, true),
+            (SessionSource::Upstream {
+                database: root.path().join("import.db"), session_id: "import".into(), imported_at: String::new(),
+            }, false),
+        ] {
+            chat.source = source;
+            assert_eq!(draft_surface(&chat, &history), native);
+            assert_eq!(empty_native(&chat), native);
+            chat.archived = true;
+            assert!(!draft_surface(&chat, &history));
+            assert!(!empty_native(&chat));
+            chat.archived = false;
+        }
+        chat.source = SessionSource::Native;
+        chat.title = "Saved chat".into();
+        assert!(!draft_surface(&chat, &history));
+        assert!(!empty_native(&chat));
+    }
+
     #[test]
     fn wide_tab_titles_and_truncation_preserve_whole_graphemes() {
         use crate::ui::short;

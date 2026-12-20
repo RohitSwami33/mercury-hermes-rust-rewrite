@@ -5606,6 +5606,7 @@ dependencies = [
  "mercury-library",
  "mercury-reliquary-plugin",
  "mercury-telegram",
+ "mundy",
  "mutants",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -5731,6 +5732,7 @@ dependencies = [
  "mercury-discord-plugin",
  "mercury-engine",
  "mercury-gateway-core",
+ "mercury-kanban-plugin",
  "mercury-library",
  "mercury-optimization-plugin",
  "mercury-reliquary-plugin",
@@ -5794,6 +5796,20 @@ dependencies = [
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "mercury-kanban-plugin"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "mercury-gateway-core",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

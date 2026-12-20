@@ -2691,7 +2691,6 @@ mod commandcode_tests {
                 retry_until: None,
                 cooldown_route: None,
                 committed: false,
-                byte_cap: false,
             }.into()
         };
         let cc = provider(ProviderKind::CommandCode);
@@ -2916,7 +2915,7 @@ mod commandcode_tests {
             (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"payload_too_large"}})),
             (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"content_too_large"}})),
         ] {
-            assert_eq!(classify_failure(status, &body, "", true), FailureKind::Overflow, "{status:?} {body}");
+            assert_eq!(classify_failure(status, &body, "", true), FailureKind::BodyTooLarge, "{status:?} {body}");
         }
         // A 413 with no recognized code still overflows; a 400 with an unrelated code does not.
         assert_eq!(classify_failure(Some(StatusCode::BAD_REQUEST), &json!({"error":{"code":"invalid_request_error"}}), "", true), FailureKind::Rejection);
@@ -2944,7 +2943,7 @@ mod commandcode_tests {
             (StatusCode::FORBIDDEN, json!({"success":false,"error":{"code":"model_region_unavailable","message":"region"}}), FailureKind::Rejection),
             (StatusCode::FORBIDDEN, json!({"error":{"code":"content_policy_refused"}}), FailureKind::Rejection),
             (StatusCode::BAD_REQUEST, json!({"error":{"code":"unsupported_model","message":"wrong endpoint"}}), FailureKind::Rejection),
-            (StatusCode::PAYLOAD_TOO_LARGE, json!({"error":{"code":"request_too_large"}}), FailureKind::Overflow),
+            (StatusCode::PAYLOAD_TOO_LARGE, json!({"error":{"code":"request_too_large"}}), FailureKind::BodyTooLarge),
             (StatusCode::UNPROCESSABLE_ENTITY, json!({"error":{"code":"cmd_zdr_no_providers","message":"no zdr"}}), FailureKind::Rejection),
             (StatusCode::TOO_MANY_REQUESTS, json!({"error":{"type":"rate_limit_error"}}), FailureKind::RateLimit),
             (StatusCode::BAD_GATEWAY, json!({"error":{"code":"model_temporarily_unavailable"}}), FailureKind::Transient),
@@ -3768,6 +3767,31 @@ async fn clip_request(protocol: &str, audio_input: crate::settings::AudioInput, 
     server.abort();
     let body = bodies.lock().unwrap().pop().expect("one request");
     (body, base64::engine::general_purpose::STANDARD.encode(wav))
+}
+
+#[tokio::test]
+async fn a_tool_pdf_rechecks_the_active_fallback_before_another_request() {
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = bodies.clone();
+    let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        seen.lock().unwrap().push(body);
+        async { sse(OPENAI_TEXT) }
+    }));
+    let (base, server) = serve(app).await;
+    let route = Provider::new(config(format!("{base}/v1"))).unwrap().with_fallback_pdf(Some(false));
+    let mut messages = vec![json!({"role":"user","content":"Read the report"})];
+    route.stream(messages.clone(), |_| Ok(())).await.unwrap();
+    let tool = |parts: Value| json!({"role":"tool","tool_call_id":"report","content":"Report","tool_media":{"parts":parts}});
+    messages.push(tool(json!([{"type":"media","mime":"application/pdf","data":"JVBERi0="}])));
+    let error = route.stream(messages.clone(), |_| Ok(())).await.unwrap_err();
+    assert!(can_fallback(&error));
+    assert!(error.to_string().contains("PDF input"));
+    messages[1] = tool(json!([{"type":"text","text":"The saved tool attachment is unavailable."}]));
+    route.stream(messages, |_| Ok(())).await.unwrap();
+    server.abort();
+    let sent = bodies.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|body| !body.to_string().contains("JVBERi0=")));
 }
 
 #[tokio::test]

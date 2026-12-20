@@ -17,6 +17,8 @@ use std::{
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
 pub struct Summary {
     pub total: Usage,
+    /// Provider requests with recorded usage.
+    pub metered_requests: u64,
     pub latest_mark: Option<Tier>,
     pub(crate) last_at_ms: Option<i64>,
     pub(crate) used_hour: bool,
@@ -46,6 +48,7 @@ impl Summary {
 
     pub(crate) fn include(&mut self, record: &Record) {
         self.total.add(&record.usage);
+        self.metered_requests = self.metered_requests.saturating_add(1);
         // Maintenance traffic must not reset a human's idle timer.
         if let Some(cost) = record.prepared_summary_micros {
             self.prepared_summaries = self.prepared_summaries.saturating_add(1);

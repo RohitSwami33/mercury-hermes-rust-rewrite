@@ -33,6 +33,7 @@ fn configure_optimization(config: &mut GatewayConfig) {
 fn configure_stock_plugins(config: &mut GatewayConfig) {
     configure_optimization(config);
     config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
+    config.worker_plugin = Some(mercury_kanban_plugin::PLUGIN);
     config.teams_plugin = Some(stock_plugins::TeamsPlugin {
         load: mercury_teams_plugin::load,
         initialize: mercury_teams_plugin::initialize,
