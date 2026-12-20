@@ -255,6 +255,17 @@ fn stock_chat_lists_use_local_search_and_report_errors_after_connecting() {
             assert_eq!(app.sessions.len(), 4);
             assert!(app.sessions.iter().any(|row| row.id == "missing"));
 
+            let mixed = json!({"sessions":[
+                {"session_id":"stored","id":"alias","workspace":"/project"},
+                {"session_id":"second","workspace":"","cwd":"/nested"},
+                {"session_id":"","id":"broken","cwd":"/stale"}
+            ]});
+            let _ = app.gateway_update(remote::Update::Listed(Ok(mixed)));
+            assert_eq!(app.sessions.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["stored", "second"]);
+            assert_eq!(app.chat.remote_workspaces.len(), 2);
+            assert_eq!(app.chat.remote_workspaces["stored"], "/project");
+            assert_eq!(app.chat.remote_workspaces["second"], "/nested");
+
             let native = remote::Connection::new(root, remote::Route::Remote {
                 profile: None,
                 origin, stock_base: None, token: "native-fixture".into(),

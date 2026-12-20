@@ -182,6 +182,8 @@ The listener binds to loopback over HTTP by default. Local routes require the li
 
 ### Published gateway
 
+After browser sign-in, the gateway lists the current profile’s active conversations. Select a title to read the latest 50 messages. **Earlier messages** loads the preceding page, **Refresh** reloads the list and **Sign out** ends the browser session. The page uses the existing session and history endpoints under the configured mount prefix. Sending new turns and managing routines still require another client.
+
 Set `webapp.public_url` in the selected profile's `config.yaml` (or set `MERCURY_DASHBOARD_PUBLIC_URL`) to the HTTPS address clients use, including a mount prefix if needed. Serve TLS directly with `--tls-cert`/`--tls-key`, or terminate it at a reverse proxy that preserves the public Host and strips the configured mount prefix. Requests from a browser must use the configured HTTPS origin. Forwarding headers do not establish an authority.
 
 Configure at least one remote credential.
@@ -724,7 +726,7 @@ A private local scheduler adapter can request one wakeup through `cron.manage`. 
 
 The native timer stays active. An accepted fire and every valid duplicate share one scheduled `run_id`, even across an owner restart. The ticket retains the winning ID through expiry if run history is pruned. Check `status` for `accepted` or `duplicate` and use `cron.status` for the outcome. Manual Run now has a separate claim, consumes no scheduled repeat and leaves the slot available after the manual run finishes. No public webhook is installed.
 
-Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`; a profile Inbox delivery moves from `pending` to `delivered`. The record includes the route and the outbox intent ID (or Inbox item ID) when one exists. Use a channel intent ID in `messaging.status` to inspect later transport outcomes.
+Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`; a profile Inbox delivery moves from `pending` to `delivered`. The record includes the route and the outbox intent ID (or Inbox item ID) when one exists. Use a channel intent ID in `messaging.status` to inspect later transport outcomes. Desktop's Routines page reads the same profile Inbox store as the gateway's `inbox.list` and `inbox.read`: its Inbox tab lists the items, marks an opened item read, and links each result to its result chat, routine chat and routine run.
 
 ### Activate an imported routine
 
@@ -771,6 +773,10 @@ The desktop checks for an enabled copy before saving a briefing that depends on 
 
 Successful reads of a managed skill through either `skill_view` or `skill_manage` count toward its recorded use. The idle curator uses recent activity when considering that skill for archival.
 
+Profile imports stage enabled guides for review in the destination profile. Desktop labels the proposal **Profile import**. The private `skill.review.get` response and the approved managed skill identify the origin as `profile_import`. Approval records the destination's copy. Later edits and reviewed rollbacks preserve that origin. Older records keep their recorded attribution.
+
+The preview identifies disabled guides that stay at the source. The import report flags a same-name conflict and leaves the destination copy unchanged. While Mercury retains a matching rejected review, repeating the import reports the rejection. After that review expires, importing again creates a new proposal that still needs approval.
+
 The native `skill_manage` tool lists and reads profile-managed skills and stages changes for review. A proposal can create, edit, archive, or restore a skill. Edits carry the current skill revision and a list of supporting file changes. Approved active skills appear in `skills_list` with a `managed:<name>` ID and can be opened with `skill_view`.
 
 In a private native conversation, `/learn <material>` drafts a skill from supplied text and native `@` references on the first line. `/refine [focus]` drafts a lesson from recent completed prompts and replies. Add `--skill <name>` before the material or focus to propose an edit to an active managed skill. The command returns the pending review ID and revision for the existing approval flow.
@@ -796,6 +802,10 @@ Use the private profile client to review a proposal. `skill.review.list` lists p
 `skill.protect` takes a skill `name`, its numeric `expected_revision`, and a boolean `protected`. `skill.rollback` takes a skill `name` and an earlier numeric `revision`, and returns the pending review. These methods default to the gateway's profile and accept an owned `bot` name to select that bot's profile. The profile database retains approved skills, pending proposals and a bounded history of settled reviews.
 
 ## Headless Telegram
+
+The stock adapter keeps every reply part in the original chat and topic. A missing reply target or deleted topic ends delivery at that part. Earlier confirmed parts stay sent. A formatting retry keeps the same destination and reply reference.
+
+Before a topic has a session, an operator can use `/stop` to cancel their own pending media in that topic. Replaying that stop leaves later uploads alone. In a running session, `/stop` still interrupts the active turn.
 
 ### Tools and approvals
 
@@ -845,6 +855,10 @@ Choose a provider in Desktop under **Settings → Memory & Context**, or set `me
 | `off` | Disable native capture, memory tools, Markdown note injection, and the designated external memory connector. Other configured tools keep their own settings. |
 
 Gateway and Desktop include the Reliquary stock plugin by default. Desktop lists it under **Capabilities → Plugins**. To build without it, pass `--no-default-features` to `cargo build -p mercury-gateway` or `cargo build -p mercury-desktop`. An explicit `reliquary` selection reports that the provider is unavailable in those builds. Reliquary's MPL-2.0 license and corresponding source links are recorded in [`RELIQUARY-NOTICE`](../../RELIQUARY-NOTICE) and packaged with official releases.
+
+A chat keeps its current persona until you refresh its context. After editing `SOUL.md`, call `session.context.refresh` on the idle chat or start a new one. Turning memory off stops note injection and memory tools. It leaves the persona and the stored notes in place.
+
+Native backups keep `SOUL.md`, `memories/MEMORY.md` and `memories/USER.md` as manual recovery copies. Restoring a backup leaves the destination's active notes and provider choice alone. Check `memory_recovery_files` and `memory_scope` in the recovery manifest. Reliquary records, project grants, approved identities and external or plugin records stay with their providers. Forward imports report provider-owned data as pending when it cannot be transferred.
 
 ### Manage private Markdown notes
 

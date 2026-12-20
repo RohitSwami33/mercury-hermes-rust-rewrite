@@ -4,7 +4,7 @@ use crate::i18n::tr;
 use super::{Mercury, Message, remote, ui};
 use iced::{Element, Task, widget::{button, column, container, text}};
 use serde::{Deserialize,Serialize};
-use std::{io::Write,path::Path};
+use std::{io::Write, path::{Path, PathBuf}, sync::Mutex, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Kind { All, Approval, Ready, Failed, Mute }
@@ -58,7 +58,30 @@ fn alert_for(app:&mut Mercury,event:&Message)->Option<&'static str>{
     let state=&app.notifications;
     if !state.prefs.enabled {return None;}
     let known:Vec<&str>=app.approvals.iter().map(|approval|approval.call.id.as_str()).collect();
-    alert(&state.prefs,&known,app.chat.generation,update)
+    let body = alert(&state.prefs, &known, app.chat.generation, update)?;
+    if let remote::Update::Event(frame) = update
+        && frame["payload"]["code"] == "disk_full"
+        && frame["payload"]["saved"] == false
+        && matches!(frame["payload"]["status"].as_str(), Some("error" | "failed"))
+    {
+        let root = app.library.as_ref().map(|library| library.root()).unwrap_or(Path::new(""));
+        return claim_disk_alert(root, app.chat.route_event_key(), Instant::now())
+            .then(|| tr("Storage is full. The turn could not be saved."));
+    }
+    Some(body)
+}
+
+/// A single full volume can fail several chats at once. Share only the notification
+/// cooldown in this process. Every terminal frame still reaches its own transcript.
+fn claim_disk_alert(root: &Path, route: String, now: Instant) -> bool {
+    static RECENT: Mutex<Vec<(PathBuf, String, Instant)>> = Mutex::new(Vec::new());
+    let mut recent = RECENT.lock().unwrap_or_else(|error| error.into_inner());
+    recent.retain(|(_, _, sent)| now.saturating_duration_since(*sent) < Duration::from_secs(30));
+    if recent.iter().any(|(profile, key, _)| profile == root && *key == route) {
+        return false;
+    }
+    recent.push((root.to_owned(), route, now));
+    true
 }
 /// The alert a gateway update for the open chat calls for. Approvals arrive in snapshots; `known`
 /// are the ones already shown. `current_generation` is the turn the chat is on.
@@ -420,6 +443,49 @@ mod tests {
         let quiet=Prefs{ready:false,failed:false,..Prefs::default()};
         assert_eq!(alert(&quiet,&[],12,&done(Some(12),"complete")),None);
         assert_eq!(alert(&quiet,&[],12,&done(Some(12),"failed")),None);
+    }
+
+    #[test]
+    fn disk_alerts_are_independent_per_profile_and_gateway_and_expire_without_sliding() {
+        let home = tempfile::tempdir().unwrap();
+        let a = home.path().join("a");
+        let b = home.path().join("b");
+        // Keep simulated expiry in the past so parallel tests cannot lose live claims.
+        let now = Instant::now() - Duration::from_secs(31);
+        assert!(claim_disk_alert(&a, "one".into(), now));
+        assert!(claim_disk_alert(&b, "one".into(), now));
+        assert!(claim_disk_alert(&a, "two".into(), now));
+        assert!(!claim_disk_alert(&a, "one".into(), now + Duration::from_secs(29)));
+        assert!(claim_disk_alert(&a, "one".into(), now + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn only_deliverable_disk_failures_claim_the_background_alert() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.run_id = 4;
+            app.chat.generation = 12;
+            let failed = |generation: u64, code: &str| Message::Gateway(4, remote::Update::Event(json!({
+                "type":"message.complete", "execution_generation":generation,
+                "payload":{"status":"error","code":code,"error":"private details","saved":false}
+            })));
+            let full = failed(12, "disk_full");
+            app.notifications.focused = true;
+            assert_eq!(alert_for(&mut app, &full), None);
+            app.notifications.focused = false;
+            assert_eq!(alert_for(&mut app, &failed(11, "disk_full")), None);
+            let _ = update(&mut app, Action::Set(Kind::Failed, false));
+            assert_eq!(alert_for(&mut app, &full), None);
+            let _ = update(&mut app, Action::Set(Kind::Failed, true));
+            assert_eq!(alert_for(&mut app, &full), Some("Storage is full. The turn could not be saved."));
+            assert_eq!(alert_for(&mut app, &failed(13, "disk_full")), None);
+            assert_eq!(alert_for(&mut app, &failed(13, "storage_locked")), Some("Turn failed"));
+            let saved = Message::Gateway(4, remote::Update::Event(json!({
+                "type":"message.complete", "execution_generation":13,
+                "payload":{"status":"error","code":"disk_full","saved":true}
+            })));
+            assert_eq!(alert_for(&mut app, &saved), Some("Turn failed"));
+        });
     }
 
     /// The dispatch the desktop runs while it is in the background. Both frames arrive on the one

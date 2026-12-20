@@ -131,6 +131,22 @@ fn persistent_native_profiles_keep_distinct_rel_ids_when_sharing_owners_and_rena
         a.knowledge_scope(Some(&unscoped)),
         RelDependencyScope::PrimaryOnly
     );
+    let (owner, _) = a.route(&unscoped).unwrap();
+    let personal = a.ego_authority.as_ref().unwrap().ego_context_with_options(
+        Some(owner),
+        phy,
+        "",
+        None,
+        EgoContextOptions {
+            budget: 400,
+            identity: EgoIdentityPolicy::Exclude,
+            dependencies: a.knowledge_scope(Some(&unscoped)),
+        },
+        str::len,
+    ).unwrap();
+    assert!(personal.standing_context.contains("Agent A pin"));
+    assert!(!personal.standing_context.contains("Shared project pin"));
+    assert!(!personal.standing_context.contains("Agent B pin"));
     drop(a);
     rename_profile(&catalog, "agent-a", "agent-renamed").unwrap();
     let renamed = Library::open(catalog.profile_path("agent-renamed").unwrap()).unwrap();

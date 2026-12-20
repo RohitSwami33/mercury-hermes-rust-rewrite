@@ -4,16 +4,15 @@ use super::*;
 async fn unavailable_renderer_and_invalid_input_are_explicit() {
     let error = render(None, b"%PDF-", 1, 100).await.unwrap_err();
     assert!(error.to_string().contains("pdftoppm"));
-    assert!(
-        render(Some(Path::new("unused")), b"text", 1, 100)
-            .await
-            .is_err()
-    );
-    assert!(
-        render(Some(Path::new("unused")), b"%PDF-", 0, 100)
-            .await
-            .is_err()
-    );
+    let program = Some(Path::new("unused"));
+    let error = render(program, b"text", 1, 100).await.unwrap_err();
+    assert_eq!(error.to_string(), "Select a PDF document");
+    let error = render(program, b"%PDF-", 0, 100).await.unwrap_err();
+    assert_eq!(error.to_string(), "No attachment slots remain");
+    let error = render(program, b"%PDF-", usize::MAX, 100)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Invalid PDF page limit");
 }
 
 #[test]
@@ -27,6 +26,7 @@ fn ordered_pages_must_fit_together() {
         )
         .unwrap()
     };
+    assert!(collect(dir.path(), 2, 18).is_err());
     write(2);
     assert!(collect(dir.path(), 2, 18).is_err());
     write(1);
@@ -34,6 +34,8 @@ fn ordered_pages_must_fit_together() {
     assert!(collect(dir.path(), 2, 17).is_err());
     let pages = collect(dir.path(), 2, 18).unwrap();
     assert_eq!((pages[0][8], pages[1][8]), (1, 2));
+    fs::write(dir.path().join("page-02.png"), b"bad image").unwrap();
+    assert!(collect(dir.path(), 2, 18).is_err());
 }
 
 #[tokio::test]

@@ -211,6 +211,59 @@ impl Ingress {
         Ok(result)
     }
 
+    /// Record an idle stop and expire only this sender's deferred media before
+    /// the route has a session. A replay must never cancel a later upload.
+    pub async fn stop_unbound_media(&self, event: InboundEvent, advance: Advance) -> Result<(), GatewayError> {
+        if !valid_id(&event.id) || !valid_advance(Some(&advance)) {
+            return Err(GatewayError::Invalid);
+        }
+        let scope = self.clone();
+        blocking(move || scope.checked_admission(|state| {
+            let permitted = scope.authorize_operator(&state.policy, &event.room, &event.sender)?;
+            // Match active_execution: an operator control is not a chat message.
+            let route = if permitted {
+                scope.route_event(&state.policy, &InboundEvent {
+                    body: InboundBody::Command(super::Command::Status), ..event.clone()
+                })?
+            } else {
+                Err(Disposition::Forbidden)
+            };
+            let advance = scope.scoped_advance(Some(advance))?;
+            let connection = scope.connection_name();
+            db(scope.store.write(|tx| {
+                if !store::check_advance(tx, connection, advance.as_ref())?
+                    || super::repair::blocks_intake(tx, connection, &event)?
+                {
+                    return Ok(None);
+                }
+                let reason = match route {
+                    Err(reason) => reason,
+                    Ok(route) if store::intake_receipt(tx, connection, &event.id)?.is_none() => {
+                        let count = tx.execute(
+                            "UPDATE messaging_ingress SET input=NULL,stage='refused',reason='media_stopped',disposition=?1
+                             WHERE connection=?2 AND route=?3 AND stage='preparing'
+                               AND json_extract(input,'$.sender.id')=?4
+                               AND EXISTS (SELECT 1 FROM messaging_routes r
+                                   LEFT JOIN messaging_route_bindings link ON link.destination=r.id
+                                   JOIN messaging_routes owner ON owner.id=COALESCE(link.binding,r.id)
+                                   WHERE r.connection=?2 AND r.id=?3 AND r.session IS NULL AND r.blocked=0
+                                     AND owner.session IS NULL AND owner.blocked=0)
+                               AND event IN (SELECT event FROM messaging_preparation
+                                   WHERE connection=?2 AND purpose=?5 AND finished IS NULL)",
+                            params![serde_json::to_string(&Disposition::Expired)?, connection, route.id,
+                                event.sender.id, serde_json::to_string(&PreparationPurpose::Media)?],
+                        )?;
+                        if count == 0 { Disposition::Unsupported } else { Disposition::Coalesced }
+                    }
+                    Ok(_) => Disposition::Unsupported,
+                };
+                store::append(tx, connection, state.revision(), Candidate { event, decision: Err(reason), protection: None }, false)?;
+                store::write_advance(tx, connection, advance.as_ref())?;
+                Ok(Some(()))
+            }))?.ok_or(GatewayError::CheckpointChanged)
+        })).await
+    }
+
     pub async fn pending_preparations(&self) -> Result<Vec<DeferredInput>, GatewayError> {
         let scope = self.clone();
         blocking(move || {

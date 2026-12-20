@@ -8,6 +8,10 @@ use std::{net::SocketAddr, path::Path, process::ExitCode};
 
 pub use mercury_gateway_core::capture_report_environment;
 
+/// Offline, typed delivery evidence only. No device registration or listener.
+#[cfg(feature = "signal-delivery")]
+pub use mercury_signal_plugin as signal_delivery;
+
 pub struct Gateway;
 
 const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[

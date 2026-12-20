@@ -14,6 +14,7 @@ const OPERATOR: &str = "operator";
 #[serde(rename_all = "snake_case")]
 pub enum ProposalOrigin {
     AgentAuthored,
+    ProfileImport,
     UserTaught,
     Refined,
     Consolidation,
@@ -23,6 +24,7 @@ impl ProposalOrigin {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::AgentAuthored => "agent_authored",
+            Self::ProfileImport => "profile_import",
             Self::UserTaught => "user_taught",
             Self::Refined => "refined",
             Self::Consolidation => "consolidation",

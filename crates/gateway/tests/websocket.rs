@@ -1002,14 +1002,12 @@ async fn foreground_chat_switches_release_only_that_viewers_old_attachments() {
     gateway.shutdown().await.unwrap();
 }
 
-#[cfg(feature = "reliquary")]
 struct PortableGateway {
     process: tokio::process::Child,
     endpoint: Value,
     home: std::path::PathBuf,
 }
 
-#[cfg(feature = "reliquary")]
 impl PortableGateway {
     const TOKEN: &str = "stock-plugin-test-token-for-local-gateway";
     const IO_TIMEOUT_SECS: u64 = 60;
@@ -1045,6 +1043,7 @@ impl PortableGateway {
         client
     }
 
+    #[cfg(feature = "reliquary")]
     async fn private_request(&self, method: &str, params: Value) -> Value {
         use mercury_gateway::{client::{ClientOptions, GatewayClient}, owner};
         let control = owner::discover(&self.home).await.unwrap().unwrap();
@@ -1055,6 +1054,7 @@ impl PortableGateway {
         result
     }
 
+    #[cfg(feature = "reliquary")]
     async fn rewind(&self, session_id: &str, keep_turns: usize) -> Value {
         use mercury_gateway::{client::{ClientOptions, GatewayClient}, owner};
         let control = owner::discover(&self.home).await.unwrap().unwrap();
@@ -1073,6 +1073,7 @@ impl PortableGateway {
         changed
     }
 
+    #[cfg(feature = "reliquary")]
     async fn reconcile_memory(&self) -> Value {
         self.private_request("plugins.memory.sync", json!({})).await
     }
@@ -1866,6 +1867,9 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert!(!library.root().exists());
     assert!(store.is_dir(), "the shared store root belongs to all profiles");
 }
+
+#[path = "websocket/profile_notes.rs"]
+mod profile_notes;
 
 #[tokio::test]
 async fn disabled_memory_ignores_broken_enrollment_and_profile_notes() {

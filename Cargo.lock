@@ -5607,6 +5607,7 @@ dependencies = [
  "mercury-library",
  "mercury-reliquary-plugin",
  "mercury-telegram",
+ "mundy",
  "mutants",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -5745,6 +5746,7 @@ dependencies = [
  "mercury-library",
  "mercury-optimization-plugin",
  "mercury-reliquary-plugin",
+ "mercury-signal-plugin",
  "mercury-slack-plugin",
  "mercury-teams-plugin",
  "mercury-telegram-plugin",
@@ -5844,6 +5846,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-moa-plugin"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures-util",
+ "mercury-engine",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mercury-native-speech"
 version = "0.4.0"
 dependencies = [
@@ -5887,6 +5903,15 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "mercury-signal-plugin"
+version = "0.4.0"
+dependencies = [
+ "mercury-gateway-core",
+ "serde_json",
  "uuid",
 ]
 

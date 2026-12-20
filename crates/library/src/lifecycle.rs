@@ -24,7 +24,8 @@ pub struct SessionQuery {
     /// Leave out native chats with no messages, as the original sidebar does.
     pub hide_empty: bool,
     /// Admit chats hidden by `session.set_hidden`. The default list leaves them
-    /// out; their owners can still open them by id.
+    /// out; their owners can still open them by id. The archived-only view always
+    /// includes them, so an archived hidden chat stays recoverable.
     pub include_hidden: bool,
 }
 
@@ -254,7 +255,9 @@ impl Library {
             if query.project_id.as_deref().is_some_and(|id| session.project_id.as_deref() != Some(id)) { return false; }
             if matches!(query.archive, ArchiveFilter::Active) && session.archived { return false; }
             if matches!(query.archive, ArchiveFilter::Archived) && !session.archived { return false; }
-            if !query.include_hidden && session.hidden { return false; }
+            // Archived is the recovery view: a chat that is both hidden and archived would
+            // otherwise be unreachable from every listing.
+            if !query.include_hidden && session.hidden && !matches!(query.archive, ArchiveFilter::Archived) { return false; }
             if query.pinned.is_some_and(|pinned| session.pinned != pinned) { return false; }
             if session.bot.is_some() { return false; }
             if query.hide_empty && session.last_active.is_none() && matches!(session.source, SessionSource::Native) { return false; }
@@ -803,6 +806,24 @@ mod tests {
         assert!(!reopened.session(&hidden.id).unwrap().hidden, "unhiding one lineage member unhides its ancestors");
         assert_eq!(reopened.sessions(None).unwrap().len(), 3);
         assert!(library.set_hidden("unknown", true).is_err());
+    }
+
+    #[test]
+    fn the_archived_view_recovers_a_hidden_chat_that_other_listings_leave_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let chat = library.create_session(None, Some("Recover me")).unwrap();
+        library.set_archived(&chat.id, true).unwrap();
+        library.set_hidden(&chat.id, true).unwrap();
+        let ids = |query: &SessionQuery| library.list_sessions(query).unwrap().into_iter().map(|s| s.id).collect::<Vec<_>>();
+        // Active and all-chat listings still keep hidden rows out.
+        assert!(ids(&SessionQuery::default()).is_empty());
+        assert!(ids(&SessionQuery { archive: ArchiveFilter::All, ..Default::default() }).is_empty());
+        // The archived view is the recovery surface for a chat that is hidden and archived.
+        assert_eq!(ids(&SessionQuery { archive: ArchiveFilter::Archived, ..Default::default() }), [chat.id.clone()]);
+        assert_eq!(ids(&SessionQuery { archive: ArchiveFilter::Archived, include_hidden: true, ..Default::default() }), [chat.id.clone()]);
+        let reopened = Library::open(temp.path()).unwrap();
+        assert_eq!(reopened.list_sessions(&SessionQuery { archive: ArchiveFilter::Archived, ..Default::default() }).unwrap().len(), 1);
     }
 
     #[test]

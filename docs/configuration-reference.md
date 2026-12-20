@@ -176,6 +176,39 @@ On stock Telegram, `/model` opens the endpoint and provider-group picker. `/mode
 
 For Telegram configured through the desktop's manual setup, add the allowed users who can run `/cpa` to **CLIProxyAPI operators** under **Messaging → Telegram**. The headless setup accepts the same grants through `gateway telegram configure --cpa-operator-id ID`.
 
+## Optional model runtimes
+
+| Adapter | Support |
+| --- | --- |
+| [Named mixtures](../crates/plugins/moa/src/lib.rs) | Optional Rust adapter and [one-shot runner](../crates/plugins/moa/examples/mixture.rs) for saved endpoints with structured output. No chat command or automatic startup. |
+| Codex app-server runtime | Unavailable in this adapter. |
+| Subscription proxy | Unavailable. This adapter starts no listener. |
+
+Create `moa.json` in the selected Mercury profile. Replace each example ID with a saved endpoint ID from that profile and each model with a model available there. Use reviewed presets, explicit `endpoint:<id>` targets with saved keys, and model IDs without `opencode/` or `opencode-go/` prefixes. Endpoint groups and keyless routes are excluded.
+
+```json
+{
+  "default_preset": "review",
+  "presets": {
+    "review": {
+      "reference_models": [
+        {"provider": "endpoint:first-id", "model": "first-model"},
+        {"provider": "endpoint:second-id", "model": "second-model"}
+      ],
+      "aggregator": {"provider": "endpoint:first-id", "model": "summary-model"}
+    }
+  }
+}
+```
+
+Run from the checkout. Each advisor receives the question, then the aggregator receives the question and successful answers. These requests may incur provider charges. Leave out the final name to use the default preset.
+
+```sh
+echo "Compare these alternatives" | cargo run --locked -p mercury-moa-plugin --example mixture -- /path/to/profile review
+```
+
+The runner accepts one to eight distinct advisor slots, a question up to 32 KiB and answers up to 16 KiB each. It offers no tools. It prints ordered advisor outcomes, aggregation status and the final answer as JSON. No usable advice skips aggregation. A missing final answer returns a nonzero exit code. Outcomes count logical slots. Token costs and provider retries are outside this report. Rust callers can cancel in-flight work through `Presets::run`. Cancellation cannot undo a request already accepted by the provider.
+
 ## Python plugins
 
 Mercury runs compatible Python plugins (`plugin.yaml` and `__init__.py` with `register(ctx)`) using the bundled interpreter. Check the [plugin SDK contract](../crates/engine/assets/plugin-sdk-contract.json) or `plugins.list` for supported registrations and when they take effect.

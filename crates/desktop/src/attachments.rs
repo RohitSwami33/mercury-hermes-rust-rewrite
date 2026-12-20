@@ -156,6 +156,16 @@ async fn capture_selection(
 mod document;
 
 impl super::Mercury {
+    pub(super) fn picking_file(&self) -> bool {
+        self.current.as_ref().is_some_and(|chat| self.draft_files.picking(&chat.id, self.run_id))
+    }
+
+    pub(super) fn can_attach_file(&self) -> bool {
+        self.screen == super::Screen::Chat && !self.onboarding.open && self.current.as_ref().is_some_and(|chat| {
+            !self.draft_files.picking(&chat.id, self.run_id) && !self.draft_files.archiving(&chat.id, self.run_id)
+        })
+    }
+
     pub(super) fn attachment_action(&mut self, action: Action) -> iced::Task<super::Message> {
         use super::Message;
         use iced::Task;
@@ -312,6 +322,39 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name, "note.txt");
         files[0].validate_snapshot(dir.path()).unwrap();
+    }
+
+    #[cfg(feature = "pdf-pages")]
+    #[tokio::test]
+    async fn a_broken_pdf_is_never_attached_as_the_original_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.PDF");
+        fs::write(&path, b"%PDF-incomplete").unwrap();
+        let original = Attachment::preview_bytes("broken.PDF".into(), b"%PDF-incomplete").unwrap();
+        assert!(capture_selection(dir.path().to_owned(), path, vec![]).await.is_err());
+        assert!(!original.blob_path(dir.path()).exists());
+    }
+
+    #[cfg(feature = "pdf-pages")]
+    #[test]
+    fn a_page_batch_is_published_once_in_document_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut draft = DraftFiles::default();
+        let pages = (1..=2).map(|n| {
+            let bytes = [b"\x89PNG\r\n\x1a\n".as_slice(), &[n]].concat();
+            let file = Attachment::preview_bytes(format!("doc.pdf.page-{n}.png"), &bytes).unwrap();
+            (file, bytes.into())
+        }).collect();
+        let selection = Selection::Pages(pages);
+        draft.append(dir.path(), selection.clone()).unwrap();
+        draft.append(dir.path(), selection).unwrap();
+        let saved = DraftFiles::load(dir.path()).unwrap();
+        assert_eq!(saved.files, draft.files);
+        assert_eq!(saved.files.len(), 2);
+        for (i, file) in saved.files.iter().enumerate() {
+            assert_eq!(file.name, format!("doc.pdf.page-{}.png", i + 1));
+            assert_eq!(file.data(dir.path()).unwrap()[8], (i + 1) as u8);
+        }
     }
 
     #[cfg(feature = "pdf-pages")]
@@ -489,6 +532,76 @@ mod tests {
             let file = Attachment::capture(&chat.directory, &path).unwrap();
             let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, app.draft_epoch, Ok(Selection::File(file.clone()))));
             assert_eq!(DraftFiles::load(&chat.directory).unwrap().files, vec![file]);
+        });
+    }
+
+    #[test]
+    fn attachment_availability_keeps_draft_and_parked_commands_independent() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            open_chat(&mut app, "Palette context");
+            assert!(!app.palette_context().can_attach);
+            app.onboarding.open = false;
+            app.composer = text_editor::Content::with_text("   ");
+            assert!(!app.palette_context().composer_has_text);
+            app.composer = text_editor::Content::with_text("Unsaved draft");
+            app.chat.pending_queue.push(crate::chat_view::Queued {
+                id: "pending".into(), status: "queued".into(), text: "Later".into(), generation: 0,
+            });
+            let context = app.palette_context();
+            assert!(context.can_attach && context.composer_has_text);
+            assert!(!context.terminal_visible);
+            app.right_pane = Some(crate::RightPane::Terminal);
+            assert!(app.palette_context().terminal_visible);
+            assert!(!context.queued);
+            app.chat.pending_queue[0].status = "parked".into();
+            assert!(app.palette_context().queued);
+        });
+    }
+
+    #[test]
+    fn keyboard_file_selection_uses_the_current_draft_and_cancel_keeps_it() {
+        use crate::commands::{Command, Message as Palette};
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let chat = open_chat(&mut app, "Keyboard attachment");
+            app.onboarding.open = true;
+            assert!(!app.palette_context().can_attach);
+            app.onboarding.open = false;
+            app.draft_files.archive_pending = Some((chat.id.clone(), app.run_id));
+            assert!(!app.palette_context().can_attach);
+            app.draft_files.archive_pending = None;
+            app.composer = text_editor::Content::with_text("Unsaved draft");
+            let _ = app.update(Message::OpenCommands);
+            let _ = app.update(Message::Commands(Palette::Query("attach file".into())));
+            assert_eq!(app.commands.selected_command(), Some(Command::AttachFile));
+            use iced::keyboard::{self, Key, key::{Named, NativeCode, Physical}};
+            let enter = keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+                physical_key: Physical::Unidentified(NativeCode::Unidentified),
+                location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(),
+                text: None, repeat: false,
+            };
+            let _ = app.dispatch_keyboard(enter.clone(), iced::event::Status::Captured);
+            assert!(app.commands.is_open(), "an IME may own Enter");
+            // Dropping the task keeps the native picker closed in this fixture.
+            let _ = app.dispatch_keyboard(enter, iced::event::Status::Ignored);
+            assert!(!app.commands.is_open());
+            assert!(app.draft_files.picking(&chat.id, app.run_id));
+            assert!(!app.palette_context().can_attach);
+            // A held Enter reaches the focused editor before the native picker opens.
+            let _ = app.update(Message::Send);
+            assert_eq!(app.composer.text(), "Unsaved draft");
+            assert!(app.chat.tasks.is_empty());
+            let _ = app.attachment_action(Action::Selected(chat.id.clone(), app.run_id, app.draft_epoch, Ok(None)));
+            assert!(app.palette_context().can_attach);
+            assert_eq!(app.composer.text(), "Unsaved draft");
+
+            let _ = app.update(Message::OpenCommands);
+            app.screen = crate::Screen::Provider;
+            let _ = app.update(Message::Commands(Palette::Choose(Command::AttachFile)));
+            assert!(app.commands.is_open());
+            assert!(!app.draft_files.picking(&chat.id, app.run_id));
         });
     }
 
