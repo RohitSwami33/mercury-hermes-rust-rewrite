@@ -421,6 +421,146 @@ fn a_linked_folder_inside_a_replaced_skill_is_refused() {
 }
 
 #[test]
+fn a_database_and_its_sidecars_are_protected_but_a_lookalike_is_ordinary() {
+    for name in [
+        "state.db",
+        "state.db-wal",
+        "state.db-shm",
+        "state.db-journal",
+        "STATE.DB-WAL",
+        "mercury.db",
+        "mercury.db-wal",
+        "mercury.db-shm",
+        "mercury.db-journal",
+        "Mercury.DB-Shm",
+        ".mercury-storage-key",
+        ".mercury-storage-key.lock",
+    ] {
+        assert_eq!(ownership(&[name.to_owned()]), Ownership::Preserved, "{name}");
+        assert_eq!(
+            ownership(&["skills".to_owned(), "arxiv".to_owned(), name.to_owned()]),
+            Ownership::Preserved,
+            "nested {name}"
+        );
+    }
+    for ordinary in ["mercury.db.notes", "state.db.bak", "state.db2", "mercury.db-wal.bak", ".mercury-storage-keys"] {
+        assert_eq!(ownership(&[ordinary.to_owned()]), Ownership::Managed, "{ordinary} is an ordinary file");
+    }
+}
+
+#[test]
+fn a_distribution_never_writes_a_database_or_its_sidecars() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    write_files(
+        &source,
+        &[
+            (
+                "distribution.yaml",
+                "name: research-agent\nversion: 1.0.0\ndistribution_owned:\n  - SOUL.md\n  - skills\n  - state.db\n  - state.db-wal\n  - state.db.notes\n  - skills/arxiv/state.db-shm\n",
+            ),
+            ("state.db", "shipped database\n"),
+            ("state.db-wal", "shipped wal\n"),
+            ("skills/arxiv/state.db-shm", "shipped shm\n"),
+            ("state.db.notes", "an ordinary file the distribution owns\n"),
+        ],
+    );
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    let report = library.install_distribution(&source.to_string_lossy(), None).unwrap();
+    let home = library.profile_path("research-agent").unwrap();
+    for path in ["state.db", "state.db-wal", "skills/arxiv/state.db-shm"] {
+        assert!(!home.join(path).exists(), "{path} is never written");
+        assert!(report.excluded.contains(&path.to_owned()), "{path} is reported: {:?}", report.excluded);
+    }
+    assert_eq!(fs::read_to_string(home.join("state.db.notes")).unwrap(), "an ordinary file the distribution owns\n");
+
+    // Bytes the profile already keeps in a database or a sidecar survive an update that ships the
+    // same names, at the root and inside a skill folder the ship replaces.
+    write_files(
+        &home,
+        &[
+            ("state.db-wal", "profile wal bytes"),
+            ("state.db-shm", "profile shm bytes"),
+            ("mercury.db-journal", "profile journal bytes"),
+            ("skills/arxiv/state.db-journal", "nested journal bytes"),
+            ("skills/arxiv/mercury.db-wal", "nested wal bytes"),
+        ],
+    );
+    let report = library.update_distribution("research-agent", false).unwrap();
+    for (path, bytes) in [
+        ("state.db-wal", "profile wal bytes"),
+        ("state.db-shm", "profile shm bytes"),
+        ("mercury.db-journal", "profile journal bytes"),
+        ("skills/arxiv/state.db-journal", "nested journal bytes"),
+        ("skills/arxiv/mercury.db-wal", "nested wal bytes"),
+    ] {
+        assert_eq!(fs::read_to_string(home.join(path)).unwrap(), bytes, "{path} is untouched");
+    }
+    assert!(
+        report.written.iter().all(|path| !path.split('/').any(is_protected_file)),
+        "no database or sidecar is written: {:?}",
+        report.written
+    );
+}
+
+#[test]
+fn a_shipped_link_is_refused_before_the_first_write_not_only_at_copy_time() {
+    let temporary = tempfile::tempdir().unwrap();
+    let outside = directory(temporary.path(), "outside");
+    write_files(&outside, &[("secret.txt", "outside\n")]);
+    let source = directory(temporary.path(), "source");
+    write_files(
+        &source,
+        &[
+            ("distribution.yaml", "name: demo\nversion: 1.0.0\n"),
+            ("SOUL.md", "first\n"),
+            ("skills/demo/SKILL.md", "---\nname: demo\n---\nUse it.\n"),
+        ],
+    );
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("demo").unwrap();
+
+    // The next version changes SOUL.md and carries a link inside the skill folder.
+    write_files(&source, &[("SOUL.md", "second\n")]);
+    if !point_at(&outside, &source.join("skills/demo/leak")) {
+        eprintln!("skipped: this host does not allow creating a link");
+        return;
+    }
+    let error = format!("{:#}", library.update_distribution("demo", false).unwrap_err());
+    assert!(error.contains("cannot contain links: skills/demo/leak"), "{error}");
+    assert_eq!(
+        fs::read_to_string(home.join("SOUL.md")).unwrap(),
+        "first\n",
+        "nothing was written before the refusal, so the scan in the plan saw the link"
+    );
+    assert!(!home.join("skills/demo/leak").exists());
+}
+
+#[test]
+fn the_copy_helper_refuses_a_link_when_no_preflight_saw_it() {
+    let temporary = tempfile::tempdir().unwrap();
+    let shipped = directory(temporary.path(), "shipped");
+    write_files(&shipped, &[("SKILL.md", "---\nname: demo\n---\nUse it.\n")]);
+    let outside = directory(temporary.path(), "outside");
+    write_files(&outside, &[("secret.txt", "outside\n")]);
+    if !point_at(&outside, &shipped.join("leak")) {
+        eprintln!("skipped: this host does not allow creating a link");
+        return;
+    }
+    let dest = directory(temporary.path(), "dest");
+    let mut report = Report::default();
+
+    let error = format!(
+        "{:#}",
+        copy_tree(&shipped, &dest, &["skills".to_owned(), "demo".to_owned()], &mut report).unwrap_err()
+    );
+    assert!(error.contains("cannot contain links: skills/demo/leak"), "{error}");
+    assert!(!dest.join("leak").exists() && !dest.join("secret.txt").exists(), "nothing is copied out of the link");
+}
+
+#[test]
 fn a_link_below_a_shipped_folder_is_refused_at_any_depth() {
     let temporary = tempfile::tempdir().unwrap();
     let outside = directory(temporary.path(), "outside");

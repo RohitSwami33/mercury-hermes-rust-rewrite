@@ -51,17 +51,26 @@ const USER_ROOTS: [&str; 12] = [
     "state-snapshots",
 ];
 /// Files that hold or guard a credential. A distribution never writes one, at any depth.
-const CREDENTIAL_FILES: [&str; 9] = [
-    ".env",
-    "auth.json",
-    "accounts-oauth.json",
-    ".mercury-storage-key",
-    ".mercury-storage-key.lock",
-    "state.db",
-    "mercury.db",
-    "mercury.db-wal",
-    "mercury.db-shm",
-];
+const CREDENTIAL_FILES: [&str; 5] = [".env", "auth.json", "accounts-oauth.json", ".mercury-storage-key", ".mercury-storage-key.lock"];
+/// The SQLite databases a profile keeps, and the sidecars SQLite opens beside them: the write-ahead
+/// log, the shared-memory index and the rollback journal. A lookalike such as `mercury.db.notes` is
+/// an ordinary file a distribution may own.
+const DATABASES: [&str; 2] = ["state.db", "mercury.db"];
+const DATABASE_SIDECARS: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
+/// Whether one segment names a credential store, the storage key or a database with its sidecars.
+fn is_protected_file(part: &str) -> bool {
+    if CREDENTIAL_FILES.iter().any(|name| names(part, name)) {
+        return true;
+    }
+    DATABASES.iter().any(|database| {
+        DATABASE_SIDECARS.iter().any(|sidecar| {
+            part.len() == database.len() + sidecar.len()
+                && part.get(..database.len()).is_some_and(|head| head.eq_ignore_ascii_case(database))
+                && part.get(database.len()..).is_some_and(|tail| tail.eq_ignore_ascii_case(sidecar))
+        })
+    })
+}
 
 fn default_version() -> String {
     DEFAULT_VERSION.to_owned()
@@ -182,9 +191,8 @@ fn names(part: &str, name: &str) -> bool {
 /// Decide a profile-relative path against the documented ownership rules. `parts` are the path's
 /// segments below the profile root.
 pub fn ownership(parts: &[String]) -> Ownership {
-    let segment = |list: &[&str]| parts.iter().any(|part| list.iter().any(|name| names(part, name)));
     let root = |list: &[&str]| parts.first().is_some_and(|first| list.iter().any(|name| names(first, name)));
-    if segment(&CREDENTIAL_FILES) || root(&USER_ROOTS) {
+    if parts.iter().any(|part| is_protected_file(part)) || root(&USER_ROOTS) {
         return Ownership::Preserved;
     }
     // The installer's own identity: a distribution never replaces the id minted for the profile,
@@ -758,8 +766,9 @@ fn copy_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) -> Re
             continue;
         }
         let path = dest.join(entry.file_name());
-        // `walk` scans a folder it takes whole before planning it (`scan_links`), so a link below
-        // one is refused there, before the first write; this copy needs no second check.
+        // `walk` refuses a link below a shipped folder before the first write, and the check is
+        // repeated here because the source can change between the plan and the copy.
+        ensure!(!is_link(&entry)?, "A profile distribution cannot contain links: {}", child.join("/"));
         if entry.file_type()?.is_dir() {
             fs::create_dir_all(&path)?;
             copy_tree(&entry.path(), &path, &child, report)?;
