@@ -126,6 +126,9 @@ pub struct Manifest {
     /// Hashes of the last distributed skill files, excluding all operator-owned data.
     #[serde(default, skip_serializing_if = "Fingerprints::is_empty")]
     pub skill_files: Fingerprints,
+    /// The last accepted import can lag behind the installed distribution.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub imported_skills: std::collections::BTreeMap<String, ImportedSkill>,
 }
 
 impl Manifest {
@@ -622,19 +625,23 @@ fn payload(source: &Path, home: &Path, manifest: &mut Manifest, preserve_config:
             report.excluded.push(name);
         }
     }
-    // The cron merge is the one step that can still refuse shipped content, so it runs before any
-    // file is replaced: a refused job leaves the profile whole.
-    let store = steps.iter().position(|step| is_cron_store(step.rel()));
-    if let Some(index) = store {
+    // Validate the cron merge now, but keep it private until every review is valid.
+    let jobs = if let Some(index) = steps.iter().position(|step| is_cron_store(step.rel())) {
         let Step::File { src, .. } = steps.remove(index) else { unreachable!("the cron store is a file") };
-        report.jobs = merge_jobs(&src, home)?;
-    }
+        let (ids, file) = merge_jobs(&src, home)?;
+        report.jobs = ids;
+        Some(file)
+    } else { None };
     for skill in &prepared {
         if let Some(edit) = &skill.edit {
-            propose_update(home, &skill.key, edit, &mut report)?;
+            let state = manifest.imported_skills.get_mut(&skill.key).context("Missing import baseline")?;
+            propose_update(home, &skill.key, edit, state, &mut report)?;
         }
     }
     for skill in prepared { skill.publish(home)?; }
+    if let Some(jobs) = jobs {
+        jobs.persist(home.join(CRON_ROOT).join(CRON_STORE)).context("Could not write the merged cron/jobs.json")?;
+    }
     for step in &steps {
         write(home, step, preserve_config, &mut report)?;
     }
@@ -676,23 +683,47 @@ struct PreparedSkill {
     dest: PathBuf,
     key: String,
     edit: Option<Operation>,
+    before: Option<LocalTree>,
 }
 
 const SWAP: &str = ".mercury-skill-swap";
+
+type LocalTree = std::collections::BTreeMap<PathBuf, String>;
+
+fn local_tree(root: &Path, key: &str) -> Result<LocalTree> {
+    let mut files = LocalTree::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(relative) = pending.pop() {
+        let directory = root.join(&relative);
+        ensure!(!is_link_path(&directory)?, "Cannot update a linked skill directory");
+        for entry in sorted(&directory)? {
+            let path = relative.join(entry.file_name());
+            ensure!(!is_link(&entry)?, "{key}/{} is a link in this profile; move it before updating", path.to_string_lossy().replace('\\', "/"));
+            if entry.file_type()?.is_dir() {
+                files.insert(path.clone(), String::new());
+                pending.push(path);
+            } else {
+                files.insert(path, fingerprint(&entry.path())?);
+            }
+        }
+    }
+    Ok(files)
+}
 
 impl PreparedSkill {
     fn publish(self, home: &Path) -> Result<()> {
         let fresh = self.stage.path().join("tree");
         fs::create_dir_all(self.dest.parent().context("A skill needs a parent")?)?;
-        if !self.dest.try_exists()? {
+        let Some(before) = self.before else {
+            ensure!(!self.dest.try_exists()?, "Skill appeared while preparing the update. Retry");
             return Ok(fs::rename(fresh, self.dest)?);
-        }
+        };
         // Reserve the backup exclusively. Never reuse somebody else's destination.
         let retired = tempfile::Builder::new().prefix(SWAP).rand_bytes(0).tempdir_in(home)?;
         fs::write(retired.path().join("target"), self.key)?;
         let old = retired.path().join("tree");
         fs::rename(&self.dest, &old).with_context(|| format!("Could not replace {}", self.dest.display()))?;
-        swap_in(&fresh, &self.dest, &old, retired)
+        swap_in(&fresh, &self.dest, &old, retired, &before)
     }
 }
 
@@ -710,14 +741,14 @@ fn recover_skill(home: &Path, steps: &[Step]) -> Result<()> {
         .context("Skill backup does not match the distribution. Review the backup before updating")?;
     let dest = joined(home, step.rel());
     if !dest.try_exists()? {
-        ensure!(old.is_dir() && old.join(SKILL_FILE).is_file(), "Incomplete skill backup");
+        ensure!(old.is_dir(), "Incomplete skill backup");
         scan_links(&old, step.rel())?;
         fs::rename(&old, &dest)?;
     }
     // Preserve the previous revision after an interrupted publication for operator review.
     let recovered = tempfile::Builder::new().prefix(".recovered-skill-").tempdir_in(home)?;
     fs::rename(slot, recovered.path().join("backup"))?;
-    recovered.keep();
+    let _ = recovered.keep();
     Ok(())
 }
 
@@ -750,31 +781,61 @@ fn prepare_skills(home: &Path, steps: &[Step], manifest: &mut Manifest, report: 
             let staged = fresh.join(&file[key.len()+1..]);
             manifest.skill_files.insert(file.clone(), fingerprint(&staged)?);
         }
-        let edit = managed_update(home, &key, &fresh, &previous, &manifest.skill_files)?;
-        if dest.is_dir() {
+        let edit = managed_update(home, &key, &fresh, &previous, manifest, report)?;
+        let before = dest.try_exists()?.then(|| local_tree(&dest, &key)).transpose()?;
+        if before.is_some() {
             let mut carry = Carry { previous: &previous, incoming: &mut manifest.skill_files, report };
             carry.collect(&dest, &fresh, rel)?;
         }
-        prepared.push(PreparedSkill { stage, dest, key, edit });
+        prepared.push(PreparedSkill { stage, dest, key, edit, before });
     }
     Ok(prepared)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedSkill {
+    accepted: Fingerprints,
+    offered: Fingerprints,
+    pending: Option<String>,
+}
+
 // Only a previously imported, matching guide identifies a managed copy. A plugin
 // document, a protected skill or a name alone never grants distribution ownership.
-fn managed_update(home: &Path, key: &str, fresh: &Path, previous: &Fingerprints, incoming: &Fingerprints) -> Result<Option<Operation>> {
-    let Some(guide) = previous.get(&format!("{key}/{SKILL_FILE}")) else { return Ok(None) };
+fn managed_update(home: &Path, key: &str, fresh: &Path, previous: &Fingerprints, manifest: &mut Manifest, report: &mut Report) -> Result<Option<Operation>> {
+    use mercury_engine::managed_skills::ReviewStatus;
+    let guide = format!("{key}/{SKILL_FILE}");
+    if !previous.contains_key(&guide) { return Ok(None); }
     let name = key.rsplit('/').next().unwrap_or(key);
     let store = Store::new(home);
     if !store.list(false)?.iter().any(|s| s.name == name && s.origin == "profile_import" && !s.protected) {
         return Ok(None);
     }
     let current = store.read_snapshot(name)?;
-    if !current.files.get(SKILL_FILE).is_some_and(|text| sha256(text.as_bytes()) == *guide) {
+    let prefix = format!("{key}/");
+    let subset = |files: &Fingerprints| files.iter().filter(|(k, _)| k.starts_with(&prefix))
+        .map(|(k, v)| (k.clone(), v.clone())).collect();
+    let state = manifest.imported_skills.entry(key.to_owned())
+        .or_insert_with(|| ImportedSkill { accepted: subset(previous), ..Default::default() });
+    if let Some(id) = state.pending.take() {
+        match store.review(&id)?.status {
+            ReviewStatus::Pending => {
+                report.managed_reviews.push(id.clone());
+                state.pending = Some(id);
+                return Ok(None);
+            }
+            ReviewStatus::Approved => state.accepted = std::mem::take(&mut state.offered),
+            ReviewStatus::Rejected => {}
+        }
+    }
+    if current.files.get(SKILL_FILE).map(|s| sha256(s.as_bytes())).as_ref() != state.accepted.get(&guide) {
         return Ok(None);
     }
+    let offered = subset(&manifest.skill_files);
+    if offered == state.offered { return Ok(None); }
+    state.offered = offered;
+    let incoming = &state.offered;
+    let previous = &state.accepted;
     let mut files = vec![];
-    let prefix = format!("{key}/");
     for (path, digest) in incoming {
         let Some(relative) = path.strip_prefix(&prefix) else { continue };
         if previous.get(path) == Some(digest) { continue; }
@@ -795,12 +856,13 @@ fn managed_update(home: &Path, key: &str, fresh: &Path, previous: &Fingerprints,
     }))
 }
 
-fn propose_update(home: &Path, key: &str, edit: &Operation, report: &mut Report) -> Result<()> {
+fn propose_update(home: &Path, key: &str, edit: &Operation, state: &mut ImportedSkill, report: &mut Report) -> Result<()> {
     let fingerprint = sha256(&serde_json::to_vec(edit)?);
     let request = sha256(format!("distribution-skill\0{}\0{key}\0{fingerprint}", report.source).as_bytes());
     let source = ProposalSource { origin: ProposalOrigin::ProfileImport, session_id: None };
     let review = Store::new(home).propose_command_from(&request, &fingerprint, vec![edit.clone()], source)?;
     if review.status == mercury_engine::managed_skills::ReviewStatus::Pending {
+        state.pending = Some(review.id.clone());
         report.managed_reviews.push(review.id);
     }
     Ok(())
@@ -881,8 +943,13 @@ impl Carry<'_> {
 /// that recreates `dest` in between makes both renames fail; the retired folder is then the only
 /// copy of the profile's tree, so it is kept on disk (`TempDir::keep`) and named in the error with
 /// both failures, and whatever the other writer put at `dest` is left alone.
-fn swap_in(fresh: &Path, dest: &Path, old: &Path, retired: tempfile::TempDir) -> Result<()> {
-    if let Err(error) = fs::rename(fresh, dest) {
+fn swap_in(fresh: &Path, dest: &Path, old: &Path, retired: tempfile::TempDir, before: &LocalTree) -> Result<()> {
+    let publish = || -> Result<()> {
+        ensure!(&local_tree(old, "retired")? == before, "Skill changed while preparing the update. Retry");
+        fs::rename(fresh, dest)?;
+        Ok(())
+    };
+    if let Err(error) = publish() {
         return match fs::rename(old, dest) {
             Ok(()) => Err(error).with_context(|| format!("Could not write {}", dest.display())),
             Err(restore) => {
@@ -1012,7 +1079,7 @@ struct JobStore {
 /// Merge a distribution's cron definitions by job id. Shipped definitions refresh in place and
 /// every job keeps the installer's own run state; a newly shipped job arrives paused, so nothing
 /// starts running behind the operator's back.
-fn merge_jobs(shipped: &Path, home: &Path) -> Result<Vec<String>> {
+fn merge_jobs(shipped: &Path, home: &Path) -> Result<(Vec<String>, tempfile::NamedTempFile)> {
     let shipped_bytes = fs::read(shipped).with_context(|| format!("Could not read {}", shipped.display()))?;
     let shipped: JobStore = serde_json::from_slice(&shipped_bytes).context("The distribution's cron/jobs.json is not valid JSON")?;
     let store = home.join(CRON_ROOT).join(CRON_STORE);
@@ -1055,8 +1122,7 @@ fn merge_jobs(shipped: &Path, home: &Path) -> Result<Vec<String>> {
     use std::io::Write as _;
     let mut file = tempfile::NamedTempFile::new_in(home.join(CRON_ROOT))?;
     file.write_all(&body)?;
-    file.persist(&store).context("Could not write the merged cron/jobs.json")?;
-    Ok(ids)
+    Ok((ids, file))
 }
 
 /// The `.env.EXAMPLE` body for a manifest that lists its environment.
@@ -1120,6 +1186,7 @@ impl Library {
         manifest.source = staged.provenance.clone();
         manifest.installed_at = stamp();
         manifest.skill_files.clear();
+        manifest.imported_skills.clear();
         let report = payload(&staged.root, &home, &mut manifest, false)?;
         manifest.write(&home)?;
         fs::rename(&home, &target).context("Could not add the installed profile")?;
@@ -1141,6 +1208,7 @@ impl Library {
         manifest.source = existing.source;
         manifest.installed_at = stamp();
         manifest.skill_files = existing.skill_files;
+        manifest.imported_skills = existing.imported_skills;
         let report = payload(&staged.root, &home, &mut manifest, !force_config)?;
         manifest.write(&home)?;
         Ok(report)
