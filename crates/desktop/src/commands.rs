@@ -8,7 +8,7 @@
 
 use crate::i18n::tr;
 use crate::appearance::text;
-use crate::ui;
+use crate::{Screen, ui};
 use iced::{
     Alignment, Border, Color, Element, Fill, Length, Padding, Shadow, Task, Vector, keyboard,
     widget::{
@@ -26,10 +26,9 @@ pub enum Command {
     Settings,
     Capabilities,
     Artifacts,
-    Routines,
-    Starmap,
+    Navigate(Screen),
     OpenFolder,
-    SessionsImport,
+    AttachFile,
     Models,
     Accounts,
     About,
@@ -37,7 +36,6 @@ pub enum Command {
     ToggleStatusbar,
     ToggleHud,
     TogglePet,
-    PetGallery,
     FlipPanes,
     Files,
     Review,
@@ -79,6 +77,7 @@ impl fmt::Debug for Message {
 pub struct Context {
     pub running: bool,
     pub composer_has_text: bool,
+    pub can_attach: bool,
     pub queued: bool,
     pub terminal_visible: bool,
 }
@@ -128,7 +127,7 @@ impl Item {
         }
         let alias = match self.command {
             Command::Artifacts => Some("Library"),
-            Command::Routines => Some("Cron jobs"),
+            Command::Navigate(Screen::Cron) => Some("Cron jobs"),
             _ => None,
         };
         let mut best = 0;
@@ -144,9 +143,9 @@ impl Item {
 }
 
 macro_rules! item {
-    ($command:ident,$group:ident,$label:literal,$keys:expr,$combo:expr,$icon:literal) => {
+    ($command:ident $(($screen:expr))?,$group:ident,$label:literal,$keys:expr,$combo:expr,$icon:literal) => {
         Item {
-            command: Command::$command,
+            command: Command::$command $(($screen))?,
             group: Group::$group,
             label: $label,
             keywords: $keys,
@@ -184,7 +183,7 @@ const ITEMS: &[Item] = &[
     ),
     item!(Artifacts, GoTo, "Artifacts", &[], None, "files"),
     item!(
-        Routines,
+        Navigate(Screen::Cron),
         GoTo,
         "Routines",
         &["scheduled", "jobs", "cron"],
@@ -192,7 +191,7 @@ const ITEMS: &[Item] = &[
         "watch"
     ),
     item!(
-        Starmap,
+        Navigate(Screen::Starmap),
         GoTo,
         "Star map",
         &[
@@ -217,6 +216,7 @@ const ITEMS: &[Item] = &[
         Some("mod+o"),
         "folder-opened"
     ),
+    item!(AttachFile, Commands, "Attach file…", &["attachment", "upload", "image"], None, "files"),
     // Working view actions reuse the official keybind action copy. The terminal
     // toggle preserves the contribution's keepOpen and truthful state detail.
     item!(
@@ -228,7 +228,7 @@ const ITEMS: &[Item] = &[
         "layout-sidebar-left"
     ),
     item!(ToggleStatusbar, Commands, "Toggle status bar", &["status", "bar", "show", "hide"], Some("mod+shift+s"), "layout-panel"),
-    item!(PetGallery, Commands, "Pet gallery", &["pet", "adopt", "petdex", "mascot"], None, "smiley"),
+    item!(Navigate(Screen::Pets), Commands, "Pet gallery", &["pet", "adopt", "petdex", "mascot"], None, "smiley"),
     item!(TogglePet, Commands, "Toggle desktop pet", &["pet", "mascot", "egg", "companion", "overlay"], None, "smiley"),
     item!(ToggleHud, Commands, "Toggle HUD mode", &["hud", "floating", "overlay", "spotlight", "band"], Some("mod+shift+h"), "comment-discussion"),
     item!(
@@ -299,7 +299,7 @@ const ITEMS: &[Item] = &[
         "play"
     ),
     item!(
-        SessionsImport,
+        Navigate(Screen::Import),
         CommandCenter,
         "Import session",
         &["import", "claude", "codex", "conversation"],
@@ -475,6 +475,7 @@ impl Commands {
     fn visible(&self) -> Vec<&'static Item> {
         let allowed = |item: &&Item| match item.command {
             Command::NewSession | Command::OpenFolder => !self.context.running,
+            Command::AttachFile => self.context.can_attach,
             Command::Stop => self.context.running,
             Command::QueueCurrent => self.context.composer_has_text,
             Command::ResumeQueue => self.context.queued && !self.context.running,
@@ -759,6 +760,11 @@ mod tests {
                 let _ = palette.update(Message::Query(term.to_owned()));
                 assert_eq!(palette.selected_command(), Some(Command::NewTerminal));
             }
+            palette.set_context(Context { can_attach: true, ..Context::default() });
+            for term in ["attach file", "upload", tr("Attach file…")] {
+                let _ = palette.update(Message::Query(term.into()));
+                assert_eq!(palette.selected_command(), Some(Command::AttachFile));
+            }
             for item in ITEMS {
                 assert_ne!(tr(item.label), item.label, "missing translation for {}", item.label);
             }
@@ -779,9 +785,9 @@ mod tests {
             for (query, command, classic, portal) in [
                 (library, Command::Artifacts, artifacts, library),
                 (artifacts, Command::Artifacts, artifacts, library),
-                (routines, Command::Routines, routines, routines),
-                (cron, Command::Routines, routines, routines),
-                (map, Command::Starmap, map, map),
+                (routines, Command::Navigate(Screen::Cron), routines, routines),
+                (cron, Command::Navigate(Screen::Cron), routines, routines),
+                (map, Command::Navigate(Screen::Starmap), map, map),
             ] {
                 let _ = palette.update(Message::Query(query.into()));
                 let results = palette.visible();
@@ -803,6 +809,7 @@ mod tests {
             for (query, screen) in [
                 ("scheduled jobs", Screen::Cron),
                 ("constellation", Screen::Starmap),
+                ("pet gallery", Screen::Pets),
                 ("library", Screen::Artifacts),
             ] {
                 let _ = app.update(AppMessage::OpenCommands);
@@ -943,9 +950,9 @@ mod tests {
         let _ = palette.update(Message::Next);
         assert_eq!(palette.selected_command(), first);
         let _ = palette.update(Message::Query("import".into()));
-        assert_eq!(palette.selected_command(), Some(Command::SessionsImport));
+        assert_eq!(palette.selected_command(), Some(Command::Navigate(Screen::Import)));
         let (_, action) = palette.update(Message::Activate);
-        assert_eq!(action, Some(Command::SessionsImport));
+        assert_eq!(action, Some(Command::Navigate(Screen::Import)));
         assert!(!palette.is_open());
         let (_, action) = palette.update(Message::Activate);
         assert!(action.is_none());

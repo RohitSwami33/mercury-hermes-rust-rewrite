@@ -116,6 +116,12 @@ pub(super) fn choose() -> Result<Option<PathBuf>, String> {
 }
 
 impl super::Mercury {
+    pub(super) fn can_attach_file(&self) -> bool {
+        self.screen == super::Screen::Chat && !self.onboarding.open && self.current.as_ref().is_some_and(|chat| {
+            !self.draft_files.picking(&chat.id, self.run_id) && !self.draft_files.archiving(&chat.id, self.run_id)
+        })
+    }
+
     pub(super) fn attachment_action(&mut self, action: Action) -> iced::Task<super::Message> {
         use super::Message;
         use iced::Task;
@@ -426,6 +432,48 @@ mod tests {
             let file = Attachment::capture(&chat.directory, &path).unwrap();
             let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, app.draft_epoch, Ok(file.clone())));
             assert_eq!(DraftFiles::load(&chat.directory).unwrap().files, vec![file]);
+        });
+    }
+
+    #[test]
+    fn keyboard_file_selection_uses_the_current_draft_and_cancel_keeps_it() {
+        use crate::commands::{Command, Message as Palette};
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let chat = open_chat(&mut app, "Keyboard attachment");
+            app.onboarding.open = true;
+            assert!(!app.palette_context().can_attach);
+            app.onboarding.open = false;
+            app.draft_files.archive_pending = Some((chat.id.clone(), app.run_id));
+            assert!(!app.palette_context().can_attach);
+            app.draft_files.archive_pending = None;
+            app.composer = text_editor::Content::with_text("Unsaved draft");
+            let _ = app.update(Message::OpenCommands);
+            let _ = app.update(Message::Commands(Palette::Query("attach file".into())));
+            assert_eq!(app.commands.selected_command(), Some(Command::AttachFile));
+            use iced::keyboard::{self, Key, key::{Named, NativeCode, Physical}};
+            let enter = keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+                physical_key: Physical::Unidentified(NativeCode::Unidentified),
+                location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(),
+                text: None, repeat: false,
+            };
+            let _ = app.dispatch_keyboard(enter.clone(), iced::event::Status::Captured);
+            assert!(app.commands.is_open(), "an IME may own Enter");
+            // Dropping the task keeps the native picker closed in this fixture.
+            let _ = app.dispatch_keyboard(enter, iced::event::Status::Ignored);
+            assert!(!app.commands.is_open());
+            assert!(app.draft_files.picking(&chat.id, app.run_id));
+            assert!(!app.palette_context().can_attach);
+            let _ = app.attachment_action(Action::Selected(chat.id.clone(), app.run_id, app.draft_epoch, Ok(None)));
+            assert!(app.palette_context().can_attach);
+            assert_eq!(app.composer.text(), "Unsaved draft");
+
+            let _ = app.update(Message::OpenCommands);
+            app.screen = crate::Screen::Provider;
+            let _ = app.update(Message::Commands(Palette::Choose(Command::AttachFile)));
+            assert!(app.commands.is_open());
+            assert!(!app.draft_files.picking(&chat.id, app.run_id));
         });
     }
 
