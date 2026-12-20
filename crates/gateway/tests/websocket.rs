@@ -3340,7 +3340,7 @@ async fn an_interrupting_send_runs_before_existing_queued_work_and_alone() {
 
 #[tokio::test]
 async fn an_interrupting_send_waits_behind_prompts_the_user_parked() {
-    let provider = Provider::start().await;
+    let provider = Provider::start_observing_requests().await;
     let root = TempDir::new().unwrap();
     let gateway = provider.gateway(&root).await;
     let mut client = Client::native(&gateway).await;
@@ -3391,6 +3391,32 @@ async fn an_interrupting_send_waits_behind_prompts_the_user_parked() {
             (replacement["admission_id"].as_str().unwrap(), "queued")
         ]
     );
+
+    // Resuming the queue restores admission order: the prompt that was parked runs first and
+    // completes on its own, before the replacement that was admitted while it was parked.
+    client.ok("prompt.resume_queue", json!({"session_id":sid})).await;
+    let first_done = client.event_with_timeout("message.complete", 20).await;
+    assert_eq!(first_done["payload"]["status"], "complete", "{first_done}");
+    let second_done = client.event_with_timeout("message.complete", 20).await;
+    assert_eq!(second_done["payload"]["status"], "complete", "{second_done}");
+    let prompts: Vec<String> = {
+        let requests = provider.observed_requests.as_ref().unwrap().lock().unwrap();
+        requests
+            .iter()
+            .filter_map(|request| {
+                request["messages"]
+                    .as_array()?
+                    .iter()
+                    .filter(|message| message["role"] == "user")
+                    .filter_map(|message| message["content"].as_str())
+                    .last()
+                    .map(str::to_owned)
+            })
+            .collect()
+    };
+    assert_eq!(prompts.len(), 3, "each prompt is its own turn: {prompts:?}");
+    assert!(prompts[1].contains("waiting"), "the parked prompt runs first: {prompts:?}");
+    assert!(prompts[2].contains("replace that"), "the replacement runs after it: {prompts:?}");
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }

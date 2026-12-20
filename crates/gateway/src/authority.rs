@@ -68,9 +68,13 @@ pub(super) struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_epoch: Option<u64>,
     /// An interrupting send's own admission: it takes the next execution slot ahead of
-    /// older queued work and runs alone, because the turn it replaced stopped for it.
+    /// older queued work. Parking releases that claim, because the queue it claimed against
+    /// was suspended; the admission is still a replacement and still runs alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) priority: bool,
+    /// The admission replaced a running turn, so it never joins another prompt's batch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) replacement: bool,
     pub(super) status: String,
     pub(super) outcome: Option<String>,
     pub(super) result: Option<Value>,
@@ -372,6 +376,7 @@ impl Authority {
                 id: new_id(),
                 input_id: Some(format!("legacy-queue-v1-{}", entry.id)),
                 priority: false,
+                replacement: false,
                 sequence: self.receipts.len() as u64 + 1,
                 text: entry.text,
                 original_text_digest: None,
@@ -517,9 +522,21 @@ impl Authority {
         }
     }
 
+    /// A replacement admitted while a parked row waited claimed a slot that row holds. Once the
+    /// row returns to the queue it keeps its place ahead of the replacement, so the replacement
+    /// loses that claim; it still carries `replacement`, so it never joins a batch either way.
+    fn release_parked_claims(next: &mut Authority, resumed: usize) {
+        for later in next.receipts.iter_mut().skip(resumed + 1) {
+            later.priority = false;
+        }
+    }
+
     pub(super) fn park_queued(&mut self) {
         for receipt in self.receipts.iter_mut().filter(|receipt| receipt.status == "queued") {
             receipt.status = "parked".into();
+            // Parking suspends the queue the replacement claimed its slot against, so the claim
+            // does not survive the resume: the resumed queue runs in admission order again.
+            receipt.priority = false;
         }
     }
 
@@ -586,7 +603,7 @@ impl Authority {
         }
         // An interrupting admission is a whole execution of its own: the turn it replaced
         // stopped for it, and the waiting batch drains unchanged afterwards.
-        let plan = if drain && !head.priority {
+        let plan = if drain && !head.priority && !head.replacement {
             self.drain_plan(head_index, admits)
         } else {
             vec![head_index]
@@ -1084,7 +1101,7 @@ impl Shared {
         authority.generation += 1;
         authority.receipts.push_back(Receipt {
             loop_occurrence: None,
-            id: new_id(), input_id: Some(source), text: turn.prompt.clone(), priority: false, original_text_digest: None, attachments: turn.attachments.clone(),
+            id: new_id(), input_id: Some(source), text: turn.prompt.clone(), priority: false, replacement: false, original_text_digest: None, attachments: turn.attachments.clone(),
             rewound_attachments_digest: None,
             model: turn.model.clone(), options: GenerationOptions::default(), admitted_endpoint: None, sequence: authority.receipts.len() as u64 + 1,
             generation: authority.generation, owner_epoch: Some(self.authority_epoch), status: "terminal".into(), outcome: Some("published".into()),
@@ -1182,6 +1199,7 @@ impl Shared {
             },
             text,
             priority: interrupt.priority(),
+            replacement: interrupt.priority(),
             original_text_digest: None,
             attachments,
             rewound_attachments_digest: None,
@@ -1660,6 +1678,7 @@ impl Shared {
             let mut sequence = root.sequence;
             for receipt in next.receipts.iter_mut().skip(index + 1) { sequence += 1; receipt.sequence = sequence; }
         }
+        Authority::release_parked_claims(next, index);
         Ok(root)
     }
 

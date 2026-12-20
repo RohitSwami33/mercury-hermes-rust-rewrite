@@ -28,6 +28,7 @@ mod tests {
             client_turn: None,
             owner_epoch: None,
             priority: false,
+            replacement: false,
             status: "queued".into(),
             outcome: None,
             result: None,

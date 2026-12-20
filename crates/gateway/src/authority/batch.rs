@@ -146,7 +146,7 @@ impl Authority {
         let mut attachments = head.attachments.clone();
         for (index, member) in self.receipts.iter().enumerate().skip(head_index + 1) {
             // The route generation is part of the scope, so a moved route already ends it.
-            if member.status != "queued" {
+            if member.status != "queued" || member.replacement {
                 break;
             }
             let Some((member_scope, sender)) = Self::drain_key(member) else { break };
