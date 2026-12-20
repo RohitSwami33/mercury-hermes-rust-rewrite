@@ -122,6 +122,44 @@ plugins:
 }
 
 #[test]
+fn messaging_review_finds_package_directories_without_config_or_credentials() {
+    let source = tempfile::tempdir().unwrap();
+    let root = source.path();
+    fs::write(root.join("config.yaml"), "{}").unwrap();
+    for name in ["platforms/lark", "feishu-platform", "weixin-platform", "platforms/qqbot",
+        "platforms/wecom_callback", "dingtalk-platform", "platforms/yuanbao", "unrelated-platform"] {
+        fs::create_dir_all(root.join("plugins").join(name)).unwrap();
+    }
+    fs::write(root.join("plugins/lark"), "not a package").unwrap();
+    let preview = preview_upstream_profile(root).unwrap();
+    let (_dir, target) = library();
+    let report = target.import_upstream_profile(root, &preview).unwrap();
+    for rows in [&preview.items, &report.pending] {
+        let bindings: Vec<_> = rows.iter().filter(|i| i.origin.starts_with("upstream:platform:")).collect();
+        assert_eq!(bindings.len(), 6);
+        for (key, path, labs) in [
+            ("feishu", "plugins/platforms/lark", false),
+            ("qqbot", "plugins/platforms/qqbot", false),
+            ("weixin", "plugins/weixin-platform", false),
+            ("wecom_callback", "plugins/platforms/wecom_callback", true),
+            ("dingtalk", "plugins/dingtalk-platform", true),
+            ("yuanbao", "plugins/platforms/yuanbao", true),
+        ] {
+            let row = bindings.iter().find(|r| r.origin == format!("upstream:platform:{key}")).unwrap();
+            assert!(row.reason.contains(path));
+            assert_eq!(row.reason.contains("Labs"), labs);
+            assert_eq!(row.disposition, Disposition::Skip);
+            assert!(row.destination.is_none());
+        }
+        assert!(bindings.iter().any(|r| r.reason.contains("plugins/feishu-platform")));
+        assert!(!bindings.iter().any(|r| r.reason.contains("plugins/lark")));
+    }
+    assert!(!target.root().join("plugins").exists());
+    fs::create_dir_all(root.join("plugins/qqbot-platform")).unwrap();
+    assert!(target.import_upstream_profile(root, &preview).is_err());
+}
+
+#[test]
 fn messaging_review_reports_invalid_gateway_shapes_and_ignores_unrelated_plugins() {
     let source = tempfile::tempdir().unwrap();
     let root = source.path();
