@@ -58,7 +58,7 @@
     "crates/desktop/src/terminal.rs#navigation_key": 26,
     "crates/desktop/src/terminal.rs#update": 44,
     "crates/desktop/src/ui.rs#chat": 26,
-    "crates/desktop/src/ui.rs#composer_view": 66,
+    "crates/desktop/src/ui.rs#composer_view": 49,
     "crates/desktop/src/ui.rs#cron_section": 35,
     "crates/desktop/src/ui.rs#icon": 93,
     "crates/desktop/src/ui.rs#sidebar": 37,

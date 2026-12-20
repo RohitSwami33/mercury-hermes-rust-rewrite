@@ -1160,26 +1160,7 @@ impl Mercury {
         let height = (lines * appearance::chat_size(18.0) + 8.0).clamp(26.0, appearance::chat_size(150.0));
         let editor = widget::text_editor(&self.composer).id(COMPOSER_ID).on_action(Message::Edit)
             .placeholder(composer_placeholder(self.current.as_ref().map(|c| c.id.as_str()), self.history.turns.is_empty())).font(appearance::font()).size(appearance::chat_size(13.0)).line_height(1.38).padding([4, 3]).height(height)
-            .key_binding(move |press| {
-                use keyboard::key::Named;
-                if !matches!(press.status, text_editor::Status::Focused { .. }) { return None; }
-                // While the slash popup is open it owns the arrows, Tab, Enter and Escape.
-                if slash_open && !press.modifiers.command() && !press.modifiers.shift() {
-                    match press.key {
-                        keyboard::Key::Named(Named::ArrowUp) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Up))),
-                        keyboard::Key::Named(Named::ArrowDown) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Down))),
-                        keyboard::Key::Named(Named::Tab | Named::Enter) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Accept))),
-                        keyboard::Key::Named(Named::Escape) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Dismiss))),
-                        _ => {}
-                    }
-                }
-                let bound = bindings.action_for_key(&press.key, press.physical_key, press.modifiers, true).is_some();
-                if composer_yields_key(capturing_shortcut, bound) { None }
-                else if let Some(message) = composer_enter(&press.key, press.modifiers) { Some(text_editor::Binding::Custom(message)) }
-                else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::SHIFT { Some(text_editor::Binding::Paste) }
-                else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::CTRL { Some(text_editor::Binding::Copy) }
-                else { text_editor::Binding::from_key_press(press) }
-            }).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
+            .key_binding(move |press| composer_binding(press, slash_open, capturing_shortcut, &bindings)).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
         let has_payload = self.composer_has_payload();
         let show_stop = self.running && !has_payload;
         let mut action = button(icon(if show_stop { "primitive-square" } else { "arrow-up" }, 14, p.background)).width(26).height(26).padding(6).style(send_button);
@@ -1658,10 +1639,34 @@ impl<'a> markdown::Viewer<'a, Message> for Reply {
 #[path = "tool_summary_view_tests.rs"]
 mod tool_summary_view_tests;
 
-/// A key the host already owns — one pressed while a shortcut is being captured, or one that has
-/// a binding — never reaches the composer's own Enter, Insert or native binding decision.
-fn composer_yields_key(capturing_shortcut: bool, bound: bool) -> bool {
-    capturing_shortcut || bound
+/// The composer editor's key decision: the slash popup and the host's own shortcuts answer first,
+/// then Enter sends, queues, resumes or replaces, Insert pastes or copies, and every other key is
+/// the editor's own. The widget calls this for each press, so it is also what the tests drive.
+fn composer_binding(
+    press: text_editor::KeyPress,
+    slash_open: bool,
+    capturing_shortcut: bool,
+    bindings: &shortcuts::Bindings,
+) -> Option<text_editor::Binding<Message>> {
+    use keyboard::key::Named;
+    if !matches!(press.status, text_editor::Status::Focused { .. }) { return None; }
+    // While the slash popup is open it owns the arrows, Tab, Enter and Escape.
+    if slash_open && !press.modifiers.command() && !press.modifiers.shift() {
+        match press.key {
+            keyboard::Key::Named(Named::ArrowUp) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Up))),
+            keyboard::Key::Named(Named::ArrowDown) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Down))),
+            keyboard::Key::Named(Named::Tab | Named::Enter) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Accept))),
+            keyboard::Key::Named(Named::Escape) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Dismiss))),
+            _ => {}
+        }
+    }
+    // A key the host owns — pressed while a shortcut is being captured, or carrying a binding —
+    // never reaches the composer's own Enter, Insert or native decision.
+    if capturing_shortcut || bindings.action_for_key(&press.key, press.physical_key, press.modifiers, true).is_some() { None }
+    else if let Some(message) = composer_enter(&press.key, press.modifiers) { Some(text_editor::Binding::Custom(message)) }
+    else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::SHIFT { Some(text_editor::Binding::Paste) }
+    else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::CTRL { Some(text_editor::Binding::Copy) }
+    else { text_editor::Binding::from_key_press(press) }
 }
 
 /// What Enter does in the composer: Alt+Enter replaces the running reply with the draft,
@@ -1684,13 +1689,38 @@ fn composer_enter(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option
     }
 }
 
+/// One composer key press, focused, as the widget would report it.
+fn composer_press(key: keyboard::Key, code: keyboard::key::Code, modifiers: keyboard::Modifiers) -> text_editor::KeyPress {
+    text_editor::KeyPress {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Code(code),
+        modifiers,
+        text: None,
+        status: text_editor::Status::Focused { is_hovered: false },
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn a_captured_or_bound_key_never_reaches_the_composer() {
-    assert!(composer_yields_key(true, false), "a shortcut being captured owns every key");
-    assert!(composer_yields_key(false, true), "a bound shortcut is the host's");
-    assert!(composer_yields_key(true, true));
-    assert!(!composer_yields_key(false, false), "an unbound key is the composer's own");
+    use keyboard::{Modifiers, key::Named};
+    let bindings = shortcuts::Bindings::default();
+    let enter = || composer_press(keyboard::Key::Named(Named::Enter), keyboard::key::Code::Enter, Modifiers::empty());
+    let debug = |press: text_editor::KeyPress| format!("{:?}", composer_binding(press, false, false, &bindings));
+
+    // Capturing a shortcut owns every key, including the one the composer would send with.
+    assert_eq!(format!("{:?}", composer_binding(enter(), false, true, &bindings)), "None",
+        "a shortcut being captured swallows Enter");
+    // A key that already has a binding is the host's, so it never types into the composer.
+    let bound = composer_press(keyboard::Key::Character("k".into()), keyboard::key::Code::KeyK, Modifiers::COMMAND);
+    assert!(bindings.action_for_key(&bound.key, bound.physical_key, bound.modifiers, true).is_some(),
+        "test premise: mod+K is bound, and allowed inside the composer");
+    assert_eq!(format!("{:?}", composer_binding(bound, false, false, &bindings)), "None", "a bound shortcut is the host's");
+    // Control: with neither capture nor a binding, Enter is the composer's to send.
+    assert_eq!(debug(enter()), "Some(Custom(Send))");
+    // The slash popup still owns Enter while it is open.
+    assert_eq!(format!("{:?}", composer_binding(enter(), true, false, &bindings)), "Some(Custom(Slash))");
 }
 
 #[cfg(test)]

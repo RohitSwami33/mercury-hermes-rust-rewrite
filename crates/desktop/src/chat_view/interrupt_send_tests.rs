@@ -75,6 +75,14 @@ fn an_interrupting_send_names_the_running_turn_and_never_queues() {
 }
 
 #[test]
+fn only_a_running_ordinary_send_joins_the_queue() {
+    assert!(queue_flag(true, None), "a running ordinary send waits behind the reply");
+    assert!(!queue_flag(false, None), "an idle send runs now");
+    assert!(!queue_flag(true, Some("turn-one")), "a replacement never queues behind the turn it replaces");
+    assert!(!queue_flag(false, Some("turn-one")));
+}
+
+#[test]
 fn an_interrupting_send_reuses_its_submission_identity_after_a_lost_acknowledgement() {
     crate::interaction_tests::isolated_ui_test(|| {
         tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {

@@ -152,6 +152,12 @@ impl View {
 /// Who sent a submission: it decides what acceptance is allowed to touch. A composer send
 /// consumes the draft, a Quick Entry capture stays retryable when refused, and a transcript
 /// resend owns neither the draft nor a capture.
+/// Only a running ordinary send joins the queue: an idle send runs now, and a replacement replaces
+/// the turn it names instead of waiting behind it.
+fn queue_flag(running: bool, interrupt: Option<&str>) -> bool {
+    running && interrupt.is_none()
+}
+
 /// What a composer send does with a running reply: wait behind it, or replace the one it names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Delivery {
@@ -992,7 +998,7 @@ impl Mercury {
             params.as_object_mut().unwrap().remove("client_provider");
         }
         params["submission_id"] = json!(id);
-        if self.running && interrupt.is_none() {
+        if queue_flag(self.running, interrupt.as_deref()) {
             params["queued"] = json!(true);
         }
         let directory = current.directory.clone();
