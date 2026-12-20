@@ -907,6 +907,15 @@ mod host_tests {
     }
 
     #[test]
+    fn a_full_host_page_is_valid_but_one_extra_group_is_not() {
+        let mut page = HostPage::default();
+        page.groups = (0..HOST_PAGE).map(|i| row(&i.to_string(), "Team", "alpha", "p1")).collect();
+        assert_eq!(next_page(&mut page, 0, &[]), Ok(None));
+        page.groups.push(row("extra", "Team", "alpha", "p1"));
+        assert!(next_page(&mut page, 0, &[]).is_err());
+    }
+
+    #[test]
     fn paging_requires_complete_contiguous_groups_and_stable_profile_coverage() {
         assert!(serde_json::from_value::<HostPage>(json!({})).is_err());
         assert_eq!(next_page(&mut HostPage::default(), 0, &[]), Ok(None));
