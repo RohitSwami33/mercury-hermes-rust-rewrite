@@ -20,6 +20,8 @@ from mercury_client.trajectory import build_trajectory, normalize_trajectory
 
 class TestBatchRunner(unittest.TestCase):
     def setUp(self):
+        import os
+        os.environ["MERCURY_GATEWAY_TOKEN"] = "fixture-token-1234567890abcdef"
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
 
@@ -204,6 +206,54 @@ class TestBatchRunner(unittest.TestCase):
         norm = normalize_trajectory(traj)
         self.assertEqual(norm["conversations"][1]["tool_calls"][0]["id"], "call_0")
         self.assertEqual(norm["conversations"][2]["tool_id"], "call_0")
+
+
+    def test_checkpoint_never_persists_token_and_resume_without_token_fails(self):
+        dataset_file = self.root / "prompts_token_test.jsonl"
+        dataset_file.write_text('{"prompt":"Secret token prompt"}\n', encoding="utf-8")
+        out_dir = self.root / "out_token_test"
+        secret_token = "secret-token-do-not-leak-1234567890abcdef"
+
+        runner = BatchRunner(
+            dataset_file=dataset_file,
+            output_dir=out_dir,
+            token=secret_token,
+            auto_approve=True,
+        )
+        runner.client.run_conversation = MagicMock(return_value={
+            "status": "completed",
+            "output": "Done",
+            "events": [],
+        })
+        res = runner.run()
+        self.assertEqual(res["completed_count"], 1)
+
+        # 1. Assert NO file under output_dir contains the token
+        for p in out_dir.rglob("*"):
+            if p.is_file():
+                file_text = p.read_text(encoding="utf-8")
+                self.assertNotIn(secret_token, file_text, f"Token leaked in {p.name}")
+
+        # 2. Start a resume without a token: assert it fails clearly instead of reading from checkpoint
+        with tempfile.TemporaryDirectory() as empty_env_dir:
+            import os
+            old_env_token = os.environ.pop("MERCURY_GATEWAY_TOKEN", None)
+            try:
+                runner_no_token = BatchRunner(
+                    dataset_file=dataset_file,
+                    output_dir=out_dir,
+                    resume=True,
+                    token=None,
+                    data_dir=empty_env_dir,
+                )
+                runner_no_token.client.token = None
+                from mercury_client.errors import MercuryError
+                with self.assertRaises(MercuryError) as cm:
+                    runner_no_token.run()
+                self.assertIn("token", str(cm.exception).lower())
+            finally:
+                if old_env_token is not None:
+                    os.environ["MERCURY_GATEWAY_TOKEN"] = old_env_token
 
 
 if __name__ == "__main__":

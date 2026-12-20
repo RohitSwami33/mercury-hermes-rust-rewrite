@@ -157,6 +157,65 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'[{"name":"terminal","enabled":true},{"name":"web","enabled":false}]\n')
             return
 
+
+        if self.path.startswith("/v1/runs/run-poll-replay-approval/events"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            # Replays approval.request for p1
+            payload = (
+                b"id: c1\n"
+                b"event: approval.request\n"
+                b'data: {"request_id":"p1","execution_generation":1,"choices":["once","deny"],"tool_name":"terminal"}\n\n'
+                b"id: c2\n"
+                b"event: run.completed\n"
+                b'data: {"status":"completed","output":"done after approval"}\n\n'
+            )
+            self.wfile.write(payload)
+            return
+
+        if self.path.startswith("/v1/runs/run-poll-replay-approval"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            # First poll reports waiting_for_approval for p1
+            if not hasattr(MockGatewayHandler, "poll_app_count"):
+                MockGatewayHandler.poll_app_count = 0
+            MockGatewayHandler.poll_app_count += 1
+            if MockGatewayHandler.poll_app_count == 1:
+                self.wfile.write(b'{"status":"waiting_for_approval","pending_controls":[{"prompt_id":"p1","execution_generation":1,"tool_name":"terminal"}]}\n')
+            else:
+                self.wfile.write(b'{"status":"completed","output":"done after approval","receipt":{"status":"terminal"}}\n')
+            return
+
+        if self.path.startswith("/v1/runs/run-poll-replay-clarify/events"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            payload = (
+                b"id: c1\n"
+                b"event: clarify.request\n"
+                b'data: {"request_id":"c1","execution_generation":1,"question":"Which color?"}\n\n'
+                b"id: c2\n"
+                b"event: run.completed\n"
+                b'data: {"status":"completed","output":"done after clarify"}\n\n'
+            )
+            self.wfile.write(payload)
+            return
+
+        if self.path.startswith("/v1/runs/run-poll-replay-clarify"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            if not hasattr(MockGatewayHandler, "poll_clar_count"):
+                MockGatewayHandler.poll_clar_count = 0
+            MockGatewayHandler.poll_clar_count += 1
+            if MockGatewayHandler.poll_clar_count == 1:
+                self.wfile.write(b'{"status":"waiting_for_clarification","pending_controls":[{"request_id":"c1","execution_generation":1,"question":"Which color?"}]}\n')
+            else:
+                self.wfile.write(b'{"status":"completed","output":"done after clarify","receipt":{"status":"terminal"}}\n')
+            return
+
         self.send_response(404)
         self.end_headers()
 
@@ -178,6 +237,27 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'{"status":"ok"}\n')
             return
 
+
+        if self.path.startswith("/v1/runs/run-poll-replay-approval/approval"):
+            if not hasattr(MockGatewayHandler, "approval_posts"):
+                MockGatewayHandler.approval_posts = 0
+            MockGatewayHandler.approval_posts += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}\n')
+            return
+
+        if self.path.startswith("/v1/runs/run-poll-replay-clarify/clarify"):
+            if not hasattr(MockGatewayHandler, "clarify_posts"):
+                MockGatewayHandler.clarify_posts = 0
+            MockGatewayHandler.clarify_posts += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}\n')
+            return
+
         if self.path.startswith("/v1/runs/run-approval-stream/approval"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -188,6 +268,21 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/v1/runs"):
             data = json.loads(body.decode("utf-8")) if body else {}
             inp = data.get("input", "")
+
+            if "poll-replay-approval" in inp:
+                self.send_response(202)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"run_id":"run-poll-replay-approval","session_id":"s-1","admission_id":"a-1"}\n')
+                return
+
+            if "poll-replay-clarify" in inp:
+                self.send_response(202)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"run_id":"run-poll-replay-clarify","session_id":"s-1","admission_id":"a-1"}\n')
+                return
+
             if "fast-terminal" in inp:
                 self.send_response(202)
                 self.send_header("Content-Type", "application/json")
@@ -287,6 +382,45 @@ class TestMercuryClient(unittest.TestCase):
                 auto_approve=True,
                 timeout=0.1,
             )
+
+
+    def test_poll_and_stream_replay_settles_approval_and_clarification_once(self):
+        MockGatewayHandler.approval_posts = 0
+        MockGatewayHandler.poll_app_count = 0
+        app_callback_count = 0
+
+        def on_app(prompt_id, gen, choices, tool_name=None):
+            nonlocal app_callback_count
+            app_callback_count += 1
+            return "once"
+
+        # Drive approval poll-then-stream replay
+        turn_app = self.client.run_conversation(
+            "poll-replay-approval",
+            auto_approve=False,
+            on_approval=on_app,
+        )
+        self.assertEqual(turn_app["status"], "completed")
+        self.assertEqual(app_callback_count, 1, "on_approval must be called exactly once")
+        self.assertEqual(MockGatewayHandler.approval_posts, 1, "respond_approval must be posted exactly once")
+
+        # Drive clarification poll-then-stream replay
+        MockGatewayHandler.clarify_posts = 0
+        MockGatewayHandler.poll_clar_count = 0
+        clar_callback_count = 0
+
+        def on_clar(req_id, gen, question):
+            nonlocal clar_callback_count
+            clar_callback_count += 1
+            return "Blue"
+
+        turn_clar = self.client.run_conversation(
+            "poll-replay-clarify",
+            on_clarify=on_clar,
+        )
+        self.assertEqual(turn_clar["status"], "completed")
+        self.assertEqual(clar_callback_count, 1, "on_clarify must be called exactly once")
+        self.assertEqual(MockGatewayHandler.clarify_posts, 1, "respond_clarify must be posted exactly once")
 
 
 if __name__ == "__main__":

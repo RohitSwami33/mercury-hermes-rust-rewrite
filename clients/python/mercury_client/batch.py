@@ -92,8 +92,6 @@ class BatchRunner:
             try:
                 ckpt = json.loads(checkpoint_file.read_text(encoding="utf-8"))
                 self.admitted_runs = ckpt.get("admitted_runs", {})
-                if not self.client.token and ckpt.get("token"):
-                    self.client.token = ckpt["token"]
                 if self.client.base_url == "http://127.0.0.1:8080" and ckpt.get("base_url"):
                     self.client.base_url = ckpt["base_url"]
             except Exception:
@@ -135,7 +133,6 @@ class BatchRunner:
             "completed_row_keys": sorted(completed_keys),
             "admitted_runs": self.admitted_runs,
             "base_url": self.client.base_url,
-            "token": self.client.token,
             "total_samples": total,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
@@ -143,6 +140,8 @@ class BatchRunner:
 
     def run(self) -> dict[str, Any]:
         """Execute the batch run with checkpointing and trajectory output."""
+        if not self.client.token:
+            raise MercuryError("Authentication token is required for batch runner execution; pass token or set MERCURY_GATEWAY_TOKEN")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         dataset = self._read_dataset()
         total_samples = len(dataset)

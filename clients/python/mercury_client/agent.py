@@ -95,6 +95,13 @@ class AIAgent:
         task_id: str | None = None,
     ) -> dict[str, Any]:
         """Drive a full conversation turn with tool restrictions and trajectory capture."""
+        if conversation_history:
+            raise ValueError("Mercury public session API does not support caller-supplied conversation_history")
+        if system_message:
+            raise ValueError("Mercury public session API does not support caller-supplied system_message")
+        if task_id:
+            raise ValueError("Mercury public session API does not support caller-supplied task_id")
+
         permitted = self._resolve_permitted_tools()
 
         target_session = session_id or self.current_session_id
@@ -139,15 +146,9 @@ class AIAgent:
         events = turn_result.get("events", [])
         status = turn_result.get("status", "completed")
 
-        messages: list[dict[str, Any]] = []
-        if conversation_history:
-            messages.extend(conversation_history)
-
-        prompt_text = user_message
-        if system_message:
-            messages.append({"role": "system", "content": system_message})
-
-        messages.append({"role": "user", "content": prompt_text})
+        messages: list[dict[str, Any]] = [
+            {"role": "user", "content": user_message}
+        ]
 
         for ev in events:
             if ev.event == "tool.started":

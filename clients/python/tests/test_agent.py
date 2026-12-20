@@ -100,5 +100,40 @@ class TestAIAgent(unittest.TestCase):
         self.assertIn("restricted_tool", str(cm.exception))
 
 
+    def test_reject_conversation_history_and_system_message_in_run_conversation(self):
+        agent = AIAgent(model="fixture-model", auto_approve=True)
+        agent.client.create_session = MagicMock(return_value={"id": "s-1"})
+
+        # Non-empty conversation_history must raise ValueError
+        with self.assertRaises(ValueError) as cm:
+            agent.run_conversation(
+                user_message="Hello",
+                conversation_history=[{"role": "user", "content": "Past message"}],
+            )
+        self.assertIn("conversation_history", str(cm.exception))
+
+        # Non-empty system_message must raise ValueError
+        with self.assertRaises(ValueError) as cm:
+            agent.run_conversation(
+                user_message="Hello",
+                system_message="You are a pirate",
+            )
+        self.assertIn("system_message", str(cm.exception))
+
+        # Normal run does not claim/fabricate context that was not sent
+        agent.client.run_conversation = MagicMock(return_value={
+            "final_response": "Hello there!",
+            "session_id": "s-1",
+            "run_id": "r-1",
+            "status": "completed",
+            "events": [],
+        })
+        res = agent.run_conversation(user_message="Hello")
+        messages = res["messages"]
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0], {"role": "user", "content": "Hello"})
+        self.assertEqual(messages[1], {"role": "assistant", "content": "Hello there!"})
+
+
 if __name__ == "__main__":
     unittest.main()
