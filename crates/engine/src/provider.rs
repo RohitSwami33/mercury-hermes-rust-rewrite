@@ -1263,21 +1263,9 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
         && (has_code(&["model_not_found"]) || missing_model::names_missing_model(&normalized)) {
         return ModelNotFound;
     }
-    // A refused request body names the limit it enforced: a byte or token cap compacts, while
-    // a quota behind the same status only needs a wait.
-    // Structured size codes carry the same information as HTTP 413, even on a 400
-    // or a stream event without a status. Only the limit classifier needs this hint.
-    let limit_status = if has_code(&["request_too_large", "payload_too_large", "content_too_large"]) {
-        Some(413)
-    } else {
-        status
-    };
-    if let Some(limit) = limits::refused(limit_status, message) {
-        return match limit {
-            limits::Limit::Bytes => BodyTooLarge,
-            limits::Limit::Tokens => Overflow,
-            limits::Limit::Throttle => RateLimit,
-        };
+    let size_code = has_code(&["request_too_large", "payload_too_large", "content_too_large"]);
+    if let Some(kind) = limits::classify(status, message, size_code) {
+        return kind;
     }
     if has_code(&["context_length_exceeded", "context_window_exceeded", "model_context_window_exceeded", "prompt_too_long", "max_tokens_exceeded"])
         || crate::context::is_overflow(&anyhow!("{message}"))
