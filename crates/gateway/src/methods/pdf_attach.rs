@@ -114,7 +114,9 @@ fn pdf_page_range(params: &Value) -> std::result::Result<(u32, u32), RpcError> {
     let last = match integer("last_page")? {
         Some(last) => u32::try_from(last)
             .map_err(|_| RpcError::invalid("page range exceeds cap of 25 pages per attach call"))?,
-        None => first + PDF_MAX_PAGES - 1,
+        None => first.checked_add(PDF_MAX_PAGES - 1).ok_or_else(|| {
+            RpcError::invalid("page range exceeds cap of 25 pages per attach call")
+        })?,
     };
     if last < first {
         return Err(RpcError::invalid("last_page must be >= first_page"));
@@ -394,6 +396,13 @@ mod tests {
         assert!(pdf_page_range(&json!({"first_page":1.5})).is_err());
         assert!(pdf_page_range(&json!({"first_page":"1"})).is_err());
         assert!(pdf_page_range(&json!({"last_page":true})).is_err());
+        assert!(pdf_page_range(&json!({"first_page":u64::MAX})).is_err());
+        assert!(pdf_page_range(&json!({"first_page":2,"last_page":u64::MAX})).is_err());
+        assert!(pdf_page_range(&json!({"first_page":u64::from(u32::MAX)})).is_err());
+        assert_eq!(
+            pdf_page_range(&json!({"first_page":null,"last_page":null})).unwrap(),
+            (1, 25)
+        );
     }
 
     #[test]

@@ -51,6 +51,26 @@ pub(crate) fn trimmed_action<'a>(params: &'a Value, field: &str) -> Option<&'a s
     params.get(field)?.as_str().map(str::trim)
 }
 
+fn session_mutate_operation(params: &Value) -> Result<Operation, ClassificationError> {
+    match params["operation"].as_str() {
+        Some("rename") => Ok(on(Target::Session, &["rename_session"])),
+        Some("model") => Ok(on(Target::Session, &["set_session_model"])),
+        Some("rewind") => Ok(on(Target::Session, &["rewind_session"])),
+        _ => Err(ClassificationError::UnknownAction),
+    }
+}
+
+fn pdf_attach_operation(params: &Value) -> Operation {
+    let has_bytes = ["content_base64", "data"]
+        .into_iter()
+        .any(|field| trimmed_action(params, field).is_some_and(|value| !value.is_empty()));
+    if has_bytes {
+        on(Target::Session, &["attach_files"])
+    } else {
+        on(Target::UnscopedProfile, &[])
+    }
+}
+
 pub fn classify(method: &str, params: &Value) -> Result<Operation, ClassificationError> {
     use ClassificationError::{UnknownAction, UnknownMethod};
     use Target::*;
@@ -102,12 +122,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "prompt.resume_parked" | "prompt.resume_queue" => on(Session, &["resume_parked_turn"]),
         "session.title" => on(Session, &["rename_session"]),
         "session.cwd.set" => on(Session, &["set_session_cwd"]),
-        "session.mutate" => match params["operation"].as_str() {
-            Some("rename") => on(Session, &["rename_session"]),
-            Some("model") => on(Session, &["set_session_model"]),
-            Some("rewind") => on(Session, &["rewind_session"]),
-            _ => return Err(UnknownAction),
-        },
+        "session.mutate" => session_mutate_operation(params)?,
         "catalog.session.set" => match (params.get("pinned"), params.get("archived")) {
             (Some(pin), Some(archive)) if pin.is_boolean() && archive.is_boolean() => {
                 on(Session, &["pin_session", "archive_session"])
@@ -170,16 +185,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "approval.respond" => on(Session, &["respond_to_approval"]),
         "file.attach" => on(Session, &["attach_files"]),
         "image.attach_bytes" | "image.detach" | "media.attach_bytes" => on(Session, &["attach_files"]),
-        "pdf.attach" => {
-            let has_bytes = ["content_base64", "data"]
-                .into_iter()
-                .any(|field| trimmed_action(params, field).is_some_and(|value| !value.is_empty()));
-            if has_bytes {
-                on(Session, &["attach_files"])
-            } else {
-                on(UnscopedProfile, &[])
-            }
-        }
+        "pdf.attach" => pdf_attach_operation(params),
         "complete.path" => on(Workspace, &["browse_workspace_paths"]),
         "shell.exec" => on(Workspace, &["run_shell"]),
         "process.list" => on(Session, &["list_processes"]),

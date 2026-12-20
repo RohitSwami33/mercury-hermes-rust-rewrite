@@ -155,7 +155,7 @@
     "crates/gateway/src/skill_commands.rs#draft_skill": 27,
     "crates/gateway/src/slash_commands.rs#command_catalog": 27,
     "crates/gateway/src/teams.rs#authorize_member_rpc": 32,
-    "crates/gateway/src/teams/actions.rs#classify": 180,
+    "crates/gateway/src/teams/actions.rs#classify": 177,
     "crates/gateway/src/telegram_host/worker.rs#advance_turn": 33,
     "crates/gateway/src/terminal.rs#serve": 30,
     "crates/gateway/src/upload.rs#receive": 28,

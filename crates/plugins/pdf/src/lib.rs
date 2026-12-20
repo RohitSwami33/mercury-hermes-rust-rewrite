@@ -33,27 +33,38 @@ pub fn available() -> bool {
 
 fn available_in(path: Option<OsString>) -> bool {
     let Some(path) = path else { return false };
+    let candidates: &[&str] = if cfg!(windows) {
+        &["pdftoppm", "pdftoppm.exe"]
+    } else {
+        &["pdftoppm"]
+    };
     std::env::split_paths(&path).any(|directory| {
         if directory.as_os_str().is_empty() {
             return false;
         }
-        let plain = executable(&directory.join("pdftoppm"));
-        #[cfg(windows)]
-        let plain = plain || executable(&directory.join("pdftoppm.exe"));
-        plain
+        candidates
+            .iter()
+            .any(|name| executable(&directory.join(name)))
     })
 }
 
-#[cfg(unix)]
 fn executable(candidate: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(candidate)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn executable(candidate: &Path) -> bool {
-    std::fs::metadata(candidate).is_ok_and(|meta| meta.is_file())
+    let Ok(meta) = std::fs::metadata(candidate) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
 }
 
 /// Render pages `first_page..=last_page` of `pdf` as PNG files under `dir`.
@@ -179,6 +190,15 @@ fn collect_pages(dir: &Path) -> Result<Vec<RenderedPage>, RenderError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static PATH_LOCK: Mutex<()> = Mutex::new(());
+
+    fn path_lock() -> MutexGuard<'static, ()> {
+        PATH_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     struct TempDir(PathBuf);
 
@@ -270,7 +290,43 @@ mod tests {
     }
 
     #[test]
+    fn available_reports_what_the_host_path_lookup_finds() {
+        let _path = path_lock();
+        let previous = std::env::var_os("PATH");
+        // SAFETY: every test in this crate serializes PATH access with PATH_LOCK.
+        unsafe { std::env::set_var("PATH", "") };
+        assert!(!available());
+        let dir = TempDir::new();
+        let name = if cfg!(windows) {
+            "pdftoppm.exe"
+        } else {
+            "pdftoppm"
+        };
+        let candidate = dir.path().join(name);
+        std::fs::write(&candidate, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // SAFETY: every test in this crate serializes PATH access with PATH_LOCK.
+        unsafe { std::env::set_var("PATH", dir.path()) };
+        assert!(available());
+        match previous {
+            Some(value) => {
+                // SAFETY: every test in this crate serializes PATH access with PATH_LOCK.
+                unsafe { std::env::set_var("PATH", value) };
+            }
+            None => {
+                // SAFETY: every test in this crate serializes PATH access with PATH_LOCK.
+                unsafe { std::env::remove_var("PATH") };
+            }
+        }
+    }
+
+    #[test]
     fn availability_requires_an_executable_in_a_nonempty_path() {
+        let _path = path_lock();
         assert!(!available_in(None));
         assert!(!available_in(Some(OsString::new())));
         let dir = TempDir::new();
@@ -293,10 +349,15 @@ mod tests {
             std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         assert!(available_in(path));
+        let directory_named_like_renderer = TempDir::new();
+        std::fs::create_dir(directory_named_like_renderer.path().join(name)).unwrap();
+        let directory_path = Some(directory_named_like_renderer.path().as_os_str().to_owned());
+        assert!(!available_in(directory_path));
     }
 
     #[test]
     fn a_missing_renderer_reports_its_static_message() {
+        let _path = path_lock();
         let dir = TempDir::new();
         let pdf = dir.path().join("input.pdf");
         std::fs::write(&pdf, fixture_pdf(1)).unwrap();
@@ -324,6 +385,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn renderer_failures_and_timeouts_keep_static_messages() {
+        let _path = path_lock();
         let dir = TempDir::new();
         let pdf = dir.path().join("input.pdf");
         std::fs::write(&pdf, fixture_pdf(1)).unwrap();
@@ -345,7 +407,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn renderer_success_within_timeout_is_not_cut_short() {
+        let _path = path_lock();
+        let dir = TempDir::new();
+        let pdf = dir.path().join("input.pdf");
+        std::fs::write(&pdf, fixture_pdf(1)).unwrap();
+        let output = TempDir::new();
+        let fake = script(
+            dir.path(),
+            "slow-success",
+            "for last; do :; done\nprefix=$last\nsleep 0.05\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-1.png\"",
+        );
+        let pages = render_with(&fake, &pdf, output.path(), 1, 1, Duration::from_secs(5)).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].page, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn rendered_pages_are_sorted_numerically_and_ignore_other_files() {
+        let _path = path_lock();
         let dir = TempDir::new();
         let pdf = dir.path().join("input.pdf");
         std::fs::write(&pdf, fixture_pdf(1)).unwrap();
@@ -353,7 +434,7 @@ mod tests {
         let fake = script(
             dir.path(),
             "fake",
-            "for last; do :; done\nprefix=$last\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-10.png\"\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-2.png\"\nprintf 'x' > \"${prefix}-extra.png\"\nprintf 'x' > \"${prefix%/*}/notes.txt\"",
+            "for last; do :; done\nprefix=$last\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-10.png\"\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-2.png\"\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-+2.png\"\nprintf 'x' > \"${prefix}-extra.png\"\nprintf 'x' > \"${prefix%/*}/notes.txt\"",
         );
         let pages = render_with(&fake, &pdf, output.path(), 1, 25, Duration::from_secs(5)).unwrap();
         let page_numbers: Vec<u32> = pages.iter().map(|page| page.page).collect();
@@ -362,6 +443,7 @@ mod tests {
 
     #[test]
     fn renders_fixture_pdf_pages_when_the_renderer_is_available() {
+        let _path = path_lock();
         let dir = TempDir::new();
         let pdf = dir.path().join("input.pdf");
         std::fs::write(&pdf, fixture_pdf(2)).unwrap();

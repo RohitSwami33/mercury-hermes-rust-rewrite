@@ -51,9 +51,11 @@ fn render_document(
                 })
                 .collect()
         })
-        .map_err(|error| mercury_gateway_core::stock_plugins::DocumentRenderError {
-            message: error.message,
-        })
+        .map_err(
+            |error| mercury_gateway_core::stock_plugins::DocumentRenderError {
+                message: error.message,
+            },
+        )
 }
 
 fn configure_document(config: &mut GatewayConfig) {
@@ -79,6 +81,23 @@ fn configure_stock_plugins(config: &mut GatewayConfig) {
     });
 }
 
+#[cfg(feature = "document")]
+#[test]
+fn stock_document_plugin_errors_when_the_renderer_cannot_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.pdf");
+    assert!(
+        render_document(
+            &missing,
+            dir.path(),
+            1,
+            1,
+            std::time::Duration::from_secs(5),
+        )
+        .is_err()
+    );
+}
+
 #[test]
 fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     let mut config = GatewayConfig::new("fixture", Default::default());
@@ -86,7 +105,10 @@ fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     assert!(config.document_plugin.is_none());
     assert!(config.teams_plugin.is_none());
     configure_stock_plugins(&mut config);
-    assert_eq!(config.optimization_plugin.is_some(), cfg!(feature = "optimization"));
+    assert_eq!(
+        config.optimization_plugin.is_some(),
+        cfg!(feature = "optimization")
+    );
     assert_eq!(config.document_plugin.is_some(), cfg!(feature = "document"));
     assert!(config.teams_plugin.is_some());
     assert_eq!(config.stock_adapters.len(), STOCK_MESSENGERS.len());
@@ -111,7 +133,10 @@ impl GatewayHost {
         self.0.address()
     }
 
-    pub async fn start_profile(&self, mut config: GatewayConfig) -> anyhow::Result<owner::OwnerConnection> {
+    pub async fn start_profile(
+        &self,
+        mut config: GatewayConfig,
+    ) -> anyhow::Result<owner::OwnerConnection> {
         configure_stock_plugins(&mut config);
         self.0.start_profile(config).await
     }
@@ -127,8 +152,8 @@ impl GatewayHost {
 
 pub mod owner {
     pub use mercury_gateway_core::owner::{
-        OwnerConnection, ScopedSessionTicket, discover, dispatch_role, ensure_configured,
-        default_dir, ensure_local, profile_id,
+        OwnerConnection, ScopedSessionTicket, default_dir, discover, dispatch_role,
+        ensure_configured, ensure_local, profile_id,
     };
 
     pub async fn serve(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
