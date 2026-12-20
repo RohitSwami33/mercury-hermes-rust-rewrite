@@ -1,6 +1,7 @@
 """Mercury Python client for public session and live run APIs."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
 import os
@@ -182,16 +183,19 @@ class MercuryClient:
         self,
         run_id: str,
         cursor: str | None = None,
+        deadline: float | None = None,
     ) -> Iterator[Event]:
-        """Stream server-sent events for a run until completion or disconnect."""
+        """Stream server-sent events for a run until completion or disconnect.
+
+        Sends exactly Last-Event-ID when cursor is provided (never duplicate ?cursor=).
+        Gracefully handles HTTP 204 No Content when reconnecting to a terminal cursor.
+        """
         headers = self._headers({"Accept": "text/event-stream"})
         if cursor is not None:
             headers["Last-Event-ID"] = cursor
 
-        query: dict[str, str] = {}
-        if cursor is not None:
-            query["cursor"] = cursor
-        url = self._url(f"/v1/runs/{run_id}/events", query if query else None)
+        # Send ONLY Last-Event-ID header (do not duplicate into ?cursor= query parameter)
+        url = self._url(f"/v1/runs/{run_id}/events")
         request = urllib.request.Request(url, headers=headers, method="GET")
 
         try:
@@ -199,12 +203,14 @@ class MercuryClient:
                 if response.status == 204:
                     return
 
-                buffer = ""
                 cur_id = ""
                 cur_event = "message"
                 cur_data_lines: list[str] = []
 
                 while True:
+                    if deadline is not None and time.monotonic() > deadline:
+                        raise MercuryTimeoutError("SSE stream exceeded turn deadline")
+
                     line_bytes = response.readline()
                     if not line_bytes:
                         break
@@ -230,7 +236,10 @@ class MercuryClient:
                     elif stripped.startswith("data:"):
                         cur_data_lines.append(stripped[5:].strip())
                     elif stripped.startswith(":"):
-                        continue  # SSE comment / keep-alive ping
+                        # Keep-alive comment ping from gateway
+                        if deadline is not None and time.monotonic() > deadline:
+                            raise MercuryTimeoutError("SSE stream exceeded turn deadline during keepalive")
+                        continue
 
                 if cur_data_lines:
                     data_str = "\n".join(cur_data_lines)
@@ -306,6 +315,8 @@ class MercuryClient:
         auto_approve: bool = False,
         queued: bool = False,
         timeout: float = 60.0,
+        on_approval: Callable[[str, int, list[str]], str] | None = None,
+        on_clarify: Callable[[str, int, str], str] | None = None,
     ) -> str:
         """Drive a turn to completion and return the final text response."""
         result = self.run_conversation(
@@ -314,6 +325,8 @@ class MercuryClient:
             auto_approve=auto_approve,
             queued=queued,
             timeout=timeout,
+            on_approval=on_approval,
+            on_clarify=on_clarify,
         )
         return result.get("final_response", "")
 
@@ -324,9 +337,12 @@ class MercuryClient:
         auto_approve: bool = False,
         queued: bool = False,
         timeout: float = 60.0,
+        idempotency_key: str | None = None,
+        on_approval: Callable[[str, int, list[str]], str] | None = None,
+        on_clarify: Callable[[str, int, str], str] | None = None,
     ) -> dict[str, Any]:
         """Drive a conversation turn, handling streaming events and approvals."""
-        start = self.start_run(prompt, session_id=session_id, queued=queued)
+        start = self.start_run(prompt, session_id=session_id, queued=queued, idempotency_key=idempotency_key)
         run_id = start["run_id"]
         active_session = start.get("session_id", session_id)
         deadline = time.monotonic() + timeout
@@ -339,6 +355,16 @@ class MercuryClient:
             status = poll.get("status")
 
             if status in ("completed", "failed", "cancelled", "interrupted"):
+                # If the run was already terminal on first poll, still recover retained events
+                if not events_collected:
+                    try:
+                        for ev in self.stream_events(run_id, cursor=None, deadline=deadline):
+                            events_collected.append(ev)
+                            if ev.event in ("run.completed", "run.failed", "run.cancelled", "run.interrupted"):
+                                break
+                    except Exception:
+                        pass
+
                 return {
                     "final_response": poll.get("output", ""),
                     "run_id": run_id,
@@ -350,19 +376,28 @@ class MercuryClient:
                     "events": events_collected,
                 }
 
+            # Check for parked controls from poll
             if status == "waiting_for_approval":
                 controls = poll.get("pending_controls", [])
                 if controls:
                     ctrl = controls[0]
                     prompt_id = ctrl.get("prompt_id") or ctrl.get("request_id")
                     gen = ctrl.get("execution_generation", 0)
-                    if auto_approve and prompt_id:
-                        self.respond_approval(run_id, prompt_id, gen, choice="once")
+                    choices = ctrl.get("choices") or ["once", "deny"]
+                    tool_name = ctrl.get("tool_name") or ctrl.get("tool") or ctrl.get("name")
+                    if on_approval:
+                        try:
+                            choice = on_approval(str(prompt_id), gen, choices, tool_name)
+                        except TypeError:
+                            choice = on_approval(str(prompt_id), gen, choices)
+                        self.respond_approval(run_id, str(prompt_id), gen, choice=choice)
+                    elif auto_approve and prompt_id:
+                        self.respond_approval(run_id, str(prompt_id), gen, choice="once")
                     else:
                         raise MercuryApprovalRequired(
                             prompt_id=str(prompt_id),
                             execution_generation=gen,
-                            choices=ctrl.get("choices"),
+                            choices=choices,
                             payload=ctrl,
                         )
 
@@ -372,24 +407,66 @@ class MercuryClient:
                     ctrl = controls[0]
                     req_id = ctrl.get("request_id")
                     gen = ctrl.get("execution_generation", 0)
-                    raise MercuryClarificationRequired(
-                        request_id=str(req_id),
-                        execution_generation=gen,
-                        question=ctrl.get("question", ""),
-                        payload=ctrl,
-                    )
+                    question = ctrl.get("question", "")
+                    if on_clarify:
+                        answer = on_clarify(str(req_id), gen, question)
+                        self.respond_clarify(run_id, str(req_id), gen, answer=answer)
+                    else:
+                        raise MercuryClarificationRequired(
+                            request_id=str(req_id),
+                            execution_generation=gen,
+                            question=question,
+                            payload=ctrl,
+                        )
 
-            # Consume any new events via stream
+            # Consume stream events live, resolving approvals and clarifications as they arrive
             try:
-                for event in self.stream_events(run_id, cursor=last_cursor):
+                for event in self.stream_events(run_id, cursor=last_cursor, deadline=deadline):
                     events_collected.append(event)
                     if event.id:
                         last_cursor = event.id
-                    if event.event in ("run.completed", "run.failed", "run.cancelled", "run.interrupted"):
+
+                    if event.event == "approval.request":
+                        req_id = event.data.get("request_id") or event.data.get("payload", {}).get("prompt_id") or event.data.get("prompt_id")
+                        gen = int(event.data.get("execution_generation", event.data.get("payload", {}).get("execution_generation", 0)))
+                        choices = event.data.get("choices") or event.data.get("payload", {}).get("choices", ["once", "deny"])
+                        tool_name = event.data.get("tool_name") or event.data.get("tool") or event.data.get("payload", {}).get("tool_name") or event.data.get("payload", {}).get("name")
+                        if on_approval:
+                            try:
+                                choice = on_approval(str(req_id), gen, choices, tool_name)
+                            except TypeError:
+                                choice = on_approval(str(req_id), gen, choices)
+                            self.respond_approval(run_id, str(req_id), gen, choice=choice)
+                        elif auto_approve and req_id:
+                            self.respond_approval(run_id, str(req_id), gen, choice="once")
+                        else:
+                            raise MercuryApprovalRequired(
+                                prompt_id=str(req_id),
+                                execution_generation=gen,
+                                choices=choices,
+                                payload=event.data,
+                            )
+
+                    elif event.event == "clarify.request":
+                        req_id = event.data.get("request_id") or event.data.get("payload", {}).get("request_id")
+                        gen = int(event.data.get("execution_generation", event.data.get("payload", {}).get("execution_generation", 0)))
+                        question = event.data.get("question") or event.data.get("payload", {}).get("question", "")
+                        if on_clarify:
+                            answer = on_clarify(str(req_id), gen, question)
+                            self.respond_clarify(run_id, str(req_id), gen, answer=answer)
+                        else:
+                            raise MercuryClarificationRequired(
+                                request_id=str(req_id),
+                                execution_generation=gen,
+                                question=question,
+                                payload=event.data,
+                            )
+
+                    elif event.event in ("run.completed", "run.failed", "run.cancelled", "run.interrupted"):
                         break
             except MercuryConnectionError:
-                pass  # Fall back to polling tick
+                pass  # Gateway may be processing or restarting; fall back to poll loop tick
 
-            time.sleep(0.1)
+            time.sleep(0.05)
 
         raise MercuryTimeoutError(f"Turn did not settle within {timeout}s")

@@ -15,7 +15,7 @@ def build_trajectory(
     metadata: dict[str, Any] | None = None,
     model: str = "",
 ) -> dict[str, Any]:
-    """Build a ShareGPT-format trajectory dictionary from run events and outcome."""
+    """Build a ShareGPT-format trajectory dictionary preserving actual tool IDs and previews."""
     conversations: list[dict[str, Any]] = [
         {"from": "human", "value": prompt}
     ]
@@ -35,7 +35,8 @@ def build_trajectory(
             api_calls += 1
             tool_name = data.get("tool") or data.get("payload", {}).get("name", "unknown")
             args = data.get("arguments") or data.get("payload", {}).get("arguments", "{}")
-            call_id = data.get("call_id") or data.get("request_id") or f"call_{api_calls}"
+            tool_id = data.get("tool_id") or data.get("call_id") or data.get("request_id") or f"call_{api_calls}"
+            preview = data.get("preview") or (args if isinstance(args, str) else json.dumps(args))
 
             if tool_name not in toolsets_used:
                 toolsets_used.append(tool_name)
@@ -45,9 +46,12 @@ def build_trajectory(
             tool_stats[tool_name]["count"] += 1
 
             pending_tool_call = {
-                "id": call_id,
+                "id": str(tool_id),
                 "type": "function",
-                "function": {"name": tool_name, "arguments": args if isinstance(args, str) else json.dumps(args)},
+                "function": {
+                    "name": tool_name,
+                    "arguments": preview,
+                },
             }
             conversations.append({
                 "from": "gpt",
@@ -59,6 +63,7 @@ def build_trajectory(
             tool_name = data.get("tool") or data.get("payload", {}).get("name", "unknown")
             error = bool(data.get("error", False))
             preview = data.get("preview") or data.get("payload", {}).get("result", "")
+            tool_id = data.get("tool_id") or (pending_tool_call["id"] if pending_tool_call else None)
 
             if tool_name not in tool_stats:
                 tool_stats[tool_name] = {"count": 1, "success": 0, "failure": 0}
@@ -70,10 +75,13 @@ def build_trajectory(
             else:
                 tool_stats[tool_name]["success"] += 1
 
-            conversations.append({
+            tool_msg: dict[str, Any] = {
                 "from": "tool",
                 "value": str(preview),
-            })
+            }
+            if tool_id is not None:
+                tool_msg["tool_id"] = str(tool_id)
+            conversations.append(tool_msg)
             pending_tool_call = None
 
     status = terminal_state.get("status", "unknown")
@@ -127,13 +135,27 @@ def normalize_trajectory(entry: dict[str, Any]) -> dict[str, Any]:
     if "metadata" in out and isinstance(out["metadata"], dict):
         out["metadata"]["timestamp"] = "2026-01-01T00:00:00Z"
 
+    call_map: dict[str, str] = {}
     call_counter = 0
+
     if "conversations" in out and isinstance(out["conversations"], list):
         for msg in out["conversations"]:
-            if isinstance(msg, dict) and "tool_calls" in msg and isinstance(msg["tool_calls"], list):
-                for call in msg["tool_calls"]:
-                    if isinstance(call, dict) and "id" in call:
-                        call["id"] = f"call_{call_counter}"
+            if isinstance(msg, dict):
+                if "tool_calls" in msg and isinstance(msg["tool_calls"], list):
+                    for call in msg["tool_calls"]:
+                        if isinstance(call, dict) and "id" in call:
+                            original_id = str(call["id"])
+                            if original_id not in call_map:
+                                call_map[original_id] = f"call_{call_counter}"
+                                call_counter += 1
+                            call["id"] = call_map[original_id]
+                if "tool_id" in msg:
+                    orig_tool_id = str(msg["tool_id"])
+                    if orig_tool_id in call_map:
+                        msg["tool_id"] = call_map[orig_tool_id]
+                    else:
+                        call_map[orig_tool_id] = f"call_{call_counter}"
+                        msg["tool_id"] = call_map[orig_tool_id]
                         call_counter += 1
 
     return sort_keys_recursive(out)

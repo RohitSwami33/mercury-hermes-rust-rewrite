@@ -182,19 +182,36 @@ Mercury enforces tool restrictions and permissions per profile (e.g. through `Pr
 import concurrent.futures
 from mercury_client import BatchRunner
 
-def run_job(profile_name, dataset, output_dir):
+def run_job(base_url, token, profile_name, dataset, output_dir):
     runner = BatchRunner(
-        dataset_file=dataset,
+        base_url=base_url,
+        token=token,
         profile=profile_name,
+        dataset_file=dataset,
         output_dir=output_dir,
+        auto_approve=True,
         normalize=True,
     )
     return runner.run()
 
-# Run two profile-scoped jobs concurrently
+# Run two profile-scoped jobs concurrently with their own gateway credentials
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-    job_a = executor.submit(run_job, "profile-work", "prompts.jsonl", "data/out_work")
-    job_b = executor.submit(run_job, "profile-restricted", "prompts.jsonl", "data/out_restricted")
+    job_a = executor.submit(
+        run_job,
+        base_url="http://127.0.0.1:8081",
+        token="profile-work-token-0123456789abcdef0123456789abcdef",
+        profile_name="profile-work",
+        dataset="prompts.jsonl",
+        output_dir="data/out_work",
+    )
+    job_b = executor.submit(
+        run_job,
+        base_url="http://127.0.0.1:8082",
+        token="profile-restricted-token-0123456789abcdef0123456789abcdef",
+        profile_name="profile-restricted",
+        dataset="prompts.jsonl",
+        output_dir="data/out_restricted",
+    )
     res_a = job_a.result()
     res_b = job_b.result()
 

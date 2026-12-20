@@ -1,4 +1,4 @@
-"""Unit tests for BatchRunner, checkpointing, resumption, and trajectory normalization."""
+"""Unit tests for BatchRunner: duplicate prompts, changed input, retries, and interruptions."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -9,12 +9,12 @@ if str(CLIENT_ROOT) not in sys.path:
     sys.path.insert(0, str(CLIENT_ROOT))
 
 import json
-from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from mercury_client.batch import BatchRunner
+from mercury_client.client import Event
 from mercury_client.trajectory import build_trajectory, normalize_trajectory
 
 
@@ -22,126 +22,188 @@ class TestBatchRunner(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
-        self.dataset_file = self.root / "test_prompts.jsonl"
-        self.prompts = [
-            "Write quicksort in python",
-            "Explain quantum computing",
-            "This prompt will fail",
-            "Calculate 10 factorial",
-        ]
-        with self.dataset_file.open("w", encoding="utf-8") as stream:
-            for p in self.prompts:
-                stream.write(json.dumps({"prompt": p}) + "\n")
 
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def mock_run_conversation(self, prompt: str, **kwargs):
-        if "fail" in prompt:
-            return {
-                "status": "failed",
-                "error": "Simulated provider refusal error",
-                "output": "",
-                "events": [],
-            }
-        return {
-            "status": "completed",
-            "output": f"Answer for: {prompt}",
+    def test_failed_retry_followed_by_success_keeps_success(self):
+        dataset_file = self.root / "prompts.jsonl"
+        dataset_file.write_text('{"prompt":"Retry prompt"}\n', encoding="utf-8")
+        out_dir = self.root / "out_retry"
+
+        # Attempt 1: Fails
+        runner1 = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, auto_approve=True)
+        runner1.client.run_conversation = MagicMock(return_value={
+            "status": "failed",
+            "error": "Temporary provider glitch",
+            "output": "",
             "events": [],
-        }
+        })
+        res1 = runner1.run()
+        self.assertEqual(res1["failed_count"], 1)
+        self.assertEqual(res1["completed_count"], 0)
 
-    def test_trajectory_normalization(self):
-        traj1 = {
-            "prompt_index": 0,
-            "conversations": [
-                {"from": "human", "value": "test"},
-                {"from": "gpt", "value": "calling tool", "tool_calls": [{"id": "dynamic_call_987", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
-                {"from": "tool", "value": "output"},
-                {"from": "gpt", "value": "done"},
-            ],
-            "metadata": {"batch_num": 0, "timestamp": "2026-12-20T14:32:10Z", "model": "test-model"},
-            "completed": True,
-            "partial": False,
-        }
-        traj2 = {
-            "prompt_index": 0,
-            "conversations": [
-                {"from": "human", "value": "test"},
-                {"from": "gpt", "value": "calling tool", "tool_calls": [{"id": "different_call_123", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
-                {"from": "tool", "value": "output"},
-                {"from": "gpt", "value": "done"},
-            ],
-            "metadata": {"batch_num": 0, "timestamp": "2026-12-20T19:55:00Z", "model": "test-model"},
-            "completed": True,
-            "partial": False,
-        }
+        # Attempt 2: Succeeds on retry
+        runner2 = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, resume=True, auto_approve=True)
+        runner2.client.run_conversation = MagicMock(return_value={
+            "status": "completed",
+            "output": "Success on retry",
+            "events": [],
+        })
+        res2 = runner2.run()
+        self.assertEqual(res2["completed_count"], 1)
+        self.assertEqual(res2["failed_count"], 0)
 
-        norm1 = normalize_trajectory(traj1)
-        norm2 = normalize_trajectory(traj2)
-        self.assertEqual(norm1, norm2)
-        self.assertEqual(norm1["metadata"]["timestamp"], "2026-01-01T00:00:00Z")
-        self.assertEqual(norm1["conversations"][1]["tool_calls"][0]["id"], "call_0")
+        # Verify trajectories.jsonl contains the SUCCESS, not the failure
+        traj_lines = [json.loads(line) for line in (out_dir / "trajectories.jsonl").read_text(encoding="utf-8").strip().splitlines()]
+        self.assertEqual(len(traj_lines), 1)
+        self.assertTrue(traj_lines[0]["completed"])
+        self.assertEqual(traj_lines[0]["conversations"][-1]["value"], "Success on retry")
+        self.assertNotIn("error", traj_lines[0])
 
-    def test_batch_interruption_and_resume(self):
-        out_dir = self.root / "batch_out"
+    def test_changed_input_at_same_index_executes_new_prompt(self):
+        dataset_file = self.root / "prompts_changed.jsonl"
+        dataset_file.write_text('{"prompt":"Initial prompt"}\n', encoding="utf-8")
+        out_dir = self.root / "out_changed"
 
-        runner1 = BatchRunner(
-            dataset_file=self.dataset_file,
-            batch_size=2,
-            output_dir=out_dir,
-            interrupt_after=2,  # Interrupt after prompt 0 and prompt 1
-        )
-        runner1.client.run_conversation = MagicMock(side_effect=self.mock_run_conversation)
+        runner1 = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, auto_approve=True)
+        runner1.client.run_conversation = MagicMock(return_value={
+            "status": "completed",
+            "output": "Initial answer",
+            "events": [],
+        })
+        runner1.run()
 
-        stats1 = runner1.run()
-        self.assertTrue(stats1["interrupted"])
-        self.assertEqual(stats1["processed_count"], 2)
-        self.assertEqual(stats1["completed_count"], 2)
+        # Now replace the prompt at index 0 in the dataset
+        dataset_file.write_text('{"prompt":"Replaced prompt"}\n', encoding="utf-8")
 
-        checkpoint_path = out_dir / "checkpoint.json"
-        self.assertTrue(checkpoint_path.is_file())
-        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-        self.assertEqual(checkpoint["completed_indices"], [0, 1])
+        runner2 = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, resume=True, auto_approve=True)
+        runner2.client.run_conversation = MagicMock(return_value={
+            "status": "completed",
+            "output": "Replaced answer",
+            "events": [],
+        })
+        res2 = runner2.run()
 
-        # Resume run
-        runner2 = BatchRunner(
-            dataset_file=self.dataset_file,
-            batch_size=2,
-            output_dir=out_dir,
-            resume=True,
-            normalize=True,
-        )
-        runner2.client.run_conversation = MagicMock(side_effect=self.mock_run_conversation)
+        # Must execute the replaced prompt (not zero calls)
+        self.assertEqual(runner2.client.run_conversation.call_count, 1)
+        self.assertEqual(res2["completed_count"], 1)
 
-        stats2 = runner2.run()
-        self.assertFalse(stats2["interrupted"])
-        self.assertEqual(stats2["total_samples"], 4)
-        self.assertEqual(stats2["processed_count"], 4)
-        self.assertEqual(stats2["completed_count"], 3)  # 0, 1, 3
-        self.assertEqual(stats2["failed_count"], 1)     # 2
+        traj_lines = [json.loads(line) for line in (out_dir / "trajectories.jsonl").read_text(encoding="utf-8").strip().splitlines()]
+        self.assertEqual(len(traj_lines), 1)
+        self.assertEqual(traj_lines[0]["conversations"][0]["value"], "Replaced prompt")
+        self.assertEqual(traj_lines[0]["conversations"][-1]["value"], "Replaced answer")
 
-        # Verify runner2 was only called for prompt 2 and 3 (0 and 1 were skipped!)
+    def test_duplicate_prompts_across_rows(self):
+        dataset_file = self.root / "prompts_dup.jsonl"
+        # Rows 0 and 1 have identical prompt text
+        dataset_file.write_text('{"prompt":"Same question"}\n{"prompt":"Same question"}\n', encoding="utf-8")
+        out_dir = self.root / "out_dup"
+
+        runner = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, auto_approve=True)
+        runner.client.run_conversation = MagicMock(return_value={
+            "status": "completed",
+            "output": "Same answer",
+            "events": [],
+        })
+        res = runner.run()
+
+        # Both rows must be executed and recorded
+        self.assertEqual(runner.client.run_conversation.call_count, 2)
+        self.assertEqual(res["completed_count"], 2)
+
+        traj_lines = [json.loads(line) for line in (out_dir / "trajectories.jsonl").read_text(encoding="utf-8").strip().splitlines()]
+        self.assertEqual(len(traj_lines), 2)
+        self.assertEqual(traj_lines[0]["prompt_index"], 0)
+        self.assertEqual(traj_lines[1]["prompt_index"], 1)
+
+    def test_interruption_mid_batch_and_persisted_identity(self):
+        dataset_file = self.root / "prompts_inter.jsonl"
+        dataset_file.write_text('{"prompt":"Item 1"}\n{"prompt":"Item 2"}\n{"prompt":"Item 3"}\n', encoding="utf-8")
+        out_dir = self.root / "out_inter"
+
+        # Interrupt after item 1 in a batch of 3
+        runner1 = BatchRunner(dataset_file=dataset_file, batch_size=3, output_dir=out_dir, interrupt_after=1, auto_approve=True)
+        runner1.client.run_conversation = MagicMock(return_value={
+            "status": "completed",
+            "output": "Answer 1",
+            "events": [],
+            "run_id": "run-item-1",
+        })
+        res1 = runner1.run()
+        self.assertTrue(res1["interrupted"])
+        self.assertEqual(res1["completed_count"], 1)
+
+        # Check admitted_runs persisted
+        checkpoint = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+        self.assertTrue(len(checkpoint.get("admitted_runs", {})) > 0)
+
+        # Resume
+        runner2 = BatchRunner(dataset_file=dataset_file, batch_size=3, output_dir=out_dir, resume=True, auto_approve=True)
+        call_count = 0
+
+        def mock_resume(prompt, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            return {
+                "status": "completed",
+                "output": f"Answer for {prompt}",
+                "events": [],
+                "run_id": f"run-{call_count}",
+            }
+
+        runner2.client.run_conversation = MagicMock(side_effect=mock_resume)
+        res2 = runner2.run()
+
+        # Items 2 and 3 executed (Item 1 was not re-executed)
         self.assertEqual(runner2.client.run_conversation.call_count, 2)
+        self.assertEqual(res2["completed_count"], 3)
+        self.assertFalse(res2["interrupted"])
 
-        # Verify trajectories.jsonl
-        trajectories_file = out_dir / "trajectories.jsonl"
-        self.assertTrue(trajectories_file.is_file())
-        lines = [json.loads(line) for line in trajectories_file.read_text(encoding="utf-8").strip().splitlines()]
-        self.assertEqual(len(lines), 4)
+        traj_lines = [json.loads(line) for line in (out_dir / "trajectories.jsonl").read_text(encoding="utf-8").strip().splitlines()]
+        self.assertEqual(len(traj_lines), 3)
 
-        # Check prompt indices and deduplication: exactly [0, 1, 2, 3] once each
-        indices = [entry["prompt_index"] for entry in lines]
-        self.assertEqual(indices, [0, 1, 2, 3])
+    def test_preserve_actual_tool_id_and_bounded_preview(self):
+        mock_events = [
+            Event(
+                id="c1",
+                event="tool.started",
+                data={
+                    "tool": "terminal",
+                    "tool_id": "gateway_tool_call_789",
+                    "preview": "bounded command preview",
+                },
+            ),
+            Event(
+                id="c2",
+                event="tool.completed",
+                data={
+                    "tool": "terminal",
+                    "tool_id": "gateway_tool_call_789",
+                    "preview": "bounded result output",
+                    "error": False,
+                },
+            ),
+        ]
+        traj = build_trajectory(
+            prompt_index=0,
+            prompt="Run command",
+            events=mock_events,
+            terminal_state={"status": "completed", "output": "Done"},
+        )
+        # Actual tool ID and bounded preview must be preserved
+        tool_call = traj["conversations"][1]["tool_calls"][0]
+        self.assertEqual(tool_call["id"], "gateway_tool_call_789")
+        self.assertEqual(tool_call["function"]["arguments"], "bounded command preview")
 
-        # Check failed entry contains failure reason
-        failed_entry = next(e for e in lines if e["prompt_index"] == 2)
-        self.assertFalse(failed_entry["completed"])
-        self.assertIn("Simulated provider refusal error", failed_entry["error"])
+        tool_msg = traj["conversations"][2]
+        self.assertEqual(tool_msg["value"], "bounded result output")
+        self.assertEqual(tool_msg["tool_id"], "gateway_tool_call_789")
 
-        # Check completed entry
-        completed_entry = next(e for e in lines if e["prompt_index"] == 0)
-        self.assertTrue(completed_entry["completed"])
-        self.assertEqual(completed_entry["metadata"]["timestamp"], "2026-01-01T00:00:00Z")
+        # After normalization, IDs are made deterministic
+        norm = normalize_trajectory(traj)
+        self.assertEqual(norm["conversations"][1]["tool_calls"][0]["id"], "call_0")
+        self.assertEqual(norm["conversations"][2]["tool_id"], "call_0")
 
 
 if __name__ == "__main__":

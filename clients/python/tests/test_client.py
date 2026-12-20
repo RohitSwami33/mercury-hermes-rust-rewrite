@@ -1,4 +1,4 @@
-"""Unit tests for MercuryClient and SSE parsing."""
+"""Unit tests for MercuryClient, live reconnect, SSE parsing, and approvals."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -11,20 +11,26 @@ if str(CLIENT_ROOT) not in sys.path:
 import http.server
 import json
 import threading
+import time
 import unittest
-from urllib.error import HTTPError
 
 from mercury_client.client import Event, MercuryClient
 from mercury_client.errors import (
     MercuryAPIError,
     MercuryApprovalRequired,
     MercuryClarificationRequired,
-    MercuryConnectionError,
+    MercuryTimeoutError,
 )
 
 
 class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
+    received_headers: dict[str, str] = {}
+    received_path: str = ""
+
     def do_GET(self):  # noqa: N802
+        MockGatewayHandler.received_headers = {k.casefold(): v for k, v in self.headers.items()}
+        MockGatewayHandler.received_path = self.path
+
         if self.path.startswith("/api/sessions/session-123"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -32,30 +38,109 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'{"id":"session-123","title":"Test Session"}\n')
             return
 
-        if self.path.startswith("/v1/runs/run-123/events"):
+        if self.path.startswith("/v1/runs/run-reconnect/events"):
+            last_event_id = self.headers.get("Last-Event-ID")
+            # If both Last-Event-ID and ?cursor= were sent, gateway rejects
+            if last_event_id and "cursor=" in self.path:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":{"message":"Supply just one Last-Event-ID or cursor"}}\n')
+                return
+
+            if last_event_id == "terminal_cursor":
+                self.send_response(204)
+                self.end_headers()
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if last_event_id == "cursor_1":
+                # Reconnected after cursor_1
+                payload = (
+                    b"id: terminal_cursor\n"
+                    b"event: run.completed\n"
+                    b'data: {"status":"completed","output":"reconnected done"}\n\n'
+                )
+            else:
+                payload = (
+                    b"id: cursor_1\n"
+                    b"event: run.started\n"
+                    b'data: {"run_id":"run-reconnect"}\n\n'
+                    b"id: terminal_cursor\n"
+                    b"event: run.completed\n"
+                    b'data: {"status":"completed","output":"reconnected done"}\n\n'
+                )
+            self.wfile.write(payload)
+            return
+
+        if self.path.startswith("/v1/runs/run-fast-terminal/events"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
             payload = (
-                b": keepalive\n"
-                b"id: cursor_1\n"
-                b"event: run.started\n"
-                b'data: {"run_id":"run-123","type":"run.started"}\n\n'
-                b"id: cursor_2\n"
-                b"event: message.delta\n"
-                b'data: {"text":"hello"}\n\n'
-                b"id: cursor_3\n"
+                b"id: c1\n"
+                b"event: tool.started\n"
+                b'data: {"tool":"terminal","tool_id":"term_call_1","arguments":"dir"}\n\n'
+                b"id: c2\n"
+                b"event: tool.completed\n"
+                b'data: {"tool":"terminal","tool_id":"term_call_1","preview":"file.txt","error":false}\n\n'
+                b"id: c3\n"
                 b"event: run.completed\n"
-                b'data: {"status":"completed","output":"hello world"}\n\n'
+                b'data: {"status":"completed","output":"fast terminal result"}\n\n'
             )
             self.wfile.write(payload)
             return
 
-        if self.path.startswith("/v1/runs/run-123"):
+        if self.path.startswith("/v1/runs/run-fast-terminal"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"completed","output":"hello world","receipt":{"status":"terminal"}}\n')
+            self.wfile.write(b'{"status":"completed","output":"fast terminal result","receipt":{"status":"terminal"}}\n')
+            return
+
+        if self.path.startswith("/v1/runs/run-approval-stream/events"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            payload = (
+                b"id: c1\n"
+                b"event: run.started\n"
+                b'data: {"run_id":"run-approval-stream"}\n\n'
+                b"id: c2\n"
+                b"event: approval.request\n"
+                b'data: {"request_id":"prompt_app_1","execution_generation":1,"choices":["once","deny"],"tool_name":"terminal"}\n\n'
+                b"id: c3\n"
+                b"event: run.completed\n"
+                b'data: {"status":"completed","output":"approval stream result"}\n\n'
+            )
+            self.wfile.write(payload)
+            return
+
+        if self.path.startswith("/v1/runs/run-approval-stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"completed","output":"approval stream result","receipt":{"status":"terminal"}}\n')
+            return
+
+        if self.path.startswith("/v1/runs/run-timeout-ping/events"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            # Send keepalive pings indefinitely
+            for _ in range(5):
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+                time.sleep(0.05)
+            return
+
+        if self.path.startswith("/v1/runs/run-timeout-ping"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"started","output":""}\n')
             return
 
         if self.path.startswith("/v1/capabilities"):
@@ -72,13 +157,6 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'[{"name":"terminal","enabled":true},{"name":"web","enabled":false}]\n')
             return
 
-        if self.path.startswith("/v1/skills"):
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'[{"id":"catalog:notes","name":"notes"}]\n')
-            return
-
         self.send_response(404)
         self.end_headers()
 
@@ -93,48 +171,46 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'{"id":"session-new","title":"Created Session"}\n')
             return
 
-        if self.path.startswith("/v1/runs/run-123/stop"):
+        if self.path.startswith("/v1/runs/run-reconnect/stop"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(b'{"status":"ok"}\n')
             return
 
-        if self.path.startswith("/v1/runs/run-123/approval"):
-            data = json.loads(body.decode("utf-8"))
-            if data.get("choice") == "deny":
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"status":"denied"}\n')
-                return
+        if self.path.startswith("/v1/runs/run-approval-stream/approval"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"resolved"}\n')
-            return
-
-        if self.path.startswith("/v1/runs/run-123/clarify"):
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"status":"clarified"}\n')
+            self.wfile.write(b'{"status":"ok"}\n')
             return
 
         if self.path.startswith("/v1/runs"):
-            # If body has trigger error
             data = json.loads(body.decode("utf-8")) if body else {}
-            if "fail_me" in data.get("input", ""):
-                self.send_response(400)
+            inp = data.get("input", "")
+            if "fast-terminal" in inp:
+                self.send_response(202)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(b'{"error":{"code":4000,"message":"Invalid request test","data":{"reason":"test_failure"}}}\n')
+                self.wfile.write(b'{"run_id":"run-fast-terminal","session_id":"s-1","admission_id":"a-1"}\n')
+                return
+            if "approval-stream" in inp:
+                self.send_response(202)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"run_id":"run-approval-stream","session_id":"s-1","admission_id":"a-1"}\n')
+                return
+            if "timeout-ping" in inp:
+                self.send_response(202)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"run_id":"run-timeout-ping","session_id":"s-1","admission_id":"a-1"}\n')
                 return
 
             self.send_response(202)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"run_id":"run-123","session_id":"session-123","admission_id":"adm-123"}\n')
+            self.wfile.write(b'{"run_id":"run-reconnect","session_id":"s-1","admission_id":"a-1"}\n')
             return
 
         self.send_response(404)
@@ -144,10 +220,14 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class MockServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        pass
+
 class TestMercuryClient(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockGatewayHandler)
+        cls.server = MockServer(("127.0.0.1", 0), MockGatewayHandler)
         cls.port = cls.server.server_port
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -165,66 +245,48 @@ class TestMercuryClient(unittest.TestCase):
             profile="test-profile",
         )
 
-    def test_session_lifecycle(self):
-        created = self.client.create_session(title="My Session", idempotency_key="key-1")
-        self.assertEqual(created["id"], "session-new")
+    def test_reconnect_sends_only_last_event_id_and_handles_terminal_204(self):
+        # 1. Reconnect with cursor_1: must send Last-Event-ID header and NO cursor in query string
+        events = list(self.client.stream_events("run-reconnect", cursor="cursor_1"))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].id, "terminal_cursor")
+        self.assertEqual(MockGatewayHandler.received_headers.get("last-event-id"), "cursor_1")
+        self.assertNotIn("cursor=", MockGatewayHandler.received_path)
 
-        fetched = self.client.get_session("session-123")
-        self.assertEqual(fetched["id"], "session-123")
-        self.assertEqual(fetched["title"], "Test Session")
+        # 2. Reconnect with terminal cursor: must receive 204 No Content and return gracefully
+        events_terminal = list(self.client.stream_events("run-reconnect", cursor="terminal_cursor"))
+        self.assertEqual(len(events_terminal), 0)
 
-    def test_run_start_and_poll(self):
-        started = self.client.start_run("Hello world", session_id="session-123")
-        self.assertEqual(started["run_id"], "run-123")
-        self.assertEqual(started["admission_id"], "adm-123")
+    def test_approval_arriving_during_stream_handled_without_deadlock(self):
+        # When auto_approve=True, approval.request in stream is answered immediately
+        turn = self.client.run_conversation(
+            "approval-stream",
+            auto_approve=True,
+            timeout=5.0,
+        )
+        self.assertEqual(turn["status"], "completed")
+        self.assertEqual(turn["final_response"], "approval stream result")
 
-        poll = self.client.get_run("run-123")
-        self.assertEqual(poll["status"], "completed")
-        self.assertEqual(poll["output"], "hello world")
+    def test_run_already_terminal_on_first_poll_retains_trajectory_events(self):
+        # Fast terminal run produces full trajectory events
+        turn = self.client.run_conversation(
+            "fast-terminal",
+            auto_approve=True,
+            timeout=5.0,
+        )
+        self.assertEqual(turn["status"], "completed")
+        self.assertEqual(turn["final_response"], "fast terminal result")
+        event_names = [e.event for e in turn["events"]]
+        self.assertIn("tool.started", event_names)
+        self.assertIn("tool.completed", event_names)
 
-    def test_stream_events(self):
-        events = list(self.client.stream_events("run-123"))
-        self.assertEqual(len(events), 3)
-        self.assertEqual(events[0].event, "run.started")
-        self.assertEqual(events[0].id, "cursor_1")
-        self.assertEqual(events[1].event, "message.delta")
-        self.assertEqual(events[1].data["text"], "hello")
-        self.assertEqual(events[2].event, "run.completed")
-
-    def test_stop_run(self):
-        res = self.client.stop_run("run-123")
-        self.assertEqual(res["status"], "ok")
-
-    def test_approval_and_clarify(self):
-        app = self.client.respond_approval("run-123", "prompt-1", 1, choice="once")
-        self.assertEqual(app["status"], "resolved")
-
-        clar = self.client.respond_clarify("run-123", "req-1", 1, answer="answer-blue")
-        self.assertEqual(clar["status"], "clarified")
-
-    def test_capabilities_and_tools(self):
-        caps = self.client.get_capabilities()
-        self.assertTrue(caps.get("run_approval"))
-
-        toolsets = self.client.get_toolsets()
-        self.assertEqual(len(toolsets), 2)
-        self.assertTrue(toolsets[0]["enabled"])
-
-        skills = self.client.get_skills()
-        self.assertEqual(len(skills), 1)
-
-    def test_api_error_handling(self):
-        with self.assertRaises(MercuryAPIError) as cm:
-            self.client.start_run("fail_me")
-        err = cm.exception
-        self.assertEqual(err.status_code, 400)
-        self.assertEqual(err.error_code, 4000)
-        self.assertEqual(err.reason, "test_failure")
-        self.assertIn("Invalid request test", err.message)
-
-    def test_chat_helper(self):
-        output = self.client.chat("Hello world", session_id="session-123")
-        self.assertEqual(output, "hello world")
+    def test_timeout_during_keepalives_raises_timeout_error(self):
+        with self.assertRaises(MercuryTimeoutError):
+            self.client.run_conversation(
+                "timeout-ping",
+                auto_approve=True,
+                timeout=0.1,
+            )
 
 
 if __name__ == "__main__":

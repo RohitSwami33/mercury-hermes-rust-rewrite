@@ -32,7 +32,7 @@ class BatchRunner:
         token: str | None = None,
         profile: str | None = None,
         data_dir: str | Path | None = None,
-        auto_approve: bool = True,
+        auto_approve: bool = False,
         normalize: bool = False,
         interrupt_after: int | None = None,
     ) -> None:
@@ -54,6 +54,7 @@ class BatchRunner:
             profile=profile,
             data_dir=data_dir,
         )
+        self.admitted_runs: dict[str, dict[str, Any]] = {}
 
     def _hash_prompt(self, text: str) -> str:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -76,23 +77,30 @@ class BatchRunner:
                 entries.append(data)
         return entries
 
-    def _load_checkpoint(self) -> tuple[set[int], set[str]]:
-        completed_indices: set[int] = set()
-        completed_hashes: set[str] = set()
-        checkpoint_file = self.output_dir / "checkpoint.json"
+    def _extract_prompt_hash(self, record: dict[str, Any]) -> str:
+        if "_hash" in record:
+            return record["_hash"]
+        for c in record.get("conversations", []):
+            if c.get("from") == "human":
+                return self._hash_prompt(c.get("value", ""))
+        return ""
 
+    def _load_state(self, dataset: list[dict[str, Any]]) -> tuple[set[str], dict[int, list[dict[str, Any]]]]:
+        """Load past records and compute completed row keys matching row index AND prompt content."""
+        checkpoint_file = self.output_dir / "checkpoint.json"
         if checkpoint_file.is_file():
             try:
-                data = json.loads(checkpoint_file.read_text(encoding="utf-8"))
-                for idx in data.get("completed_indices", []):
-                    completed_indices.add(int(idx))
-                for h in data.get("completed_hashes", []):
-                    completed_hashes.add(str(h))
+                ckpt = json.loads(checkpoint_file.read_text(encoding="utf-8"))
+                self.admitted_runs = ckpt.get("admitted_runs", {})
+                if not self.client.token and ckpt.get("token"):
+                    self.client.token = ckpt["token"]
+                if self.client.base_url == "http://127.0.0.1:8080" and ckpt.get("base_url"):
+                    self.client.base_url = ckpt["base_url"]
             except Exception:
-                pass
+                self.admitted_runs = {}
 
-        # Also inspect existing batch files
-        for batch_file in self.output_dir.glob("batch_*.jsonl"):
+        records_by_row: dict[int, list[dict[str, Any]]] = {}
+        for batch_file in sorted(self.output_dir.glob("batch_*.jsonl")):
             try:
                 with batch_file.open("r", encoding="utf-8") as stream:
                     for line in stream:
@@ -100,24 +108,34 @@ class BatchRunner:
                         if not line:
                             continue
                         record = json.loads(line)
-                        if record.get("completed"):
-                            idx = record.get("prompt_index")
-                            if idx is not None:
-                                completed_indices.add(int(idx))
-                            # Hash prompt if present in conversations
-                            for c in record.get("conversations", []):
-                                if c.get("from") == "human":
-                                    completed_hashes.add(self._hash_prompt(c.get("value", "")))
+                        idx = record.get("prompt_index")
+                        if idx is not None:
+                            idx = int(idx)
+                            records_by_row.setdefault(idx, []).append(record)
             except Exception:
                 pass
 
-        return completed_indices, completed_hashes
+        completed_keys: set[str] = set()
+        for item in dataset:
+            row_idx = item["_index"]
+            row_hash = item["_hash"]
+            row_key = f"{row_idx}:{row_hash}"
+            attempts = records_by_row.get(row_idx, [])
+            # If any attempt for this exact row and prompt content succeeded, it is complete
+            for att in attempts:
+                if att.get("completed") is True and self._extract_prompt_hash(att) == row_hash:
+                    completed_keys.add(row_key)
+                    break
 
-    def _save_checkpoint(self, completed_indices: set[int], completed_hashes: set[str], total: int) -> None:
+        return completed_keys, records_by_row
+
+    def _save_checkpoint(self, completed_keys: set[str], total: int) -> None:
         checkpoint_file = self.output_dir / "checkpoint.json"
         data = {
-            "completed_indices": sorted(completed_indices),
-            "completed_hashes": sorted(completed_hashes),
+            "completed_row_keys": sorted(completed_keys),
+            "admitted_runs": self.admitted_runs,
+            "base_url": self.client.base_url,
+            "token": self.client.token,
             "total_samples": total,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
@@ -129,25 +147,28 @@ class BatchRunner:
         dataset = self._read_dataset()
         total_samples = len(dataset)
 
-        completed_indices: set[int] = set()
-        completed_hashes: set[str] = set()
+        completed_keys: set[str] = set()
+        records_by_row: dict[int, list[dict[str, Any]]] = {}
 
         if self.resume:
-            completed_indices, completed_hashes = self._load_checkpoint()
+            completed_keys, records_by_row = self._load_state(dataset)
 
+        # Filter items: match row and prompt together
         remaining = [
             item for item in dataset
-            if item["_index"] not in completed_indices and item["_hash"] not in completed_hashes
+            if f"{item['_index']}:{item['_hash']}" not in completed_keys
         ]
 
         items_processed_this_run = 0
         interrupted = False
 
-        # Group remaining into batches
+        existing_batch_files = list(self.output_dir.glob("batch_*.jsonl"))
+        batch_counter = len(existing_batch_files)
+
         for b_idx in range(0, len(remaining), self.batch_size):
             batch = remaining[b_idx : b_idx + self.batch_size]
-            batch_num = (len(completed_indices) // self.batch_size) + (b_idx // self.batch_size)
-            batch_file = self.output_dir / f"batch_{batch_num}.jsonl"
+            batch_file = self.output_dir / f"batch_{batch_counter}.jsonl"
+            batch_counter += 1
 
             batch_results: list[dict[str, Any]] = []
 
@@ -158,13 +179,29 @@ class BatchRunner:
 
                 prompt_idx = item["_index"]
                 prompt_text = item.get("prompt", "")
+                prompt_hash = item["_hash"]
+                row_key = f"{prompt_idx}:{prompt_hash}"
+
+                # Persist per-row idempotency key and admission
+                idempotency_key = f"mercury-batch-{self.run_name}-{prompt_idx}-{prompt_hash[:16]}"
+                admitted = self.admitted_runs.get(row_key, {})
+                if "idempotency_key" not in admitted:
+                    admitted["idempotency_key"] = idempotency_key
+                    self.admitted_runs[row_key] = admitted
+
+                self._save_checkpoint(completed_keys, total_samples)
 
                 try:
                     turn = self.client.run_conversation(
                         prompt=prompt_text,
                         auto_approve=self.auto_approve,
+                        idempotency_key=admitted.get("idempotency_key", idempotency_key),
                     )
                     status = turn.get("status", "completed")
+                    admitted["run_id"] = turn.get("run_id")
+                    admitted["session_id"] = turn.get("session_id")
+                    admitted["admission_id"] = turn.get("admission_id")
+                    self.admitted_runs[row_key] = admitted
                 except MercuryError as exc:
                     turn = {
                         "status": "failed",
@@ -187,85 +224,101 @@ class BatchRunner:
                     prompt=prompt_text,
                     events=turn.get("events", []),
                     terminal_state=turn,
-                    metadata={"batch_num": batch_num},
+                    metadata={"batch_num": batch_counter - 1},
                     model=self.model,
                 )
+                traj["_hash"] = prompt_hash
 
                 batch_results.append(traj)
+                records_by_row.setdefault(prompt_idx, []).append(traj)
                 items_processed_this_run += 1
 
                 if status == "completed":
-                    completed_indices.add(prompt_idx)
-                    completed_hashes.add(item["_hash"])
+                    completed_keys.add(row_key)
 
             if batch_results:
                 with batch_file.open("a", encoding="utf-8") as stream:
                     for entry in batch_results:
                         stream.write(json.dumps(entry, separators=(",", ":")) + "\n")
 
-            self._save_checkpoint(completed_indices, completed_hashes, total_samples)
+            self._save_checkpoint(completed_keys, total_samples)
 
             if interrupted:
                 break
 
-        # Final merge across all batch files
-        return self._merge_results(total_samples, interrupted=interrupted)
+        return self._merge_results(dataset, records_by_row, interrupted=interrupted)
 
-    def _merge_results(self, total_samples: int, interrupted: bool = False) -> dict[str, Any]:
-        seen_indices: set[int] = set()
+    def _merge_results(
+        self,
+        dataset: list[dict[str, Any]],
+        records_by_row: dict[int, list[dict[str, Any]]],
+        interrupted: bool = False,
+    ) -> dict[str, Any]:
+        """Merge attempts, keeping successful retries over prior failures for each row."""
         trajectories: list[dict[str, Any]] = []
-
         total_tool_stats: dict[str, dict[str, int]] = {}
         total_tool_errors: dict[str, int] = {}
         completed_count = 0
         failed_count = 0
 
-        # Scan all batch files in sorted order
-        batch_files = sorted(self.output_dir.glob("batch_*.jsonl"))
-        for bf in batch_files:
-            with bf.open("r", encoding="utf-8") as stream:
-                for line in stream:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    entry = json.loads(line)
-                    idx = entry.get("prompt_index")
+        # Scan all existing batch files if records_by_row is empty
+        if not records_by_row:
+            for bf in sorted(self.output_dir.glob("batch_*.jsonl")):
+                with bf.open("r", encoding="utf-8") as stream:
+                    for line in stream:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        record = json.loads(line)
+                        idx = record.get("prompt_index")
+                        if idx is not None:
+                            records_by_row.setdefault(int(idx), []).append(record)
 
-                    # Deduplicate completed entries: each index retained exactly once
-                    if idx in seen_indices:
-                        continue
-                    seen_indices.add(idx)
+        # For every item in the current dataset, find the best attempt matching row and prompt
+        for item in dataset:
+            row_idx = item["_index"]
+            row_hash = item["_hash"]
+            attempts = records_by_row.get(row_idx, [])
+            matching = [att for att in attempts if self._extract_prompt_hash(att) == row_hash]
+            if not matching:
+                continue
 
-                    if self.normalize:
-                        entry = normalize_trajectory(entry)
+            # Prioritize successful attempt over failed attempts
+            best = next((att for att in matching if att.get("completed")), matching[-1])
 
-                    trajectories.append(entry)
+            out_entry = dict(best)
+            out_entry.pop("_hash", None)
 
-                    if entry.get("completed"):
-                        completed_count += 1
-                    else:
-                        failed_count += 1
+            if self.normalize:
+                out_entry = normalize_trajectory(out_entry)
 
-                    for tool, stats in entry.get("tool_stats", {}).items():
-                        if tool not in total_tool_stats:
-                            total_tool_stats[tool] = {"count": 0, "success": 0, "failure": 0}
-                        total_tool_stats[tool]["count"] += stats.get("count", 0)
-                        total_tool_stats[tool]["success"] += stats.get("success", 0)
-                        total_tool_stats[tool]["failure"] += stats.get("failure", 0)
+            trajectories.append(out_entry)
 
-                    for tool, err_cnt in entry.get("tool_error_counts", {}).items():
-                        total_tool_errors[tool] = total_tool_errors.get(tool, 0) + err_cnt
+            if out_entry.get("completed"):
+                completed_count += 1
+            else:
+                failed_count += 1
+
+            for tool, stats in out_entry.get("tool_stats", {}).items():
+                if tool not in total_tool_stats:
+                    total_tool_stats[tool] = {"count": 0, "success": 0, "failure": 0}
+                total_tool_stats[tool]["count"] += stats.get("count", 0)
+                total_tool_stats[tool]["success"] += stats.get("success", 0)
+                total_tool_stats[tool]["failure"] += stats.get("failure", 0)
+
+            for tool, err_cnt in out_entry.get("tool_error_counts", {}).items():
+                total_tool_errors[tool] = total_tool_errors.get(tool, 0) + err_cnt
 
         trajectories.sort(key=lambda t: t.get("prompt_index", 0))
 
-        # Write merged trajectories.jsonl
+        # Write combined deduplicated trajectories.jsonl
         final_file = self.output_dir / "trajectories.jsonl"
         with final_file.open("w", encoding="utf-8") as stream:
             for entry in trajectories:
                 stream.write(json.dumps(entry, separators=(",", ":")) + "\n")
 
         stats_summary = {
-            "total_samples": total_samples,
+            "total_samples": len(dataset),
             "processed_count": len(trajectories),
             "completed_count": completed_count,
             "failed_count": failed_count,
@@ -293,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base_url", default=None, help="Mercury gateway base URL")
     parser.add_argument("--token", default=None, help="Mercury gateway auth token")
     parser.add_argument("--profile", default=None, help="Mercury profile name")
+    parser.add_argument("--auto_approve", action="store_true", help="Explicitly opt into auto-approval of tool requests")
     parser.add_argument("--normalize", action="store_true", help="Normalize timestamps and IDs")
 
     args = parser.parse_args(argv)
@@ -309,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
         base_url=args.base_url,
         token=args.token,
         profile=args.profile,
+        auto_approve=args.auto_approve,
         normalize=args.normalize,
     )
     result = runner.run()

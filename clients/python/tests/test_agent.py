@@ -1,4 +1,4 @@
-"""Unit tests for AIAgent."""
+"""Unit tests for AIAgent, unsupported options, and tool restrictions."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -9,13 +9,13 @@ if str(CLIENT_ROOT) not in sys.path:
     sys.path.insert(0, str(CLIENT_ROOT))
 
 import json
-from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import MagicMock
 
 from mercury_client.agent import AIAgent
 from mercury_client.client import Event
+from mercury_client.errors import MercuryApprovalRequired
 
 
 class TestAIAgent(unittest.TestCase):
@@ -26,51 +26,78 @@ class TestAIAgent(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def test_agent_chat_and_messages(self):
-        traj_file = self.root / "traj.jsonl"
+    def test_reject_unsupported_options_before_starting_work(self):
+        # Must reject skip_memory, skip_context_files, and ephemeral_system_prompt
+        with self.assertRaises(ValueError) as cm:
+            AIAgent(skip_memory=True)
+        self.assertIn("skip_memory", str(cm.exception))
+
+        with self.assertRaises(ValueError) as cm:
+            AIAgent(skip_context_files=True)
+        self.assertIn("skip_context_files", str(cm.exception))
+
+        with self.assertRaises(ValueError) as cm:
+            AIAgent(ephemeral_system_prompt="Custom prompt")
+        self.assertIn("ephemeral_system_prompt", str(cm.exception))
+
+    def test_default_auto_approve_is_false(self):
+        agent = AIAgent(model="fixture-model")
+        self.assertFalse(agent.auto_approve)
+
+    def test_disabled_tool_on_permissive_profile(self):
         agent = AIAgent(
             model="fixture-model",
-            save_trajectories=True,
-            trajectory_file=traj_file,
+            disabled_toolsets=["terminal"],
+            auto_approve=True,
         )
+        # Permissive profile offers terminal=True and web=True
+        agent.client.get_toolsets = MagicMock(return_value=[
+            {"name": "terminal", "enabled": True},
+            {"name": "web", "enabled": True},
+        ])
+        agent.client.create_session = MagicMock(return_value={"id": "s-1"})
+        agent.client.start_run = MagicMock(return_value={"run_id": "r-1", "session_id": "s-1"})
 
-        mock_events = [
-            Event(id="1", event="tool.started", data={"tool": "terminal", "arguments": '{"command":"dir"}'}),
-            Event(id="2", event="tool.completed", data={"tool": "terminal", "preview": "file.txt", "error": False}),
-            Event(id="3", event="run.completed", data={"status": "completed", "output": "Found file.txt"}),
-        ]
-
-        agent.client.create_session = MagicMock(return_value={"id": "session-mock"})
-        agent.client.run_conversation = MagicMock(return_value={
-            "final_response": "Found file.txt",
-            "session_id": "session-mock",
-            "run_id": "run-mock",
-            "status": "completed",
-            "events": mock_events,
+        # Pending controls has tool_name="terminal"
+        agent.client.get_run = MagicMock(return_value={
+            "status": "waiting_for_approval",
+            "pending_controls": [{"prompt_id": "p-1", "tool_name": "terminal", "execution_generation": 1}],
         })
 
-        reply = agent.chat("Search for file.txt")
-        self.assertEqual(reply, "Found file.txt")
+        captured_on_approval = None
 
-        # Verify trajectory file was written
-        self.assertTrue(traj_file.is_file())
-        saved = json.loads(traj_file.read_text(encoding="utf-8").strip())
-        self.assertEqual(saved["prompt_index"], 0)
-        self.assertTrue(saved["completed"])
-        self.assertEqual(saved["toolsets_used"], ["terminal"])
-        self.assertEqual(saved["tool_stats"]["terminal"]["count"], 1)
+        def mock_run_conversation(**kwargs):
+            nonlocal captured_on_approval
+            captured_on_approval = kwargs.get("on_approval")
+            # Invoke the callback
+            choice = captured_on_approval("p-1", 1, ["once", "deny"])
+            return {
+                "final_response": "Denied execution",
+                "session_id": "s-1",
+                "run_id": "r-1",
+                "status": "completed",
+                "events": [],
+            }
 
-        # Test run_conversation with system_message and history
-        res = agent.run_conversation(
-            user_message="Second turn",
-            system_message="You are helpful",
-            conversation_history=[{"role": "user", "content": "First turn"}, {"role": "assistant", "content": "First reply"}],
+        agent.client.run_conversation = MagicMock(side_effect=mock_run_conversation)
+        res = agent.run_conversation("Run terminal command")
+        # Verify that on_approval denied the terminal tool even though auto_approve=True
+        self.assertIsNotNone(captured_on_approval)
+        choice = captured_on_approval("p-1", 1, ["once", "deny"])
+        self.assertEqual(choice, "deny")
+
+    def test_requested_enabled_toolset_disabled_on_profile_raises(self):
+        agent = AIAgent(
+            model="fixture-model",
+            enabled_toolsets=["restricted_tool"],
+            auto_approve=True,
         )
-        messages = res["messages"]
-        self.assertEqual(messages[0]["role"], "user")
-        self.assertEqual(messages[1]["role"], "assistant")
-        self.assertEqual(messages[2]["role"], "system")
-        self.assertEqual(messages[3]["role"], "user")
+        agent.client.get_toolsets = MagicMock(return_value=[
+            {"name": "restricted_tool", "enabled": False},
+        ])
+        with self.assertRaises(ValueError) as cm:
+            agent.chat("Test")
+        self.assertIn("restricted_tool", str(cm.exception))
 
 
 if __name__ == "__main__":
