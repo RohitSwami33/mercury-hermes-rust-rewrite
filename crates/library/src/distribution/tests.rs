@@ -421,6 +421,65 @@ fn a_linked_folder_inside_a_replaced_skill_is_refused() {
 }
 
 #[test]
+fn a_failed_publish_keeps_the_retired_folder_and_leaves_the_other_writer_alone() {
+    let temporary = tempfile::tempdir().unwrap();
+    let parent = directory(temporary.path(), "profile");
+    let dest = parent.join("skills/demo");
+
+    // The profile's folder is moved aside, as `replace_tree` does before the publish.
+    let retired = tempfile::Builder::new().prefix(".retired-").tempdir_in(&parent).unwrap();
+    let old = retired.path().join("tree");
+    write_files(
+        &old,
+        &[
+            ("SKILL.md", "---
+name: demo
+---
+Old.
+"),
+            ("state.db-wal", "sentinel state bytes"),
+        ],
+    );
+    // The fresh tree is built beside it.
+    let staging = tempfile::Builder::new().prefix(".replace-").tempdir_in(&parent).unwrap();
+    let fresh = staging.path().join("tree");
+    write_files(&fresh, &[("SKILL.md", "---
+name: demo
+---
+New.
+")]);
+    // Another writer recreates the destination with a file of its own before the publish lands.
+    write_files(&dest, &[("concurrent.txt", "written by another writer")]);
+
+    let error = format!("{:#}", swap_in(&fresh, &dest, &old, retired).unwrap_err());
+    assert!(error.contains("could not be moved back"), "the restore failure is reported: {error}");
+    assert!(error.contains("is kept at"), "the recovery path is reported: {error}");
+
+    let kept: Vec<PathBuf> = fs::read_dir(&parent)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".retired-")))
+        .collect();
+    assert_eq!(kept.len(), 1, "the retired folder is still on disk: {kept:?}");
+    assert!(error.contains(&kept[0].display().to_string()), "the error names where it is kept: {error}");
+    assert_eq!(
+        fs::read_to_string(kept[0].join("tree/state.db-wal")).unwrap(),
+        "sentinel state bytes",
+        "the old bytes are recoverable"
+    );
+    assert_eq!(fs::read_to_string(kept[0].join("tree/SKILL.md")).unwrap(), "---
+name: demo
+---
+Old.
+");
+
+    // The other writer's file is intact and nothing of the failed publish landed.
+    assert_eq!(fs::read_to_string(dest.join("concurrent.txt")).unwrap(), "written by another writer");
+    assert!(!dest.join("SKILL.md").exists(), "the new tree did not land");
+}
+
+#[test]
 fn a_database_and_its_sidecars_are_protected_but_a_lookalike_is_ordinary() {
     for name in [
         "state.db",

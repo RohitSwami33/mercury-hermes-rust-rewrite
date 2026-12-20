@@ -672,9 +672,29 @@ fn replace_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) ->
     let retired = tempfile::Builder::new().prefix(".retired-").tempdir_in(parent)?;
     let old = retired.path().join("tree");
     fs::rename(dest, &old).with_context(|| format!("Could not replace {}", dest.display()))?;
-    if let Err(error) = fs::rename(&fresh, dest) {
-        let _ = fs::rename(&old, dest);
-        return Err(error).with_context(|| format!("Could not write {}", dest.display()));
+    swap_in(&fresh, dest, &old, retired)
+}
+
+/// Put the freshly built folder where the retired one was, then let the retired folder go. A writer
+/// that recreates `dest` in between makes both renames fail; the retired folder is then the only
+/// copy of the profile's tree, so it is kept on disk (`TempDir::keep`) and named in the error with
+/// both failures, and whatever the other writer put at `dest` is left alone.
+fn swap_in(fresh: &Path, dest: &Path, old: &Path, retired: tempfile::TempDir) -> Result<()> {
+    if let Err(error) = fs::rename(fresh, dest) {
+        return match fs::rename(old, dest) {
+            Ok(()) => Err(error).with_context(|| format!("Could not write {}", dest.display())),
+            Err(restore) => {
+                let kept = retired.keep();
+                Err(error).with_context(|| {
+                    format!(
+                        "Could not write {} and the folder it replaces could not be moved back ({}); it is kept at {} - recover its contents from there",
+                        dest.display(),
+                        restore,
+                        kept.display()
+                    )
+                })
+            }
+        };
     }
     Ok(())
 }
