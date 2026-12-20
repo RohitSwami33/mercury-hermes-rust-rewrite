@@ -1395,7 +1395,6 @@ mod external_routine;
 mod images;
 mod model;
 mod native_cron;
-mod pdf_attach;
 mod plugins_catalog;
 mod plugins_manage;
 mod projects;
