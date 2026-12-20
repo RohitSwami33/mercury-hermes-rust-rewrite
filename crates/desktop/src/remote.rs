@@ -720,7 +720,8 @@ impl Connection {
     fn address_profile(&self, method: &str, params: &mut Value) {
         if let Some(profile) = self.route.stock_profile()
             && matches!(method, "session.list" | "session.create" | "session.resume" | "prompt.submit"
-                | "approval.respond" | "session.interrupt" | "session.title" | "file.attach" | "session.history")
+                | "approval.respond" | "session.interrupt" | "session.title" | "file.attach" | "session.history"
+                | "groups.open")
             && let Some(input) = params.as_object_mut() {
             input.insert("profile".into(), json!(profile));
         }
