@@ -909,7 +909,7 @@ impl Mercury {
     /// Submit `prompt` with exactly `files` on behalf of `origin`. A composer send reads the
     /// draft; a transcript resend hands over the old turn's own references.
     pub(super) fn submit_gateway_message(&mut self, prompt: String, files: Vec<mercury_engine::Attachment>, origin: Origin) -> Task<Message> {
-        if self.chat.submitting {
+        if self.chat.submitting || self.slash.history_busy == Some(self.run_id) {
             return Task::none();
         }
         if !self.chat.ready && !self.chat.pause.active() {

@@ -69,6 +69,8 @@ async fn branch_project_rewind_and_terminal_survive_a_window_reopen() {
     window.until(|app| app.banner.as_ref().is_some_and(|b| b.text.contains("/rewind confirm"))).await;
     window.send("/rewind confirm");
     assert!(!window.app.can_attach_file());
+    window.dispatch(Message::Resend(window.app.run_id, 0));
+    assert!(!window.app.chat.submitting);
     window.dispatch(Message::Attachment(crate::attachments::Action::Drop(root.join("late"))));
     assert_eq!(window.app.draft_files.pending, 0);
     window.send("keep this draft");
