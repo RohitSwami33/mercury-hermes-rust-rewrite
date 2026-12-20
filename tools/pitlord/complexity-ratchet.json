@@ -186,7 +186,7 @@
     "crates/plugins/slack/src/intake.rs#message": 40,
     "crates/plugins/slack/src/intake.rs#receive": 31,
     "crates/plugins/slack/tests/conformance/fixtures/mod.rs#api": 45,
-    "crates/plugins/telegram/src/delivery.rs#send": 49,
+    "crates/plugins/telegram/src/delivery.rs#send": 47,
     "crates/plugins/telegram/src/format.rs#html": 26,
     "crates/plugins/telegram/src/intake.rs#process": 27,
     "crates/plugins/telegram/src/updates.rs#message": 29,

@@ -350,12 +350,28 @@ fn positive_id(value: &str) -> Option<i64> {
     (id > 0 && id.to_string() == value).then_some(id)
 }
 
+// A rich-text downgrade cannot repair a deleted topic or reply target.
+// Preserve the destination and let the outbox settle this exact part.
+fn missing_target(error: &Error) -> bool {
+    if error.kind != ErrorKind::Rejected { return false; }
+    let message = error.message.to_ascii_lowercase();
+    ["message thread not found", "message to be replied not found", "message to reply not found",
+        "reply_message_not_found", "topic_closed", "topic_deleted", "topic_id_invalid"]
+        .iter().any(|reason| message.contains(reason))
+}
+
+fn can_downgrade(method: &Method, error: &Error) -> bool {
+    error.kind == ErrorKind::Rejected && !missing_target(error)
+        && (matches!(method, Method::SendRichMessage) || error.message.contains("parse entities"))
+}
+
 fn failure(error: Error, editing: bool, uploading: bool) -> DeliveryResult {
     match error.kind {
         ErrorKind::RateLimited => DeliveryResult::Retryable {
             after: Duration::from_secs(error.retry_after.unwrap_or(3)),
             scope: RetryScope::Account,
         },
+        ErrorKind::Rejected if missing_target(&error) => DeliveryResult::Rejected,
         ErrorKind::Rejected if editing && error.message.contains("message is not modified") => {
             DeliveryResult::Uncertain
         }
@@ -589,11 +605,7 @@ pub(super) async fn send(
             .await
     };
     if let Some(plain) = plain_fallback
-        && result.as_ref().is_err_and(|error| {
-            error.kind == ErrorKind::Rejected
-                && (matches!(method, Method::SendRichMessage)
-                    || error.message.contains("parse entities"))
-        })
+        && result.as_ref().is_err_and(|error| can_downgrade(&method, error))
         && ingress.recheck_send(&attempt).await.is_ok()
     {
         let plain_method = if editing {
