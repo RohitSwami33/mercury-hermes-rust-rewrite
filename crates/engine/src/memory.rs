@@ -132,6 +132,16 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
+    /// Serialize a reviewed profile import with native note edits. The importer
+    /// holds the returned file until the destination check and copy both finish.
+    pub fn lock_for_import(memories_dir: &Path, filename: &str) -> Result<std::fs::File> {
+        ensure!(
+            matches!(filename, "MEMORY.md" | "USER.md"),
+            "Only built-in note files can be imported"
+        );
+        persistence::lock(&persistence::private_dir(memories_dir)?, filename)
+    }
+
     /// `memories_dir` is the explicit profile's private memories directory.
     /// It is never derived from a project or from a global mutable environment.
     pub fn open(memories_dir: &Path) -> Result<Self> {

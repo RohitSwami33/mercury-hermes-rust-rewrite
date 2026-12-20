@@ -178,11 +178,15 @@ The owner can read the current profile's inventories with `GET /api/skills`, `GE
 
 Stock Hermes Desktop reads the connected Mercury profile's provider readiness through authenticated legacy calls to `setup.status` and `setup.runtime_check` before opening its first chat. The `onboarding.state` probe is available to unscoped profile clients and reports that the stock onboarding run is inactive. Configure a model provider in Mercury before attaching Desktop.
 
+A full profile owner on a legacy socket can use `/status` and `/compact` (an alias for `/compress`) on an attached chat. Compaction uses the chat’s selected model and requires an idle conversation. Cache keep-alive and private commands retain their existing authority requirements.
+
 The first frame has method `event`, type `gateway.ready`, a replay epoch, heartbeat support and a `session_authority` flag for the connection. When `provider.set` changes this profile's provider record (its kind, endpoint, credential or route), every socket on the profile receives `model_catalog.changed` with an empty payload, and a client that shows a model list re-reads it; the payload names nothing a client must trust. An actual key save or disconnect for the active provider or an endpoint shown in the catalog also announces the change. Repeating the same write or moving only the selected model leaves the catalog unchanged. `gateway.ready` keeps advertising `change_events: false` because Mercury does not broadcast the pet, cron and session change set that flag promises, so a client keeps its own polling backstop. `runtime.describe` reports the profile, instance, authority epoch, supported creation parameters and runtime capabilities, including `rust-engine-subset-v1`. `rpc.discover` lists registered methods. Calls enforce their own transport, session attachment and private owner requirements. `gateway.ping` responds throughout a running turn, including approval waits.
 
 Private local discovery advertises `session-authority-v1` for the running owner. Identify, profile resolution, ticket minting and `runtime.describe` share the same profile, instance and persistent authority epoch. The epoch advances on owner restart. The private control socket mints interactive WebSocket tickets scoped to its profile.
 
 `GET /health` reports listener liveness after checking the request boundary. Provider, messaging and session availability follow their own state and error responses.
+
+Mobile history rows include nullable provider fields so clients can decode the transcript without exposing private replay data. Session listings include metered call and token counts. Unavailable billing metadata and USD costs are null.
 
 The listener binds to loopback over HTTP by default. Local routes require the listener's Host and accept an absent Origin, the matching loopback HTTP or HTTPS origin, `file://`, or `app://hermes`. Requests for the local authority carrying forwarding headers are refused. Passing `--tls-cert` and `--tls-key` serves HTTPS and WSS on loopback as well.
 
@@ -610,6 +614,30 @@ Set `subscription_compaction` to `true` in the profile to allow server-side comp
 Mercury keeps the readable transcript and tool outputs. A later request can resume from the newest sealed checkpoint on that route, carrying forward the remaining messages and paired tool results. Changing credentials, switching routes, rewinding or opting out prevents replay. A rejected option or checkpoint before streaming can be retried once with the readable input on the same credential. If replay becomes unavailable during request preparation, Mercury fits the readable transcript before sending it. Mercury removes a rejected checkpoint from that route and fits the readable transcript to the context budget before retrying. If the transcript still exceeds the limit, the request stops.
 
 An attached private client's `session.compress` asks the same subscription to seal an idle conversation at once. The request repeats the conversation's pinned instructions and tools, carries the conversation through its newest finished reply and ends in one `compaction_trigger`. Work the model has not answered (tool results without a reply, or a message alone) stays out of the request and is sent again after the checkpoint on the next turn. Mercury accepts only a completed response that carries a checkpoint the conversation does not already hold, attaches it to that finished reply and keeps every readable turn, so the reply reports `checkpoint: true` and no summary replaces earlier messages. The request is bound to the signed-in grant: if renewal returns another account, or the route no longer qualifies, nothing is sent. A conversation with no finished reply, a refusal, an unfinished or repeated response, a timeout and every other route fall back to the local summary with `checkpoint: false`. Tool calls in the response are never run.
+
+## Kanban workers
+
+Enable the bundled queue for one profile by creating an empty regular file at `plugin-data/kanban/enabled` under that profile's data directory. Use a private owner connection to the running gateway. Desktop can stay closed. Removing the marker hides the methods and stops new board operations. Already admitted turns keep their native receipts. The plugin opens `plugin-data/kanban/boards.sqlite3` on demand.
+
+The following requests illustrate one board. Each line gives an RPC method and its parameters.
+
+```text
+kanban.board.create {"board":"docs","lanes":{"draft":1,"review":2}}
+kanban.card.create {"board":"docs","task_id":"intro","lane":"draft","title":"Write an introduction","attachments":{"notes.txt":"For new users"}}
+kanban.card.create {"board":"docs","task_id":"proof","lane":"review","title":"Review the introduction","dependencies":["intro"]}
+kanban.claim {"board":"docs","lane":"draft","worker":"writer","request_id":"pick-1"}
+```
+
+- Pass the returned `claim` object's `task_id`, `run_id` and `claim_lock` together with `board` to `kanban.run` or `kanban.cancel`. If the reply was lost, repeat the same claim request. Keep its lock private. An empty lane or one at capacity returns a null claim.
+- Use `kanban.list {"board":"docs"}` to reconcile outstanding receipts and read cards and the last 512 changes. Claiming also refreshes receipts. Once a session is bound, repeating a run only reads its native receipt. An uncertain outcome keeps the lane occupied. Check that session before taking further action.
+- To retry a failed, cancelled or misconfigured card, send `kanban.retry` with the board, task ID and run ID. You can supply a corrected `model` or `provider`. Claim the card again with a fresh request ID. A definitive terminal gateway `error` marks the card failed and releases its lane. A receipt with `result.unknown_execution` keeps the lane occupied for reconciliation. A temporary profile read error keeps the original claim available for `kanban.run`.
+- Supply a card's optional `provider` as `endpoint:<saved-id>` to select a saved endpoint. The optional `model` overrides its default. Leave both out to use the owning profile's turn settings. Text attachments are included in the prompt. The maximum combined prompt is 64 KiB. A board holds up to 256 cards and 4,096 issued claims, subject to its storage limit.
+
+### Optional pull request checks
+
+To hold dependent cards until a public GitHub check passes, include a requirement such as `"check":{"owner":"acme","repo":"example","pull":7,"context":"build","app_id":17}` when creating a card. After its worker completes, send `kanban.verify` with `board`, `task_id` and `run_id`. Only this explicit request contacts GitHub. The bundled `kanban-github` feature reads public data without credentials.
+
+Verification reads the [pull request head](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) around the [check runs](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) and [combined status](https://docs.github.com/en/rest/commits/statuses#get-the-combined-status-for-a-specific-reference). A legacy status can satisfy an unpinned requirement. With an App ID, a matching check run must show that App and the current head. A legacy status remains visible as unattributed. The card stays in `awaiting_check` if the integration is unavailable, the head changes, or a response exceeds one 100-item page. Retry verification after resolving the reported problem.
 
 ## Native slash commands
 

@@ -1084,6 +1084,247 @@ async fn worker_blocking<T: Send + 'static>(
         .map_err(RpcError::internal)?
 }
 
+use crate::stock_plugins::{WorkerAction, WorkerJob, WorkerPlugin, WorkerReport};
+
+impl Shared {
+    pub(super) fn worker_methods(&self, peer: &Peer) -> &'static [&'static str] {
+        if !peer.local_native
+            || peer.member.is_some()
+            || peer.scoped()
+            || peer.peer_route().is_some()
+        {
+            return &[];
+        }
+        self.worker_plugin
+            .filter(|plugin| (plugin.enabled)(self.library.root()))
+            .map_or(&[], |plugin| plugin.methods)
+    }
+
+    pub(super) async fn worker_plugin_method(
+        self: &Arc<Self>,
+        plugin: WorkerPlugin,
+        method: &str,
+        params: &Value,
+        peer: &Peer,
+    ) -> RpcResult {
+        if !self.worker_methods(peer).contains(&method) {
+            return Err(RpcError::new(
+                -32601,
+                "method_not_found",
+                "Worker method unavailable",
+            ));
+        }
+        let _admission = self.admit_operation()?;
+        self.reconcile_workers(plugin, method, params).await?;
+        let root = self.library.root().to_owned();
+        let profile = self.profile_name.clone();
+        let method = method.to_owned();
+        let params = params.clone();
+        let action = worker_blocking(move || {
+            (plugin.command)(&root, &profile, &method, params)
+                .map_err(|err| RpcError::invalid(err.to_string()))
+        })
+        .await?;
+        let job = match action {
+            WorkerAction::Reply(value) => return Ok(value),
+            WorkerAction::Dispatch(job) => job,
+        };
+        let report = if let Some(session) = &job.session {
+            self.existing_worker_report(&job, session, peer).await?
+        } else {
+            self.admit_worker_job(plugin, &job).await?
+        };
+        let root = self.library.root().to_owned();
+        worker_blocking(move || {
+            (plugin.record)(&root, &job.key, report).map_err(RpcError::internal)
+        })
+        .await
+    }
+
+    async fn reconcile_workers(
+        self: &Arc<Self>,
+        plugin: WorkerPlugin,
+        method: &str,
+        params: &Value,
+    ) -> Result<(), RpcError> {
+        let root = self.library.root().to_owned();
+        let profile = self.profile_name.clone();
+        let method = method.to_owned();
+        let params = params.clone();
+        let pending = worker_blocking(move || {
+            (plugin.pending)(&root, &profile, &method, &params)
+                .map_err(|err| RpcError::invalid(err.to_string()))
+        })
+        .await?;
+        for (key, session_id) in pending {
+            let report = match self.session(&session_id).await {
+                Ok(session) => self
+                    .submission_receipt(&session, &key)
+                    .map_or(WorkerReport::Uncertain, WorkerReport::Receipt),
+                Err(_) => WorkerReport::Uncertain,
+            };
+            let root = self.library.root().to_owned();
+            worker_blocking(move || {
+                (plugin.record)(&root, &key, report).map_err(RpcError::internal)
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn existing_worker_report(
+        self: &Arc<Self>,
+        job: &WorkerJob,
+        id: &str,
+        peer: &Peer,
+    ) -> Result<WorkerReport, RpcError> {
+        let Ok(session) = self.session(id).await else {
+            return Ok(WorkerReport::Uncertain);
+        };
+        let Some(receipt) = self.submission_receipt(&session, &job.key) else {
+            return Ok(WorkerReport::Uncertain);
+        };
+        if job.cancel && receipt["status"] != "terminal" {
+            // Use the recorded admission only. The plugin cannot supply a caller's target.
+            let owner = Peer {
+                allow_unattached: true,
+                ..peer.clone()
+            };
+            let params = json!({"session_id":id, "admission_id":receipt["admission_id"]});
+            self.interrupt(&params, &owner, true).await?;
+            return Ok(self
+                .submission_receipt(&session, &job.key)
+                .map_or(WorkerReport::Uncertain, WorkerReport::Receipt));
+        }
+        Ok(WorkerReport::Receipt(receipt))
+    }
+
+    async fn admit_worker_job(
+        self: &Arc<Self>,
+        plugin: WorkerPlugin,
+        job: &WorkerJob,
+    ) -> Result<WorkerReport, RpcError> {
+        if job.cancel || job.prompt.trim().is_empty() || job.prompt.len() > MAX_PROMPT_BYTES {
+            return Err(RpcError::invalid("Invalid worker prompt"));
+        }
+        let _creation = self.creates.lock().await;
+        // A diagnostic containing an HTTP code does not identify a credential error.
+        if mercury_engine::settings::ProfileSettings::load(self.library.root()).is_err() {
+            return Ok(WorkerReport::Retryable);
+        }
+        let Ok((settings, route)) = self.worker_settings(job) else {
+            return Ok(WorkerReport::ModelUnavailable);
+        };
+        let summary = {
+            let _guard = lock(&self.admissions);
+            self.require_admission()?;
+            self.library
+                .create_background_session(&job.title, &job.key, |summary| {
+                    if !summary.directory.join("gateway.json").try_exists()? {
+                        return settings.save(&summary.directory);
+                    }
+                    // A concurrent or interrupted claim can already own these settings.
+                    let saved = Settings::read(&summary.directory)?;
+                    ensure!(
+                        saved.source == "worker"
+                            && saved.model == settings.model
+                            && saved.model_endpoint == settings.model_endpoint
+                            && saved.generation_options.provider_group
+                                == settings.generation_options.provider_group,
+                        "Worker route changed during admission"
+                    );
+                    Ok(())
+                })
+                .map_err(RpcError::internal)?
+        };
+        let session = self.session(&summary.id).await?;
+        let root = self.library.root().to_owned();
+        let key = job.key.clone();
+        let sid = summary.id;
+        // The plugin checks the claim again inside its write transaction. A crash
+        // following this write is recovered by receipt lookup, never by submitting twice.
+        let bound =
+            worker_blocking(move || (plugin.bind)(&root, &key, &sid).map_err(RpcError::internal))
+                .await?;
+        if !bound {
+            return Err(RpcError::new(
+                4001,
+                "stale_claim",
+                "Refresh the worker claim",
+            ));
+        }
+        drop(_creation);
+        let result = self
+            .submit_background(
+                session.clone(),
+                job.prompt.clone(),
+                job.key.clone(),
+                true,
+                route.as_ref(),
+                None,
+            )
+            .await;
+        if let Some(receipt) = self.submission_receipt(&session, &job.key) {
+            return Ok(WorkerReport::Receipt(receipt));
+        }
+        if let Err(error) = result
+            && matches!(
+                error.data["reason"].as_str(),
+                Some("provider_changed" | "provider_configuration")
+            )
+        {
+            return Ok(WorkerReport::RejectedRoute);
+        }
+        Ok(WorkerReport::Uncertain)
+    }
+
+    fn worker_settings(
+        &self,
+        job: &WorkerJob,
+    ) -> Result<(Settings, Option<provider_catalog::Selection>), RpcError> {
+        let provider = job.provider.as_deref().unwrap_or_default();
+        let mut route = if provider.starts_with("endpoint:") {
+            // A saved custom endpoint can serve turns without a model catalog.
+            let target = mercury_engine::inference::InferenceTarget::parse(provider)
+                .map_err(RpcError::internal)?;
+            let selected = target
+                .resolve(self.library.root(), None, job.model.as_deref())
+                .map_err(RpcError::internal)?;
+            let endpoint =
+                provider_catalog::ModelEndpoint::new(selected.endpoint_id, &selected.config)
+                    .map_err(RpcError::internal)?;
+            provider_catalog::Selection {
+                endpoint: Some(endpoint),
+                group: selected.group,
+                config: selected.config,
+            }
+        } else {
+            self.select_model_provider(provider, true)?
+        };
+        if let Some(model) = &job.model {
+            route.config.model.clone_from(model);
+        }
+        route
+            .config
+            .validate_model_route(route.group.as_deref())
+            .map_err(RpcError::internal)?;
+        let mut settings = Settings {
+            source: "worker".into(),
+            ..Default::default()
+        };
+        if job.provider.is_none() && job.model.is_none() {
+            return Ok((settings, None));
+        }
+        settings.model = Some(route.config.model.clone());
+        settings.model_endpoint = Some(route.admission_endpoint().map_err(RpcError::internal)?);
+        settings
+            .generation_options
+            .provider_group
+            .clone_from(&route.group);
+        Ok((settings, Some(route)))
+    }
+}
+
 impl Shared {
     fn worker_registry(&self) -> Registry {
         Registry::new(self.library.root().to_path_buf())
