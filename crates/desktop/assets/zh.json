@@ -2077,6 +2077,7 @@
   ["Stopped", "已停止", "已停止"],
   ["Stopped. Partial response saved.", "已停止。已保存部分回复。", "已停止。已儲存部分回覆。"],
   ["Stopping", "正在停止", "正在停止"],
+  ["Storage is full. The turn could not be saved.", "存储空间已满。无法保存本轮对话。", "儲存空間已滿。無法儲存本輪對話。"],
   ["Store agent and user notes in this profile’s Markdown files.", "将智能体和用户笔记保存在此配置的 Markdown 文件中。", "將代理程式和使用者筆記儲存在此設定的 Markdown 檔案中。"],
   ["Stored on the remote gateway and never returned. Leave blank to keep the saved key.", "仅存储在远程网关上，不会返回。留空以保留已保存的密钥。", "僅儲存在遠端閘道上，不會返回。留空以保留已儲存的金鑰。"],
   ["Structured output supported", "支持结构化输出", "支援結構化輸出"],
