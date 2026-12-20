@@ -714,7 +714,7 @@ impl PreparedSkill {
         fs::create_dir_all(self.dest.parent().context("A skill needs a parent")?)?;
         let Some(before) = self.before else {
             ensure!(!self.dest.try_exists()?, "Skill appeared while preparing the update. Retry");
-            return Ok(fs::rename(fresh, self.dest)?);
+            return Ok(publish_entry(&fresh, &self.dest)?);
         };
         // Reserve the backup exclusively. Never reuse somebody else's destination.
         let retired = tempfile::Builder::new().prefix(SWAP).rand_bytes(0).tempdir_in(home)?;
@@ -741,7 +741,7 @@ fn recover_skill(home: &Path, steps: &[Step]) -> Result<()> {
     if !dest.try_exists()? {
         ensure!(if step.is_tree() { old.is_dir() } else { old.is_file() }, "Incomplete skill backup");
         if step.is_tree() { scan_links(&old, step.rel())?; }
-        fs::rename(&old, &dest)?;
+        publish_entry(&old, &dest)?;
     }
     // Preserve the previous revision after an interrupted publication for operator review.
     let recovered = tempfile::Builder::new().prefix(".recovered-skill-").tempdir_in(home)?;
@@ -828,7 +828,9 @@ fn managed_update(home: &Path, key: &str, fresh: &Path, previous: &Fingerprints,
     let offered = subset(&manifest.skill_files);
     let live: Fingerprints = current.files.iter().map(|(path, text)| (format!("{prefix}{path}"), sha256(text.as_bytes()))).collect();
     for candidate in [&state.offered, &offered] {
-        if candidate.contains_key(&guide) && applied(&live, &state.accepted, candidate) {
+        let changed_guide = candidate.get(&guide) != state.accepted.get(&guide);
+        if candidate.contains_key(&guide) && candidate.get(&guide) == live.get(&guide)
+            && (changed_guide || applied(&live, &state.accepted, candidate)) {
             state.accepted = candidate.clone();
         }
     }
@@ -951,6 +953,16 @@ impl Carry<'_> {
     }
 }
 
+// All entries are on the same filesystem. Linking a staged regular file is an
+// atomic create-if-absent. The temporary folder owns the extra link until cleanup.
+fn publish_entry(from: &Path, dest: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(from)?.is_file() {
+        fs::hard_link(from, dest)
+    } else {
+        fs::rename(from, dest)
+    }
+}
+
 /// Put the freshly built folder where the retired one was, then let the retired folder go. A writer
 /// that recreates `dest` in between makes both renames fail; the retired folder is then the only
 /// copy of the profile's tree, so it is kept on disk (`TempDir::keep`) and named in the error with
@@ -958,11 +970,11 @@ impl Carry<'_> {
 fn swap_in(fresh: &Path, dest: &Path, old: &Path, retired: tempfile::TempDir, before: &LocalTree) -> Result<()> {
     let publish = || -> Result<()> {
         ensure!(&local_tree(old, "retired")? == before, "Skill changed while preparing the update. Retry");
-        fs::rename(fresh, dest)?;
+        publish_entry(fresh, dest)?;
         Ok(())
     };
     if let Err(error) = publish() {
-        return match fs::rename(old, dest) {
+        return match publish_entry(old, dest) {
             Ok(()) => Err(error).with_context(|| format!("Could not write {}", dest.display())),
             Err(restore) => {
                 let kept = retired.keep();

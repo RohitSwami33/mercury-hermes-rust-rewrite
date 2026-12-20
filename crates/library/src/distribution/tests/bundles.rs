@@ -182,6 +182,14 @@ fn managed_bundle_refresh_requires_a_matching_import_and_an_explicit_decision() 
         assert_eq!(saved.files[SKILL_FILE], if approve { next.as_str() } else { guide });
         assert_eq!(saved.files[reference], if approve { "new" } else { "local edit" });
         assert_eq!(saved.files[mine], "mine");
+        if approve {
+            let edit = Operation {
+                name: "arxiv".into(), action: SkillAction::Edit, expected_revision: Some(saved.skill.revision),
+                files: vec![put(reference, "new local edit")],
+            };
+            let manual = store.propose(vec![edit]).unwrap();
+            store.resolve(&manual.id, &manual.revision, true).unwrap();
+        }
         if !approve {
             assert!(library.update_distribution("research-agent", true).unwrap().managed_reviews.is_empty());
             write_files(&source, &[("skills/arxiv/SKILL.md", &format!("{next} again"))]);
@@ -191,7 +199,7 @@ fn managed_bundle_refresh_requires_a_matching_import_and_an_explicit_decision() 
         let latest = store.review(&newer.managed_reviews[0]).unwrap();
         assert_ne!(latest.id, review.id);
         store.resolve(&latest.id, &latest.revision, false).unwrap();
-        store.set_protected("arxiv", saved.skill.revision, true).unwrap();
+        store.set_protected("arxiv", store.read_snapshot("arxiv").unwrap().skill.revision, true).unwrap();
         write_files(&source, &[("skills/arxiv/references/guide.md", "newer")]);
         library.update_distribution("research-agent", true).unwrap();
         assert!(store.reviews().unwrap().is_empty());
@@ -240,4 +248,20 @@ fn a_late_edit_or_addition_restores_the_retired_copy() {
         assert_eq!(fs::read_to_string(home.join(file)).unwrap(), "late edit");
         assert!(!home.join(SWAP).exists());
     }
+}
+
+#[test]
+fn direct_file_publish_and_rollback_never_clobber_a_concurrent_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let retired = tempfile::Builder::new().prefix(SWAP).rand_bytes(0).tempdir_in(tmp.path()).unwrap();
+    let old = retired.path().join("tree");
+    let fresh = tmp.path().join("new");
+    let dest = tmp.path().join("guide.md");
+    fs::write(&old, "original").unwrap();
+    fs::write(&fresh, "author").unwrap();
+    fs::write(&dest, "late edit").unwrap();
+    let before = local_tree(&old, "guide.md").unwrap();
+    assert!(swap_in(&fresh, &dest, &old, retired, &before).is_err());
+    assert_eq!(fs::read_to_string(dest).unwrap(), "late edit");
+    assert_eq!(fs::read_to_string(old).unwrap(), "original");
 }
