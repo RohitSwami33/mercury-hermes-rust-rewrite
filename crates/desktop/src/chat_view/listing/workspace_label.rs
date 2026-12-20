@@ -107,6 +107,7 @@ mod tests {
             ("/repo", "repo"),
             ("/repo/docs/src", "Manual/src"),
             ("/repo-old", "↗ repo-old"),
+            ("/REPO", "↗ REPO"),
             ("/cafe\u{301}/draft", "Notes/draft"),
             ("/repo/../outside", "↗ outside"),
         ] {
@@ -130,12 +131,22 @@ mod tests {
     }
 
     #[test]
-    fn host_path_style_is_independent_of_the_display_machine() {
+    fn windows_folder_ties_prefer_the_exact_component_boundary() {
         let rows = json!({"workspace":{"session_id":"s","project_id":"p","cwd":r"C:\repo\notes"},
+            "projects":[{"id":"p","name":"Chat","folders":[
+                {"path":r"C:\repo","label":"Exact"},{"path":r"C:\repo\","label":"Trailing"}]}]});
+        assert_eq!(label(&rows, "s").unwrap().folder, "Exact/notes");
+    }
+
+    #[test]
+    fn host_path_style_is_independent_of_the_display_machine() {
+        let mut rows = json!({"workspace":{"session_id":"s","project_id":"p","cwd":r"C:\repo\notes"},
             "projects":[{"id":"p","name":"Chat","folders":[{"path":"c:/Repo","label":"Docs"}]}]});
         assert_eq!(
             label(&rows, "s").unwrap().display(Some("Chat")).0,
             "Chat · Docs/notes"
         );
+        rows["workspace"]["cwd"] = json!(r"D:\repo\notes");
+        assert_eq!(label(&rows, "s").unwrap().folder, "↗ notes");
     }
 }
