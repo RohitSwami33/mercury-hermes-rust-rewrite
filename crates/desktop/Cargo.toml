@@ -26,6 +26,7 @@ mercury-video-plugin = { path = "../plugins/video", optional = true }
 mercury-gateway = { path = "../gateway", default-features = false }
 mercury-reliquary-plugin = { path = "../plugins/reliquary", features = ["native"], optional = true }
 iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "tokio", "x11", "wayland", "linux-theme-detection", "markdown", "image-without-codecs", "svg", "canvas"] }
+mundy = { version = "0.2.3", default-features = false, features = ["async-io", "reduced-motion"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 async-channel.workspace = true
 tokio-util.workspace = true

@@ -1560,7 +1560,7 @@ fn transcript_text_is_paced_for_voice_and_hidden_windows() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
-        let mode = |app: &mut Mercury| { let _ = app.update_synced(Message::Frame(std::time::Instant::now())); *app.stream_mode.borrow() };
+        let mode = |app: &mut Mercury| { let _ = app.update_synced(Message::Motion(motion::Event::Frame(std::time::Instant::now()))); *app.stream_mode.borrow() };
         assert_eq!(mode(&mut app), Mode::Visible);
         let current = app.visibility_revision;
         let _ = app.update(Message::WindowMinimized(current, Some(true)));
@@ -1598,7 +1598,7 @@ async fn widget_operations(task: Task<Message>) -> Vec<Box<dyn iced_core::widget
 /// reruns.
 #[tokio::test]
 async fn draining_a_task_that_awaits_runtime_io_does_not_deadlock() {
-    let task = Task::perform(async { tokio::time::sleep(Duration::from_millis(20)).await }, |_| Message::Frame(std::time::Instant::now()));
+    let task = Task::perform(async { tokio::time::sleep(Duration::from_millis(20)).await }, |_| Message::Motion(motion::Event::Frame(std::time::Instant::now())));
     assert!(widget_operations(task).await.is_empty(), "a pending task is not a widget operation");
 }
 
