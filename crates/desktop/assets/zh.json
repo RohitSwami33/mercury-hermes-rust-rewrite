@@ -1,5 +1,4 @@
 [
-  ["Wait for the chat history update to finish.", "请等待聊天记录更新完成。", "請等候聊天記錄更新完成。"],
   ["\n\n[Diff preview truncated at 512 KiB. Select an individual file to inspect a smaller diff.]\n", "\n\n[差异预览已截断至 512 KiB。请选择单个文件以查看较小的差异。]\n", "\n\n[差異預覽已截斷至 512 KiB。請選擇單個檔案以檢視較小的差異。]\n"],
   ["  New section…", "  新建分区…", "  新增分區…"],
   [" (denied)", "（已拒绝）", "（已拒絕）"],
@@ -2492,6 +2491,7 @@
   ["Wait for the current video preview to finish.", "请等待当前视频预览完成。", "請等候目前影片預覽完成。"],
   ["Wait for the current work before switching chats.", "请等待当前任务完成，再切换聊天。", "請等待當前工作完成，再切換聊天。"],
   ["Wait for the message to be acknowledged before changing chat settings.", "请等消息确认后再更改聊天设置。", "請等訊息確認後再變更聊天設定。"],
+  ["Wait for the chat history update to finish.", "请等待聊天记录更新完成。", "請等候聊天記錄更新完成。"],
   ["Wait for this chat to connect, then press Enter to retry.", "请等待聊天连接完成，再按 Enter 重试。", "請等待聊天連線完成，再按 Enter 重試。"],
   ["Wait for this chat to finish archiving before adding an attachment.", "请等待聊天归档完成，再添加附件。", "請等待聊天封存完成，再新增附件。"],
   ["Wait for your new chat settings to apply before changing them again.", "请等新聊天设置生效后再修改。", "請等新的聊天設定生效後再修改。"],

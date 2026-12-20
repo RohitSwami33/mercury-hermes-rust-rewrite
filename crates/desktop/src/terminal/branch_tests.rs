@@ -61,6 +61,12 @@ async fn branch_project_rewind_and_terminal_survive_a_window_reopen() {
     window.send("/rewind 1");
     window.until(|app| app.banner.as_ref().is_some_and(|banner| banner.text.contains("/rewind confirm"))).await;
     assert_eq!(window.app.history.turns.len(), 2);
+    window.send("/rewind 2");
+    window.send("/rewind confirm");
+    assert!(window.app.banner.as_ref().is_some_and(|b| b.text.contains("Preview a rewind")));
+    assert_eq!(window.app.history.turns.len(), 2);
+    window.send("/rewind 1");
+    window.until(|app| app.banner.as_ref().is_some_and(|b| b.text.contains("/rewind confirm"))).await;
     window.send("/rewind confirm");
     assert!(!window.app.can_attach_file());
     window.dispatch(Message::Attachment(crate::attachments::Action::Drop(root.join("late"))));

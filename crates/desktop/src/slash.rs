@@ -657,7 +657,12 @@ fn change_history(app: &mut Mercury, branch: bool, arg: &str, clear: impl FnOnce
     let Some(sid) = app.chat.session_id().map(str::to_owned) else { return Task::none() };
     let (kind, method, params) = match history_request(app, &sid, branch, arg) {
         Ok(request) => request,
-        Err(error) => { app.error(error); return Task::none(); }
+        Err(error) => {
+            // Never let a failed preview leave an earlier rewind armed.
+            app.slash.rewind = None;
+            app.error(error);
+            return Task::none();
+        }
     };
     clear(app);
     app.slash.history_busy = Some(epoch);
