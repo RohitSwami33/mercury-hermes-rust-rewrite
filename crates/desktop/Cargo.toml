@@ -14,6 +14,7 @@ default = ["reliquary"]
 reliquary = ["mercury-gateway/reliquary", "dep:mercury-reliquary-plugin"]
 embedded-herdr = ["mercury-engine/embedded-herdr"]
 ui-test = []
+video-frames = ["dep:mercury-video-plugin"]
 
 [dependencies]
 global-hotkey = "0.10"
@@ -21,6 +22,7 @@ anyhow.workspace = true
 mercury-engine = { path = "../engine" }
 mercury-library = { path = "../library" }
 mercury-telegram = { path = "../telegram" }
+mercury-video-plugin = { path = "../plugins/video", optional = true }
 mercury-gateway = { path = "../gateway", default-features = false }
 mercury-reliquary-plugin = { path = "../plugins/reliquary", features = ["native"], optional = true }
 iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "tokio", "x11", "wayland", "linux-theme-detection", "markdown", "image-without-codecs", "svg", "canvas"] }

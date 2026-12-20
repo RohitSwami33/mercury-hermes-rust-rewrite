@@ -1008,6 +1008,8 @@ impl Mercury {
         // Discarded callbacks cannot release their slots in the next draft.
         self.draft_files.pending = 0;
         self.draft_files.picking = None;
+        #[cfg(feature = "video-frames")]
+        { self.draft_files.video = None; }
     }
     fn visible_session(&self, summary: &SessionSummary) -> bool {
         !hides_as_draft(self.fresh_draft, self.chat.is_remote(),
