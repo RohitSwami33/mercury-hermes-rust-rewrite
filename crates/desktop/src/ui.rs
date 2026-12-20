@@ -1628,6 +1628,48 @@ mod composer_focus_tests {
     }
 
     #[test]
+    fn shift_insert_pastes_only_in_an_available_composer() {
+        use iced::advanced::{clipboard, mouse, renderer::Headless, widget::operation::focusable};
+        use iced::keyboard::{self, Key, Modifiers, key::{Code, Named, Physical}};
+        use iced_runtime::{UserInterface, user_interface::Cache};
+
+        struct Draft;
+        impl clipboard::Clipboard for Draft {
+            fn read(&self, _: clipboard::Kind) -> Option<String> { Some("draft".into()) }
+            fn write(&mut self, _: clipboard::Kind, _: String) {}
+        }
+
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let chat = app.library.as_ref().unwrap().create_session(None, Some("Paste")).unwrap();
+            app.open_gateway_chat(chat.clone());
+            let mut renderer = iced::futures::executor::block_on(
+                iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+            ).unwrap();
+            for (picking, modifiers, paste) in [
+                (false, Modifiers::SHIFT, true),
+                (false, Modifiers::empty(), false),
+                (false, Modifiers::SHIFT | Modifiers::CTRL, false),
+                (true, Modifiers::SHIFT, false),
+            ] {
+                app.draft_files.picking = picking.then(|| (chat.id.clone(), app.run_id));
+                let mut ui = UserInterface::build(app.composer_view(), iced::Size::new(900., 180.), Cache::new(), &mut renderer);
+                ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(crate::COMPOSER_ID)));
+                let insert = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Insert), modified_key: Key::Named(Named::Insert),
+                    physical_key: Physical::Code(Code::Insert), location: keyboard::Location::Standard,
+                    modifiers, text: None, repeat: false,
+                });
+                let mut messages = Vec::new();
+                let _ = ui.update(&[insert], mouse::Cursor::Unavailable, &mut renderer, &mut Draft, &mut messages);
+                assert_eq!(messages.iter().any(|m| matches!(m,
+                    Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(text))) if text.as_str() == "draft"
+                )), paste, "picking={picking}, modifiers={modifiers:?}");
+            }
+        });
+    }
+
+    #[test]
     fn holding_enter_on_attach_cannot_accept_a_composer_suggestion() {
         use iced::advanced::{clipboard, mouse, renderer::Headless, widget::operation::focusable};
         use iced::keyboard::{self, Key, key::{Code, Named, Physical}};

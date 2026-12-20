@@ -440,6 +440,30 @@ mod tests {
     }
 
     #[test]
+    fn attachment_availability_keeps_draft_and_parked_commands_independent() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            open_chat(&mut app, "Palette context");
+            assert!(!app.palette_context().can_attach);
+            app.onboarding.open = false;
+            app.composer = text_editor::Content::with_text("   ");
+            assert!(!app.palette_context().composer_has_text);
+            app.composer = text_editor::Content::with_text("Unsaved draft");
+            app.chat.pending_queue.push(crate::chat_view::Queued {
+                id: "pending".into(), status: "queued".into(), text: "Later".into(), generation: 0,
+            });
+            let context = app.palette_context();
+            assert!(context.can_attach && context.composer_has_text);
+            assert!(!context.terminal_visible);
+            app.right_pane = Some(crate::RightPane::Terminal);
+            assert!(app.palette_context().terminal_visible);
+            assert!(!context.queued);
+            app.chat.pending_queue[0].status = "parked".into();
+            assert!(app.palette_context().queued);
+        });
+    }
+
+    #[test]
     fn keyboard_file_selection_uses_the_current_draft_and_cancel_keeps_it() {
         use crate::commands::{Command, Message as Palette};
         crate::interaction_tests::isolated_ui_test(|| {
