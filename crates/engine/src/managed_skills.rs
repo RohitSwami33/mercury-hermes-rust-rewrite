@@ -219,6 +219,7 @@ impl Store {
             ensure!(proposed.len() <= MAX_SKILLS, "Too many managed skills");
             let changes = changes(&before, &proposed, &operations)?;
             let review = Review {
+                origin: source.as_ref().map(|source| source.origin),
                 id: id.clone(),
                 revision: format!("{id}:1"),
                 status: ReviewStatus::Pending,
@@ -386,6 +387,7 @@ impl Store {
 #[derive(Clone, Debug, Serialize)]
 pub struct SkillSummary {
     pub name: String,
+    pub origin: String,
     pub description: String,
     pub revision: u64,
     pub archived: bool,
@@ -453,6 +455,8 @@ pub struct ReviewSummary {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Review {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ProposalOrigin>,
     pub id: String,
     pub revision: String,
     pub status: ReviewStatus,
@@ -711,6 +715,7 @@ fn load(root: &Path) -> Result<Library> {
 fn summary(name: &str, skill: &Skill, state: Option<&curation::State>) -> SkillSummary {
     SkillSummary {
         name: name.to_owned(),
+        origin: state.map_or_else(|| "unknown".into(), |state| state.origin.clone()),
         description: crate::skill_description::one_line(&skill.description).into_owned(),
         revision: skill.revision,
         archived: skill.archived,
