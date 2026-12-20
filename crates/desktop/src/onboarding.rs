@@ -87,8 +87,12 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<Message> {
             close_picker(app);
             app.onboarding.open = false; app.onboarding.step = Step::Places;
             if let Some(library) = &app.library {
-                let _ = std::fs::write(library.root().join(DONE), b"1\n");
-                if app.onboarding.kind == Kind::Rename { let _ = std::fs::write(library.root().join(RENAMED), b"1\n"); }
+                let saved = library.with_profile_write(|root| {
+                    std::fs::write(root.join(DONE), b"1\n")?;
+                    if app.onboarding.kind == Kind::Rename { std::fs::write(root.join(RENAMED), b"1\n")?; }
+                    Ok(())
+                });
+                if saved.is_err() { app.error(tr("Could not save guide progress. Try again.")); }
             }
             if app.screen == super::Screen::Chat {
                 return iced::widget::operation::focus(super::COMPOSER_ID);
@@ -168,14 +172,15 @@ fn reply_to_guide(app: &mut Mercury, reply: Reply) -> iced::Task<Message> {
     let guide = app.onboarding.guide;
     let request = uuid::Uuid::new_v4();
     app.onboarding.saving = Some(request);
-    if reply == Reply::Start {
-        let _ = update(app, Action::Close);
+    let focus = if reply == Reply::Start {
         app.screen = super::Screen::Chat;
-    }
-    iced::Task::perform(async move {
+        update(app, Action::Close)
+    } else { iced::Task::none() };
+    let save = iced::Task::perform(async move {
         tokio::task::spawn_blocking(move || library.with_profile_write(|root| Ok(guide.apply(root, reply)?)))
             .await.map_err(|_| ())?.map_err(|_| ())
-    }, move |result| Message::Onboarding(Action::GuideSaved(request, result)))
+    }, move |result| Message::Onboarding(Action::GuideSaved(request, result)));
+    iced::Task::batch([focus, save])
 }
 
 #[cfg(feature = "onboarding-guide")]
@@ -650,6 +655,25 @@ mod keyboard_tests {
             app.connections.config.mode = crate::connections::Mode::Remote;
             assert!(key(&app, "a").is_none());
             assert_eq!(app.composer.text(), "Draft");
+        });
+    }
+
+    #[cfg(feature = "onboarding-guide")]
+    #[test]
+    fn onboarding_guide_start_cannot_dismiss_welcome_for_a_reused_name() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let registry = app.library.as_ref().unwrap().registry().unwrap();
+            let home = registry.create_profile("work").unwrap().path;
+            app.library = Some(mercury_library::Library::open(&home).unwrap());
+            app.onboarding.open = true;
+            app.onboarding.kind = Kind::Rename;
+            registry.rename_profile("work", "office").unwrap();
+            registry.create_profile("work").unwrap();
+            let _ = update(&mut app, Action::Guide(Reply::Start));
+            assert!(!app.onboarding.open);
+            assert!(!home.join(DONE).exists());
+            assert!(!home.join(RENAMED).exists());
         });
     }
 
