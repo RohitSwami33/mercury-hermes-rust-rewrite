@@ -40,7 +40,8 @@ async fn request(mut socket: WebSocket, state: Fixture) {
         let mut store = state.lock().unwrap();
         match call["method"].as_str().unwrap() {
             "inbox.list" => {
-                assert_eq!(params, &json!({"offset":0,"limit":50}));
+                assert_eq!(params["limit"], 50);
+                let offset = params["offset"].as_u64().unwrap();
                 store.pages += 1;
                 if store.pages == 1 {
                     return;
@@ -49,8 +50,15 @@ async fn request(mut socket: WebSocket, state: Fixture) {
                 let item = json!({"id":"item","job_id":"job","run_id":"run-1",
                     "job_name":"Daily","session_id":"result","routine_session_id":"source",
                     "output":"stored answer","preview":"delivered","unread":unread});
+                // An arriving result pushes the selected row from position 50 to 51.
+                let total: u64 = if unread { 50 } else { 51 };
+                let items:Vec<_> = (offset..total.min(offset+50)).map(|i| {
+                    if i+1 == total { item.clone() }
+                    else {json!({"id":format!("other-{i}"),"job_name":"Other","preview":"saved","unread":false})}
+                }).collect();
+                let next = (offset + 50 < total).then_some(offset + 50);
                 (
-                    json!({"items":[item],"unread_count":usize::from(unread),"offset":0,"next_offset":null}),
+                    json!({"items":items,"unread_count":usize::from(unread),"offset":offset,"total_count":total,"next_offset":next}),
                     store.pages == 3,
                 )
             }
@@ -114,15 +122,16 @@ fn routes(state: Fixture) -> Router {
 const FIRST: &str = r#"
   el('inbox').open = true;
   const rows = () => el('results').children;
-  const read = () => rows().length === 1 && !rows()[0].textContent.includes('Unread');
-  await wait('reconnect', () => rows().length === 1 && !read());
+  const read = () => rows().length === 51 && !rows()[50].textContent.includes('Unread');
+  await wait('reconnect', () => rows().length === 50 && rows()[49].textContent.includes('Unread'));
   el('refresh-inbox').click();
   await new Promise(resolve => setTimeout(resolve, 120));
-  rows()[0].click();
+  rows()[49].click();
   await wait('read', () => read() && el('result').textContent.includes('stored answer'));
   await new Promise(resolve => setTimeout(resolve, 800));
   if (!read()) throw Error('stale page');
   const click = label => [...el('result').querySelectorAll('button')].find(b => b.textContent === label).click();
+  click('Show run');
   click('Show run');
   await wait('run', () => el('result').textContent.includes('run-1 · completed'));
   click('Result conversation');
@@ -137,7 +146,11 @@ const FIRST: &str = r#"
 const SECOND: &str = r#"
   el('inbox').open = true;
   await wait('shared read', () => el('inbox-notice').textContent === '0 unread');
-  if (el('results').children.length !== 1 || el('results').textContent.includes('Unread')) throw Error('duplicate or stale result');
+  el('refresh').click();
+  await wait('expanded refresh', () => el('results').children.length === 50);
+  el('older-results').click();
+  await wait('older', () => el('results').children.length === 51);
+  if (el('results').textContent.includes('Unread') || el('results').textContent.split('Daily').length !== 2) throw Error('duplicate or stale result');
 "#;
 
 #[tokio::test]

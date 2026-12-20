@@ -783,7 +783,7 @@ takes precedence, so recovery never submits that occurrence twice.
 
 ### Profile Inbox consumer contract
 
-Open **Routines Inbox** in the signed-in browser to read scheduled results. **Show run** looks up the original run, including when newer runs exist. Open the result or source conversation when supplied. **Refresh Inbox** updates the shared read state, including older pages. Configure routines with Inbox delivery in the private profile client.
+Open **Routines Inbox** in the signed-in browser to read scheduled results. **Show run** matches the original run ID. On gateways without exact script-run lookup, older results can show a run ID with unavailable details. The delivered output stays readable. Open the result or source conversation when supplied. **Refresh Inbox** updates the shared read state, including older pages. Configure routines with Inbox delivery in the private profile client.
 
 Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.manage` or `gateway admin routines create`) to publish completed results into the owning profile's durable Inbox in `mercury.db` without sending to external messaging channels. Explicit `channel:<route>` jobs continue to deliver only to their selected channel.
 

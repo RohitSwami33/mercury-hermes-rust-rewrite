@@ -101,6 +101,7 @@ function addChat(chat, first = false) {
 }
 async function list() {
   const generation = revision;
+  const reloadInbox = offset === 0 && el('inbox').open;
   el('more').disabled = true;
   el('notice').textContent = 'Loading conversations…';
   try {
@@ -109,6 +110,7 @@ async function list() {
     for (const chat of data.sessions) addChat(chat);
     offset += data.sessions.length;
     el('more').hidden = !data.sessions.length || offset >= data.total;
+    if (reloadInbox && el('inbox').open) refreshInbox();
     el('notice').textContent = known.size ? '' : 'No conversations yet.';
   } catch {
     if (generation === revision) el('notice').textContent = 'Could not load conversations. Try Refresh.';
@@ -172,7 +174,7 @@ async function inboxRequest(method, params, version) {
     method:'POST', mode:'same-origin', cache:'no-store', signal:AbortSignal.timeout(12000)
   });
   if (version !== inboxRevision) throw Error();
-  if (response.status === 401 || response.status === 403) {
+  if (response.status === 401) {
     reset();
     el('notice').textContent = 'Access unavailable. Reload to sign in again.';
   }
@@ -226,18 +228,22 @@ function showResult(item) {
   body.textContent = item.output;
   const run = document.createElement('p');
   run.setAttribute('role', 'status');
-  panel.append(title, body, action('Show run', async () => {
+  panel.append(title, body, action('Show run', async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
     const version = inboxRevision;
     run.textContent = 'Loading run…';
     try {
-      const params = item.session_id ? {session_id:item.session_id, admission_id:item.run_id} : {job_id:item.job_id};
+      const params = item.session_id ? {session_id:item.session_id, admission_id:item.run_id} : {job_id:item.job_id, run_id:item.run_id};
       const data = await inboxRead('cron.status', params, version);
       if (version !== inboxRevision) return;
       const match = [data.run, ...(data.runs || [])].find(r => r?.run_id === item.run_id && r.job_id === item.job_id);
       if (!match) throw Error();
       run.textContent = [match.run_id, match.status, match.finished_at, match.error].filter(Boolean).join(' · ');
     } catch {
-      if (version === inboxRevision) run.textContent = 'Run unavailable. Try Show run again.';
+      if (version === inboxRevision) run.textContent = item.run_id + ' · Run unavailable. Try Show run again.';
+    } finally {
+      button.disabled = false;
     }
   }));
   for (const [id, label] of [[item.session_id,'Result conversation'], [item.routine_session_id,'Source conversation']]) {
@@ -262,15 +268,17 @@ async function refreshInbox(mark, more = false) {
       activeResult = mark;
     }
     const items = new Map();
-    let offset = 0, page;
+    let offset = 0, page, total;
     do {
       page = await inboxRead('inbox.list', {limit:50, offset}, version);
       if (version !== inboxRevision) return;
       if (page.offset !== offset || (page.next_offset != null && !(page.next_offset > offset))) throw Error();
+      total ??= page.total_count;
       for (const item of page.items) items.set(item.id, item);
       offset = page.next_offset;
-    } while (offset != null && offset < wanted);
-    visible = wanted;
+    } while (offset != null && (offset < wanted ||
+      (activeResult && !items.has(activeResult) && offset < total)));
+    visible = Math.max(wanted, items.size);
     const rows = document.createDocumentFragment();
     for (const item of items.values()) {
       const label = (item.unread ? 'Unread · ' : '') + item.job_name + ' · ' + item.preview;
