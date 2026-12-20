@@ -201,6 +201,7 @@ def test_turn_stream_cancel_reconnect_and_permissions(client: MercuryClient) -> 
     print("Testing Fast Terminal Run Trajectory Retention...")
     fast_turn = client.run_conversation("echo fast", session_id=session_id, auto_approve=True)
     assert fast_turn["status"] == "completed"
+    assert fast_turn.get("model") == "fixture-model", f"Gateway model not reported: {fast_turn}"
     assert len(fast_turn["events"]) > 0, "Fast terminal run produced 0 events"
 
     # Cancellation

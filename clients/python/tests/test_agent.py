@@ -41,12 +41,11 @@ class TestAIAgent(unittest.TestCase):
         self.assertIn("ephemeral_system_prompt", str(cm.exception))
 
     def test_default_auto_approve_is_false(self):
-        agent = AIAgent(model="fixture-model")
+        agent = AIAgent()
         self.assertFalse(agent.auto_approve)
 
     def test_disabled_tool_on_permissive_profile(self):
         agent = AIAgent(
-            model="fixture-model",
             disabled_toolsets=["terminal"],
             auto_approve=True,
         )
@@ -88,7 +87,6 @@ class TestAIAgent(unittest.TestCase):
 
     def test_requested_enabled_toolset_disabled_on_profile_raises(self):
         agent = AIAgent(
-            model="fixture-model",
             enabled_toolsets=["restricted_tool"],
             auto_approve=True,
         )
@@ -101,7 +99,7 @@ class TestAIAgent(unittest.TestCase):
 
 
     def test_reject_conversation_history_and_system_message_in_run_conversation(self):
-        agent = AIAgent(model="fixture-model", auto_approve=True)
+        agent = AIAgent(auto_approve=True)
         agent.client.create_session = MagicMock(return_value={"id": "s-1"})
 
         # Non-empty conversation_history must raise ValueError
@@ -189,26 +187,26 @@ class TestAIAgent(unittest.TestCase):
 
     def test_real_toolset_shape_disabled_file_group_denies_file_tools(self):
         toolsets = self._make_real_toolsets()
-        agent = AIAgent(model="fixture-model", disabled_toolsets=["file"], auto_approve=True)
+        agent = AIAgent(disabled_toolsets=["file"], auto_approve=True)
         self.assertEqual(self._approval_choice(agent, toolsets, "read_file"), "deny")
         self.assertEqual(self._approval_choice(agent, toolsets, "write_file"), "deny")
         self.assertEqual(self._approval_choice(agent, toolsets, "terminal"), "once")
 
     def test_real_toolset_shape_enabled_file_group_permits_file_tools(self):
         toolsets = self._make_real_toolsets()
-        agent = AIAgent(model="fixture-model", enabled_toolsets=["file"], auto_approve=True)
+        agent = AIAgent(enabled_toolsets=["file"], auto_approve=True)
         self.assertEqual(self._approval_choice(agent, toolsets, "read_file"), "once")
         self.assertEqual(self._approval_choice(agent, toolsets, "terminal"), "deny")
 
     def test_disabled_terminal_group_denies_terminal_and_process_manage(self):
         toolsets = self._make_real_toolsets()
-        agent = AIAgent(model="fixture-model", disabled_toolsets=["terminal"], auto_approve=True)
+        agent = AIAgent(disabled_toolsets=["terminal"], auto_approve=True)
         self.assertEqual(self._approval_choice(agent, toolsets, "terminal"), "deny")
         self.assertEqual(self._approval_choice(agent, toolsets, "process_manage"), "deny")
 
     def test_unresolved_tool_under_restrictions_does_not_fall_through_to_approval(self):
         toolsets = self._make_real_toolsets()
-        agent = AIAgent(model="fixture-model", disabled_toolsets=["file"], auto_approve=True)
+        agent = AIAgent(disabled_toolsets=["file"], auto_approve=True)
         agent.client.get_toolsets = MagicMock(return_value=toolsets)
         agent.client.create_session = MagicMock(return_value={"id": "s-1"})
         agent.client.get_run = MagicMock(side_effect=AssertionError("fallback get_run must not be called"))
@@ -231,19 +229,41 @@ class TestAIAgent(unittest.TestCase):
 
     def test_reject_unenforceable_policy_before_submitting(self):
         toolsets = self._make_real_toolsets(file_enabled=False)
-        agent = AIAgent(model="fixture-model", disabled_toolsets=["unknown_toolset"], auto_approve=True)
+        agent = AIAgent(disabled_toolsets=["unknown_toolset"], auto_approve=True)
         agent.client.get_toolsets = MagicMock(return_value=toolsets)
         agent.client.create_session = MagicMock(return_value={"id": "s-1"})
         with self.assertRaises(ValueError):
             agent.run_conversation("test")
         agent.client.create_session.assert_not_called()
 
-        agent2 = AIAgent(model="fixture-model", enabled_toolsets=["file"], auto_approve=True)
+        agent2 = AIAgent(enabled_toolsets=["file"], auto_approve=True)
         agent2.client.get_toolsets = MagicMock(return_value=toolsets)
         agent2.client.create_session = MagicMock(return_value={"id": "s-1"})
         with self.assertRaises(ValueError):
             agent2.run_conversation("test")
         agent2.client.create_session.assert_not_called()
+
+
+    def test_reject_model_override_and_use_gateway_model_in_trajectory(self):
+        with self.assertRaises(ValueError) as cm:
+            AIAgent(model="requested-model")
+        self.assertIn("model", str(cm.exception).lower())
+
+        traj_file = self.root / "gateway_model_traj.jsonl"
+        agent = AIAgent(save_trajectories=True, trajectory_file=traj_file, auto_approve=True)
+        agent.client.create_session = MagicMock(return_value={"id": "s-1"})
+        agent.client.run_conversation = MagicMock(return_value={
+            "final_response": "done",
+            "session_id": "s-1",
+            "run_id": "r-1",
+            "model": "gateway-actual-model",
+            "status": "completed",
+            "events": [],
+        })
+        result = agent.run_conversation("Hello")
+        self.assertEqual(result["model"], "gateway-actual-model")
+        saved = json.loads(traj_file.read_text(encoding="utf-8").strip())
+        self.assertEqual(saved["metadata"]["model"], "gateway-actual-model")
 
 
 

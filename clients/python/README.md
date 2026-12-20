@@ -114,7 +114,6 @@ assert outcome["status"] in ("cancelled", "interrupted")
 from mercury_client import AIAgent
 
 agent = AIAgent(
-    model="anthropic/claude-sonnet-4.6",
     quiet_mode=True,
     save_trajectories=True,
 )
@@ -122,6 +121,8 @@ agent = AIAgent(
 response = agent.chat("Write a function to compute fibonacci numbers")
 print(response)
 ```
+
+> The public run API uses the target profile's configured model. Passing a non-empty `model` override to `AIAgent` or `BatchRunner` is rejected; trajectory metadata records the model actually reported by the gateway.
 
 ---
 

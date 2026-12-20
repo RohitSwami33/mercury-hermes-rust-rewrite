@@ -37,6 +37,8 @@ class BatchRunner:
         normalize: bool = False,
         interrupt_after: int | None = None,
     ) -> None:
+        if model:
+            raise ValueError("Mercury public session API does not support caller-supplied model overrides (model); configure the model on the target profile")
         self.dataset_file = Path(dataset_file)
         self.batch_size = max(1, batch_size)
         self.run_name = run_name
@@ -286,7 +288,7 @@ class BatchRunner:
                     events=turn.get("events", []),
                     terminal_state=turn,
                     metadata={"batch_num": batch_counter - 1},
-                    model=self.model,
+                    model=str(turn.get("model") or ""),
                 )
                 traj["_hash"] = prompt_hash
 
@@ -399,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dataset_file", required=True, help="Path to JSONL dataset of prompts")
     parser.add_argument("--batch_size", type=int, default=10, help="Number of prompts per batch")
     parser.add_argument("--run_name", default="default_run", help="Run name identifier")
-    parser.add_argument("--model", default="", help="Model name or override")
+    parser.add_argument("--model", default="", help="Unsupported by the public API; must be omitted")
     parser.add_argument("--max_turns", type=int, default=10, help="Max turns per turn")
     parser.add_argument("--num_workers", type=int, default=1, help="Parallel worker concurrency")
     parser.add_argument("--resume", action="store_true", help="Resume from existing checkpoint")

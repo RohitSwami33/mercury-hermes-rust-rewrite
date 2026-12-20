@@ -436,11 +436,18 @@ class MercuryClient:
                     except Exception:
                         pass
 
+                actual_model = poll.get("model")
+                if actual_model is None:
+                    for ev in reversed(events_collected):
+                        if isinstance(ev.data, dict) and ev.data.get("model"):
+                            actual_model = ev.data["model"]
+                            break
                 return {
                     "final_response": poll.get("output", ""),
                     "run_id": run_id,
                     "session_id": active_session,
                     "admission_id": start.get("admission_id"),
+                    "model": actual_model,
                     "status": status,
                     "receipt": poll.get("receipt"),
                     "error": poll.get("error"),

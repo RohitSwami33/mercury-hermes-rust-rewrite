@@ -32,6 +32,8 @@ class AIAgent:
         trajectory_file: str | Path = "trajectory_samples.jsonl",
     ) -> None:
         # Enforce/reject unsupported options before starting work
+        if model:
+            raise ValueError("Mercury public session API does not support caller-supplied model overrides (model); configure the model on the target profile")
         if skip_memory:
             raise ValueError("Mercury public session API does not support caller-supplied memory overrides (skip_memory)")
         if skip_context_files:
@@ -227,7 +229,7 @@ class AIAgent:
                 prompt=user_message,
                 events=events,
                 terminal_state=turn_result,
-                model=self.model,
+                model=str(turn_result.get("model") or ""),
             )
             with self.trajectory_file.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(trajectory, separators=(",", ":")) + "\n")
@@ -237,6 +239,7 @@ class AIAgent:
             "messages": messages,
             "session_id": target_session,
             "run_id": turn_result.get("run_id"),
+            "model": turn_result.get("model"),
             "status": status,
             "error": turn_result.get("error"),
         }

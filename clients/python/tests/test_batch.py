@@ -424,6 +424,28 @@ class TestBatchRunner(unittest.TestCase):
         self.assertEqual(traj_with_usage["api_calls"], 2)
 
 
+    def test_reject_model_override_and_use_gateway_model_in_trajectory(self):
+        dataset_file = self.root / "prompts_model.jsonl"
+        dataset_file.write_text('{"prompt":"Hello"}\n', encoding="utf-8")
+        out_dir = self.root / "out_model"
+
+        with self.assertRaises(ValueError) as cm:
+            BatchRunner(dataset_file=dataset_file, output_dir=out_dir, model="requested-model")
+        self.assertIn("model", str(cm.exception).lower())
+
+        runner = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, auto_approve=True)
+        runner.client.run_conversation = MagicMock(return_value={
+            "status": "completed",
+            "output": "done",
+            "events": [],
+            "model": "gateway-batch-model",
+        })
+        res = runner.run()
+        self.assertEqual(res["completed_count"], 1)
+        lines = [json.loads(line) for line in (out_dir / "trajectories.jsonl").read_text(encoding="utf-8").strip().splitlines()]
+        self.assertEqual(lines[0]["metadata"]["model"], "gateway-batch-model")
+
+
 
 if __name__ == "__main__":
     unittest.main()
