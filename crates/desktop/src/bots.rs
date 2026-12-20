@@ -1811,4 +1811,144 @@ mod host_tests {
         for (_, conn) in app.gateway_pool.drain() { conn.close(); }
         server.abort();
     }
+
+    /// With identical group IDs on `default` and `worker`, opening `worker` scopes subsequent
+    /// `groups.list` fallback, `groups.update` and `groups.delete` to `worker`, leaving `default`'s
+    /// group unchanged.
+    #[tokio::test]
+    async fn opening_worker_keeps_subsequent_list_edit_and_delete_scoped_away_from_default() {
+        use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        let store = Arc::new(Mutex::new(BTreeMap::from([
+            ("default".to_owned(), BTreeMap::from([("same-id".to_owned(), "Team".to_owned())])),
+            ("worker".to_owned(), BTreeMap::from([("same-id".to_owned(), "Team".to_owned())])),
+        ])));
+        let router = Router::new()
+            .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket": "fixture"})) }))
+            .route("/api/ws", get({
+                let store = store.clone();
+                move |ws: WebSocketUpgrade| {
+                    let store = store.clone();
+                    async move {
+                        ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| {
+                            let store = store.clone();
+                            async move {
+                                while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                                    let request: Value = serde_json::from_str(&text).unwrap();
+                                    let method = request["method"].as_str().unwrap_or_default();
+                                    let params = &request["params"];
+                                    let target = params["profile"].as_str().unwrap_or("default").to_owned();
+                                    let reply = match method {
+                                        "groups.list_all" => json!({"jsonrpc":"2.0","id":request["id"],
+                                            "error":{"code":4403,"message":"refused","data":{"reason":"permission_denied"}}}),
+                                        "groups.list" => {
+                                            let groups: Vec<Value> = store.lock().unwrap().get(&target).into_iter().flatten()
+                                                .map(|(id, name)| json!({"id": id, "name": name})).collect();
+                                            json!({"jsonrpc":"2.0","id":request["id"],"result":{"groups": groups}})
+                                        }
+                                        "groups.open" => {
+                                            let id = params["group_id"].as_str().unwrap_or_default();
+                                            let name = store.lock().unwrap().get(&target).and_then(|m| m.get(id)).cloned();
+                                            match name {
+                                                Some(name) => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                                    "session_id": format!("session-{target}"), "group": {"id": id, "name": name}}}),
+                                                None => json!({"jsonrpc":"2.0","id":request["id"],
+                                                    "error":{"code":4004,"message":"not found"}}),
+                                            }
+                                        }
+                                        "groups.update" => {
+                                            let id = params["group_id"].as_str().unwrap_or_default().to_owned();
+                                            let name = params["name"].as_str().unwrap_or_default().to_owned();
+                                            let mut guard = store.lock().unwrap();
+                                            if let Some(slot) = guard.get_mut(&target).and_then(|m| m.get_mut(&id)) {
+                                                *slot = name.clone();
+                                                json!({"jsonrpc":"2.0","id":request["id"],"result":{"group":{"id":id,"name":name}}})
+                                            } else {
+                                                json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4004,"message":"not found"}})
+                                            }
+                                        }
+                                        "groups.delete" => {
+                                            let id = params["group_id"].as_str().unwrap_or_default();
+                                            let removed = store.lock().unwrap().get_mut(&target).and_then(|m| m.remove(id));
+                                            if removed.is_some() {
+                                                json!({"jsonrpc":"2.0","id":request["id"],"result":{"ok":true}})
+                                            } else {
+                                                json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4004,"message":"not found"}})
+                                            }
+                                        }
+                                        _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
+                                    };
+                                    if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                                }
+                            }
+                        })
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (mut app, _boot) = Mercury::new();
+        let dir = tempfile::tempdir().unwrap();
+        let library = mercury_library::Library::open(dir.path()).unwrap();
+        let root = library.root().to_owned();
+        app.library = Some(library);
+        super::super::gateway_oauth::save_stock_fixture_login(&root, &origin);
+        app.connections.config.mode = super::super::connections::Mode::Remote;
+        app.connections.config.url = origin.clone();
+        app.connections.stock_profiles = vec![
+            super::super::remote::StockProfile { name: "default".into(), model: None },
+            super::super::remote::StockProfile { name: "worker".into(), model: None },
+        ];
+        let default_route = super::super::remote::Route::remote(&root, &origin, "").unwrap();
+        let default_key = default_route.view_key().unwrap();
+        let default_conn = app.pooled_gateway(root.clone(), default_route);
+        default_conn.connect().await.unwrap();
+        app.chat.connection = Some(default_conn.clone());
+        app.bots.roster = true;
+        app.bots.remote_key = default_key.clone();
+        app.run_id = 7;
+
+        // 1. Open worker's `same-id` row from default.
+        let (worker_open_conn, target_profile, close_after) = open_target(&app, &default_conn, false, Some("worker")).unwrap();
+        let worker_key = worker_open_conn.route.view_key().unwrap();
+        let open_reply = worker_open_conn.request("groups.open", json!({"group_id": "same-id"})).await;
+        if close_after { worker_open_conn.close(); }
+        app.bots.remote_open = 1;
+        let _ = update_remote(&mut app, Action::RemoteOpened(default_key, worker_key, target_profile, 7, 1, false, "same-id".into(), open_reply));
+        assert_eq!(app.connections.stock_profile(), "worker");
+        assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-worker"));
+
+        // 2. Fallback `groups.list` on the switched worker connection lists worker's row.
+        let worker_conn = app.chat.connection().unwrap();
+        let worker_key = app.chat.route_key().unwrap();
+        let epoch = app.run_id;
+        app.bots.remote_key = worker_key.clone();
+        app.bots.remote_revision = 4;
+        let listing = list_groups(worker_conn.clone()).await.unwrap();
+        let _ = update_remote(&mut app, Action::RemoteGroupsLoaded(worker_key.clone(), epoch, 4, Ok(listing)));
+        assert_eq!(app.bots.remote_groups.len(), 1);
+        assert_eq!(app.bots.remote_groups[0].profile.as_deref(), Some("worker"));
+
+        // 3. Edit worker's `same-id` over the actual socket; default's `same-id` stays untouched.
+        let _ = update_remote(&mut app, Action::EditGroup("same-id".into(), Some("worker".into())));
+        let _ = update_remote(&mut app, Action::GroupName("Worker Renamed".into()));
+        let update_reply = worker_conn.request("groups.update", json!({"group_id": "same-id", "name": "Worker Renamed", "members": []})).await;
+        assert!(update_reply.is_ok(), "{update_reply:?}");
+        assert_eq!(store.lock().unwrap()["worker"]["same-id"], "Worker Renamed");
+        assert_eq!(store.lock().unwrap()["default"]["same-id"], "Team", "default group must stay unchanged after worker edit");
+
+        // 4. Delete worker's `same-id` over the actual socket; default's `same-id` stays untouched.
+        let _ = update_remote(&mut app, Action::DeleteGroup("same-id".into(), Some("worker".into())));
+        let delete_reply = worker_conn.request("groups.delete", json!({"group_id": "same-id"})).await;
+        assert!(delete_reply.is_ok(), "{delete_reply:?}");
+        assert!(!store.lock().unwrap()["worker"].contains_key("same-id"));
+        assert_eq!(store.lock().unwrap()["default"]["same-id"], "Team", "default group must stay unchanged after worker delete");
+
+        for (_, conn) in app.gateway_pool.drain() { conn.close(); }
+        server.abort();
+    }
 }

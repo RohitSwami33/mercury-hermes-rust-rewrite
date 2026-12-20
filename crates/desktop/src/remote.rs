@@ -721,7 +721,8 @@ impl Connection {
         if let Some(profile) = self.route.stock_profile()
             && matches!(method, "session.list" | "session.create" | "session.resume" | "prompt.submit"
                 | "approval.respond" | "session.interrupt" | "session.title" | "file.attach" | "session.history"
-                | "groups.open")
+                | "groups.list" | "groups.open" | "groups.create" | "groups.update" | "groups.delete"
+                | "bots.list" | "bots.open")
             && let Some(input) = params.as_object_mut() {
             input.insert("profile".into(), json!(profile));
         }
