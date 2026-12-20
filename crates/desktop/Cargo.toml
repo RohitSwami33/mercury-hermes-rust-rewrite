@@ -62,7 +62,7 @@ raw-window-handle = "0.6"
 # call, so a mutant of it cannot be told apart from the real thing in CI.
 mutants = "0.0.3"
 # Exercise optional integrations in tests and mutation checks.
-mercury-desktop = { path = ".", features = ["warlock", "video-frames"] }
+mercury-desktop = { path = ".", default-features = false, features = ["warlock", "video-frames"] }
 mercury-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }
 iced_core = "0.14"
 iced_runtime = "0.14"

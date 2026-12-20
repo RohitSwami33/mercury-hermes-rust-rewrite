@@ -919,6 +919,50 @@ mod memory_picker_tests {
     }
 
     #[test]
+    fn the_picker_keeps_one_saved_choice_even_without_an_inventory_entry() {
+        let mut state = State::default();
+        state.saved.memory_provider = MemoryProvider::Notes;
+        for stock in [false, true] {
+            let (options, selected) = state.memory_choices(stock);
+            assert_eq!(selected.unwrap().id, MemoryProvider::Notes.as_id());
+            assert_eq!(options.iter().any(|p| p.id == MemoryProvider::Reliquary.as_id()), stock);
+            assert_eq!(options.len(), if stock { 5 } else { 4 });
+        }
+        state.saved.memory_provider = MemoryProvider::Reliquary;
+        let (options, selected) = state.memory_choices(false);
+        assert_eq!(options.len(), 5);
+        assert_eq!(selected.unwrap().id, MemoryProvider::Reliquary.as_id());
+        state.receive_inventory(Ok(json!({"providers":[{"id":"notes"}]})), false);
+        let (options, selected) = state.memory_choices(false);
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0].label, "notes");
+        assert_eq!(selected.unwrap().id, MemoryProvider::Reliquary.as_id());
+    }
+
+    #[test]
+    fn only_the_latest_inventory_for_this_profile_can_change_the_picker() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let _ = load_memory_providers(&mut app);
+            let old = app.profile_settings.inventory_request.unwrap();
+            let _ = load_memory_providers(&mut app);
+            let current = app.profile_settings.inventory_request.unwrap();
+            assert_ne!(old, current);
+            for (path, id) in [(root.clone(), old), (root.join("other"), current)] {
+                let _ = update(&mut app, Action::MemoryProvidersLoaded(path, id, Ok(inventory("available"))));
+                assert_eq!(app.profile_settings.inventory_request, Some(current));
+            }
+            let _ = update(&mut app, Action::MemoryProvidersLoaded(root.clone(), current, Err("offline".into())));
+            assert!(app.profile_settings.inventory_request.is_none());
+            assert_eq!(app.profile_settings.feedback, Some(Err("offline".into())));
+            let _ = update(&mut app, Action::MemoryProviderSet(root, Ok(inventory("available"))));
+            assert_eq!(app.profile_settings.feedback, Some(Ok(tr("Memory provider saved.").into())));
+            assert_eq!(app.profile_settings.memory_choices(false).0.len(), 2);
+        });
+    }
+
+    #[test]
     fn automatic_explains_the_current_build() {
         isolated_ui_test(|| {
             let (mut app, _) = Mercury::new();
