@@ -1742,6 +1742,7 @@ fn composer_enter(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option
 }
 
 /// One composer key press, focused, as the widget would report it.
+#[cfg(test)]
 fn composer_press(key: keyboard::Key, code: keyboard::key::Code, modifiers: keyboard::Modifiers) -> text_editor::KeyPress {
     text_editor::KeyPress {
         key: key.clone(),
@@ -1773,6 +1774,41 @@ fn a_captured_or_bound_key_never_reaches_the_composer() {
     assert_eq!(debug(enter()), "Some(Custom(Send))");
     // The slash popup still owns Enter while it is open.
     assert_eq!(format!("{:?}", composer_binding(enter(), true, false, &bindings)), "Some(Custom(Slash))");
+}
+
+#[cfg(test)]
+#[test]
+fn the_slash_popup_owns_its_keys_and_insert_pastes_or_copies() {
+    use keyboard::{Key, Modifiers, key::{Code, Named}};
+    let bindings = shortcuts::Bindings::default();
+    let named = |key: Named, code: Code, modifiers: Modifiers| composer_press(Key::Named(key), code, modifiers);
+
+    // The open popup owns the arrows, Tab and Escape.
+    assert!(matches!(composer_binding(named(Named::ArrowUp, Code::ArrowUp, Modifiers::empty()), true, false, &bindings),
+        Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Up)))));
+    assert!(matches!(composer_binding(named(Named::ArrowDown, Code::ArrowDown, Modifiers::empty()), true, false, &bindings),
+        Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Down)))));
+    assert!(matches!(composer_binding(named(Named::Tab, Code::Tab, Modifiers::empty()), true, false, &bindings),
+        Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Accept)))));
+    assert!(matches!(composer_binding(named(Named::Escape, Code::Escape, Modifiers::empty()), true, false, &bindings),
+        Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Dismiss)))));
+    // A Command chord is not the popup's: Enter still queues.
+    assert_eq!(format!("{:?}", composer_binding(named(Named::Enter, Code::Enter, Modifiers::COMMAND), true, false, &bindings)),
+        "Some(Custom(Submit(Queue)))");
+
+    // Shift+Enter is the editor's own newline, never a paste: only Insert pastes or copies.
+    assert!(matches!(composer_binding(named(Named::Enter, Code::Enter, Modifiers::SHIFT), false, false, &bindings),
+        Some(text_editor::Binding::Enter)));
+    assert!(matches!(composer_binding(named(Named::Insert, Code::Insert, Modifiers::SHIFT), false, false, &bindings),
+        Some(text_editor::Binding::Paste)));
+    assert!(matches!(composer_binding(named(Named::Insert, Code::Insert, Modifiers::CTRL), false, false, &bindings),
+        Some(text_editor::Binding::Copy)));
+    assert!(composer_binding(named(Named::Insert, Code::Insert, Modifiers::empty()), false, false, &bindings).is_none(),
+        "a plain Insert is neither a paste nor a copy");
+
+    // Ctrl with an ordinary key stays the editor's own Select All, never a copy.
+    assert!(matches!(composer_binding(composer_press(Key::Character("a".into()), Code::KeyA, Modifiers::CTRL), false, false, &bindings),
+        Some(text_editor::Binding::SelectAll)));
 }
 
 #[cfg(test)]
