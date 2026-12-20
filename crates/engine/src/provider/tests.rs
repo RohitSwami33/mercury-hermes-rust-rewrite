@@ -3867,6 +3867,31 @@ async fn clip_request(protocol: &str, audio_input: crate::settings::AudioInput, 
 }
 
 #[tokio::test]
+async fn a_tool_pdf_rechecks_the_active_fallback_before_another_request() {
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = bodies.clone();
+    let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        seen.lock().unwrap().push(body);
+        async { sse(OPENAI_TEXT) }
+    }));
+    let (base, server) = serve(app).await;
+    let route = Provider::new(config(format!("{base}/v1"))).unwrap().with_fallback_pdf(Some(false));
+    let mut messages = vec![json!({"role":"user","content":"Read the report"})];
+    route.stream(messages.clone(), |_| Ok(())).await.unwrap();
+    let tool = |parts: Value| json!({"role":"tool","tool_call_id":"report","content":"Report","tool_media":{"parts":parts}});
+    messages.push(tool(json!([{"type":"media","mime":"application/pdf","data":"JVBERi0="}])));
+    let error = route.stream(messages.clone(), |_| Ok(())).await.unwrap_err();
+    assert!(can_fallback(&error));
+    assert!(error.to_string().contains("PDF input"));
+    messages[1] = tool(json!([{"type":"text","text":"The saved tool attachment is unavailable."}]));
+    route.stream(messages, |_| Ok(())).await.unwrap();
+    server.abort();
+    let sent = bodies.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|body| !body.to_string().contains("JVBERi0=")));
+}
+
+#[tokio::test]
 async fn an_attached_clip_is_sent_once_in_each_protocols_audio_part() {
     use crate::settings::AudioInput::{Auto, Native};
     // Chat Completions takes the clip as `input_audio`, on a model whose catalog entry lists audio.

@@ -724,7 +724,7 @@ A private local scheduler adapter can request one wakeup through `cron.manage`. 
 
 The native timer stays active. An accepted fire and every valid duplicate share one scheduled `run_id`, even across an owner restart. The ticket retains the winning ID through expiry if run history is pruned. Check `status` for `accepted` or `duplicate` and use `cron.status` for the outcome. Manual Run now has a separate claim, consumes no scheduled repeat and leaves the slot available after the manual run finishes. No public webhook is installed.
 
-Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`; a profile Inbox delivery moves from `pending` to `delivered`. The record includes the route and the outbox intent ID (or Inbox item ID) when one exists. Use a channel intent ID in `messaging.status` to inspect later transport outcomes.
+Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`; a profile Inbox delivery moves from `pending` to `delivered`. The record includes the route and the outbox intent ID (or Inbox item ID) when one exists. Use a channel intent ID in `messaging.status` to inspect later transport outcomes. Desktop's Routines page reads the same profile Inbox store as the gateway's `inbox.list` and `inbox.read`: its Inbox tab lists the items, marks an opened item read, and links each result to its result chat, routine chat and routine run.
 
 ### Activate an imported routine
 

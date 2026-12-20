@@ -26,18 +26,39 @@ fn keys(key: &str) -> impl Iterator<Item = &str> {
     std::iter::once(key).chain((key == "feishu").then_some("lark"))
 }
 
-pub(super) fn installed_dirs(root: &Path) -> BTreeSet<&'static str> {
+fn package_names(name: &str) -> [String; 3] {
+    [name.to_owned(), format!("platforms/{name}"), format!("{name}-platform")]
+}
+
+pub(super) fn installed_dirs(root: &Path) -> BTreeSet<String> {
     let dir = root.join("plugins");
     if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
         return BTreeSet::new();
     }
+    let nested = fs::symlink_metadata(dir.join("platforms")).is_ok_and(|m| m.is_dir());
     CATALOG
         .iter()
         .map(|p| p.0)
         .chain(LABS.iter().map(|p| p.0))
         .flat_map(keys)
+        .flat_map(package_names)
+        .filter(|name| nested || !name.starts_with("platforms/"))
         .filter(|name| fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_dir()))
         .collect()
+}
+
+fn package_sources(key: &str, config: &Yaml, installed: &BTreeSet<String>) -> Vec<String> {
+    let aliases: Vec<_> = keys(key).flat_map(package_names).collect();
+    let mut sources: Vec<_> = aliases.iter().filter(|name| installed.contains(*name))
+        .map(|name| format!("plugins/{name}")).collect();
+    for list in ["enabled", "disabled"] {
+        if config["plugins"][list].as_sequence().is_some_and(|names| {
+            names.iter().any(|v| aliases.iter().any(|alias| v == alias))
+        }) {
+            sources.push(format!("plugins.{list}"));
+        }
+    }
+    sources
 }
 
 pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
@@ -106,20 +127,8 @@ pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
         if present.contains(key) {
             sources.push(".env".to_owned());
         }
+        sources.extend(package_sources(key, config, &installed));
         for name in keys(key) {
-            if installed.contains(name) {
-                sources.push(format!("plugins/{name}"));
-            }
-            let aliases = [format!("platforms/{name}"), format!("{name}-platform")];
-            for list in ["enabled", "disabled"] {
-                if config["plugins"][list].as_sequence().is_some_and(|names| {
-                    names
-                        .iter()
-                        .any(|v| v == name || aliases.iter().any(|alias| v == alias))
-                }) {
-                    sources.push(format!("plugins.{list}"));
-                }
-            }
             // Never echo arbitrary source values, including account or channel IDs.
             for (path, block) in [
                 ("gateway.json platforms", &legacy["platforms"][name]),

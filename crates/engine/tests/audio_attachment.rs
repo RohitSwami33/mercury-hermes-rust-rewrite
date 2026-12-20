@@ -39,7 +39,11 @@ async fn model(State(requests): State<Requests>, Json(body): Json<Value>) -> Res
 async fn provider(seen: &Requests, hearing: &[&str], model_id: &str) -> (Config, tokio::task::JoinHandle<()>) {
     let catalog = json!({"data": hearing.iter().map(|id| json!({
         "id": id, "architecture": {"input_modalities": ["text", "audio"]},
-    })).chain([json!({"id":"reads","architecture":{"input_modalities":["text"]}})]).collect::<Vec<_>>()});
+    })).chain([
+        json!({"id":"reads","architecture":{"input_modalities":["text"]}}),
+        json!({"id":"vision","architecture":{"input_modalities":["text","image"]}}),
+        json!({"id":"documents","architecture":{"input_modalities":["text","application/pdf"]}}),
+    ]).collect::<Vec<_>>()});
     let app = Router::new()
         .route("/v1/models", axum::routing::get(move || { let catalog = catalog.clone(); async move { Json(catalog) } }))
         .route("/v1/chat/completions", post(model)).with_state(seen.clone());
@@ -47,6 +51,49 @@ async fn provider(seen: &Requests, hearing: &[&str], model_id: &str) -> (Config,
     let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, model: model_id.into(),
         api_key: String::new(), base_url: format!("http://{}/v1", listener.local_addr().unwrap()) };
     (config, tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); }))
+}
+
+#[tokio::test]
+async fn a_resumed_tool_pdf_skips_unlisted_and_image_only_fallbacks() {
+    use mercury_engine::{Entry, History, ToolCall, Turn};
+    let seen = Requests::default();
+    let (primary, server) = provider(&seen, &[], "primary").await;
+    let profile = tempdir().unwrap();
+    let settings = json!({"fallback_providers": [
+        {"provider":"chat","model":"unlisted"},
+        {"provider":"chat","model":"vision"},
+        {"provider":"chat","model":"documents"}
+    ]});
+    mercury_engine::settings::ProfileSettings::update(profile.path(), settings.as_object().unwrap()).unwrap();
+    let dir = profile.path().join("chat");
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"%PDF-1.7\nfixture");
+    let result = json!({"content":[{"type":"resource","resource":{
+        "uri":"file:///report.pdf","mimeType":"application/pdf","blob":encoded
+    }}]});
+    let call = ToolCall { id: "report".into(), name: "files__read".into(), arguments: "{}".into() };
+    let mut history = History::default();
+    history.turns.push(Turn {
+        attachments: vec![], prompt: "Read the report".into(), context: String::new(),
+        model: "primary".into(), status: Status::Complete, message_times: vec![],
+        entries: vec![
+            Entry::Assistant { text: String::new(), calls: vec![call.clone()], continuation: None },
+            Entry::Tool { id: call.id, name: call.name, approved: true, result: result.to_string(), content: None },
+            Entry::Assistant { text: "Read".into(), calls: vec![], continuation: None },
+        ],
+    });
+    std::fs::create_dir_all(&dir).unwrap();
+    mercury_engine::create_conversation(&dir, &history).unwrap();
+    let mut session = Session::open_for_profile(&dir, None, profile.path()).unwrap();
+    let (tx, _rx) = async_channel::unbounded();
+    session.turn(primary, "Summarize".into(), tx, CancellationToken::new()).await.unwrap();
+    server.abort();
+    let requests = seen.lock().unwrap();
+    assert!(requests.iter().any(|body| body["model"] == "primary"));
+    assert!(requests.iter().all(|body| body["model"] == "primary" || body["model"] == "documents"));
+    let last = requests.last().unwrap();
+    assert_eq!(last["model"], "documents");
+    assert_eq!(last.to_string().matches(&format!("data:application/pdf;base64,{encoded}")).count(), 1);
+    assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
 }
 
 /// How many copies of the clip each request carries.

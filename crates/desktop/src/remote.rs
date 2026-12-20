@@ -510,8 +510,7 @@ impl Connection {
         let mut sessions = std::mem::take(first);
         let mut seen_ids = HashSet::new();
         let mut unseen = |row: &Value| {
-            row["session_id"].as_str().or_else(|| row["id"].as_str())
-                .is_none_or(|id| seen_ids.insert(id.to_owned()))
+            listed_session_id(row).is_some_and(|id| seen_ids.insert(id.to_owned()))
         };
         sessions.retain(&mut unseen);
         sessions.truncate(wanted);
@@ -1101,15 +1100,18 @@ fn session_timestamp(value: &Value) -> Option<String> {
     Some(at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
 }
 
+/// Paging, workspace placement and opening a row must agree on its stored identity.
+pub(super) fn listed_session_id(row: &Value) -> Option<&str> {
+    row["session_id"].as_str().or_else(|| row["id"].as_str())
+        .filter(|id| !id.is_empty() && id.len() <= 256)
+}
+
 pub fn remote_summary(
     root: &Path,
     origin: &str,
     row: &Value,
 ) -> Option<mercury_library::SessionSummary> {
-    let id = row["session_id"].as_str().or_else(|| row["id"].as_str())?;
-    if id.is_empty() || id.len() > 256 {
-        return None;
-    }
+    let id = listed_session_id(row)?;
     let profile = cache(&root.join("gateway-views"), origin);
     let directory = cache(&profile.join("sessions"), id);
     // A stored session can have no title yet (an empty chat the desktop created on launch, or a

@@ -363,7 +363,10 @@ so callers can show the operator what stayed behind.
 
 The preview checks platform sections in `config.yaml` and legacy
 `gateway.json`, plugin enablement lists, known package directories and
-`.env` variable names. It records explicit enablement, recognized chat
+`.env` variable names. The same package names work in lists and under
+`plugins/`, including `platforms/lark`, `weixin-platform` and `qqbot`.
+Feishu and Lark share one review row that lists each detected location.
+The preview records explicit enablement, recognized chat
 policies and the sizes of user lists. It identifies private fields such
 as `home_channel` and `account_id` by name. Confirm their values in the
 original profile. Correct malformed `gateway.json` and repeat the preview.
