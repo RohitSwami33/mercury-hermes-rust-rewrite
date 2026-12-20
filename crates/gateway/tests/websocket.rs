@@ -3462,6 +3462,27 @@ async fn an_interrupting_send_waits_behind_prompts_the_user_parked() {
     assert_eq!(prompts.len(), 3, "each prompt is its own turn: {prompts:?}");
     assert!(prompts[1].contains("waiting"), "the parked prompt runs first: {prompts:?}");
     assert!(prompts[2].contains("replace that"), "the replacement runs after it: {prompts:?}");
+    let requests_before = provider.observed_requests.as_ref().unwrap().lock().unwrap().len();
+
+    // Resuming the queue took the replacement's claimed slot, not its identity: replaying that
+    // submission with the interrupt it named returns the stored receipt instead of a conflict,
+    // and starts nothing new.
+    let replayed = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"parked-replacement","text":"replace that",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(replayed["admission_id"], replacement["admission_id"], "{replayed}");
+    assert_eq!(replayed["status"], "terminal", "{replayed}");
+    assert_eq!(
+        provider.observed_requests.as_ref().unwrap().lock().unwrap().len(),
+        requests_before,
+        "the replay starts no new turn"
+    );
+    let settled = client.ok("session.resume", json!({"session_id":sid})).await;
+    assert!(settled["pending"].as_array().unwrap().is_empty(), "nothing is left pending: {settled}");
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }

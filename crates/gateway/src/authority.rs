@@ -173,8 +173,10 @@ impl Receipt {
         };
         // A replacement and a queued send are different deliveries of the same identity: replaying
         // one as the other would return the stored receipt as if the new delivery had been admitted.
+        // `replacement` is the durable marker for that: `priority` is only the scheduling hint and
+        // parking clears it, so a resumed replacement still replays under its own identity.
         text_matches && attachments_match && self.unattended == candidate.unattended
-            && self.priority == candidate.priority
+            && self.replacement == candidate.replacement
     }
 
     fn remember_original_text(&mut self) {
