@@ -477,8 +477,11 @@ fn walk(dir: &Path, rel: &[String], report: &mut Report, steps: &mut Vec<Step>) 
     for entry in sorted(dir)? {
         let mut child = rel.to_vec();
         child.push(entry.file_name().to_string_lossy().into_owned());
+        // `file_type().is_symlink()` only knows the symlink and mount-point reparse tags on Windows;
+        // any other reparse point reads as an ordinary file or folder, so the reparse bit decides
+        // before the metadata is asked whether this entry is a folder to descend into.
+        ensure!(!is_link(&entry)?, "A profile distribution cannot contain links: {}", child.join("/"));
         let metadata = entry.metadata().with_context(|| format!("Could not read {}", entry.path().display()))?;
-        ensure!(!metadata.file_type().is_symlink(), "A profile distribution cannot contain links: {}", child.join("/"));
         if ownership(&child) == Ownership::Preserved {
             report.excluded.push(child.join("/"));
             continue;

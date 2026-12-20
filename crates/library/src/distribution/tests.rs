@@ -335,6 +335,27 @@ fn point_at(target: &Path, link: &Path) -> bool {
 }
 
 /// Remove a link the fixture made: a file symlink, or a directory junction on Windows.
+/// A hard directory junction on Windows (`mklink /J`), a symlink elsewhere. `point_at` prefers
+/// `symlink_dir`, which on a host with Developer Mode is a real symlink and reports as one; a
+/// junction is the reparse point that `file_type().is_symlink()` may not report on Windows.
+fn mount_point(target: &Path, link: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let target = target.to_string_lossy().replace('/', "\\");
+        let link = link.to_string_lossy().replace('/', "\\");
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+    #[cfg(not(windows))]
+    {
+        point_at(target, link)
+    }
+}
+
 fn unlink(link: &Path) {
     if fs::remove_file(link).is_err() {
         fs::remove_dir(link).unwrap();
@@ -656,6 +677,55 @@ fn a_link_below_a_shipped_folder_is_refused_at_any_depth() {
     let error = format!("{:#}", library.install_distribution(&second.to_string_lossy(), None).unwrap_err());
     assert!(error.contains("cannot contain links: skills"), "{error}");
     assert!(!library.profile_path("demo").unwrap().exists());
+}
+
+#[test]
+fn a_junction_inside_a_managed_folder_is_refused() {
+    let temporary = tempfile::tempdir().unwrap();
+    let outside = directory(temporary.path(), "outside");
+    write_files(&outside, &[("secret.txt", "outside
+")]);
+    let source = directory(temporary.path(), "source");
+    write_files(
+        &source,
+        &[
+            ("distribution.yaml", "name: demo
+version: 1.0.0
+distribution_owned:
+  - docs
+"),
+            ("docs/guide.md", "guide
+"),
+        ],
+    );
+    let library = Library::open(temporary.path().join("library")).unwrap();
+
+    // A directory the manifest owns holds a folder the walk has to descend into: on Windows that
+    // folder is a junction, which `file_type().is_symlink()` does not report.
+    if !mount_point(&outside, &source.join("docs/leak")) {
+        eprintln!("skipped: this host does not allow creating a link");
+        return;
+    }
+    let error = format!("{:#}", library.install_distribution(&source.to_string_lossy(), None).unwrap_err());
+    assert!(error.contains("cannot contain links: docs/leak"), "{error}");
+    assert!(!library.profile_path("demo").unwrap().exists(), "a refused payload publishes nothing");
+
+    // Installed cleanly first, the next version with the same junction is refused and the profile
+    // keeps the bytes it had: nothing is read out of the link on the way.
+    unlink(&source.join("docs/leak"));
+    install(&library, &source);
+    let home = library.profile_path("demo").unwrap();
+    write_files(&source, &[("docs/guide.md", "guide two
+")]);
+    if !mount_point(&outside, &source.join("docs/leak")) {
+        return;
+    }
+    let error = format!("{:#}", library.update_distribution("demo", false).unwrap_err());
+    assert!(error.contains("cannot contain links: docs/leak"), "{error}");
+    assert_eq!(fs::read_to_string(home.join("docs/guide.md")).unwrap(), "guide
+", "the profile is unchanged");
+    assert!(!home.join("docs/leak").exists() && !home.join("docs/secret.txt").exists(), "nothing was read out of the link");
+    unlink(&source.join("docs/leak"));
 }
 
 #[test]
