@@ -283,6 +283,10 @@ cargo run --locked -p mercury-cliproxyapi-launcher --features embedded-herdr --b
 
 To launch the desktop without the CLIProxyAPI provider, run `cargo run --locked -p mercury-desktop --bin mercury` in the same shell.
 
+For local PDF page rendering, install Poppler's `pdftoppm` on your PATH and add the optional `pdf-pages` feature to the Desktop build. For example, run `cargo run --locked -p mercury-desktop --features pdf-pages --bin mercury` or use `--features embedded-herdr,pdf-pages` with the launcher.
+
+Choose a vision model and use **Attach file** or drop a PDF on the chat. The document plugin renders pages locally as numbered PNG attachments. Check the draft before sending. The PDF must fit the 4 MiB file limit. All rendered pages must fit the available slots and byte limits together (eight files, 4 MiB each, 8 MiB combined). A missing renderer or oversized batch shows an error and leaves the draft intact. Rendering times out after 20 seconds.
+
 Run the workspace tests in the same shell after setting up Python:
 
 ```bash

@@ -11,6 +11,7 @@ path = "src/main.rs"
 [features]
 warlock = ["mercury-gateway/warlock", "mercury-engine/warlock"]
 default = ["reliquary"]
+pdf-pages = ["dep:mercury-document-plugin"]
 reliquary = ["mercury-gateway/reliquary", "dep:mercury-reliquary-plugin"]
 embedded-herdr = ["mercury-engine/embedded-herdr"]
 ui-test = []
@@ -19,6 +20,7 @@ ui-test = []
 global-hotkey = "0.10"
 anyhow.workspace = true
 mercury-engine = { path = "../engine" }
+mercury-document-plugin = { path = "../plugins/document", optional = true }
 mercury-library = { path = "../library" }
 mercury-telegram = { path = "../telegram" }
 mercury-gateway = { path = "../gateway", default-features = false }

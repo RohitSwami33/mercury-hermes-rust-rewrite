@@ -1,0 +1,70 @@
+use super::*;
+
+#[tokio::test]
+async fn unavailable_renderer_and_invalid_input_are_explicit() {
+    let error = render(None, b"%PDF-", 1, 100).await.unwrap_err();
+    assert!(error.to_string().contains("pdftoppm"));
+    assert!(
+        render(Some(Path::new("unused")), b"text", 1, 100)
+            .await
+            .is_err()
+    );
+    assert!(
+        render(Some(Path::new("unused")), b"%PDF-", 0, 100)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn ordered_pages_must_fit_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = b"\x89PNG\r\n\x1a\n";
+    let write = |n| {
+        fs::write(
+            dir.path().join(format!("page-{n:02}.png")),
+            [png.as_slice(), &[n]].concat(),
+        )
+        .unwrap()
+    };
+    write(2);
+    assert!(collect(dir.path(), 2, 18).is_err());
+    write(1);
+    assert!(collect(dir.path(), 1, 18).is_err());
+    assert!(collect(dir.path(), 2, 17).is_err());
+    let pages = collect(dir.path(), 2, 18).unwrap();
+    assert_eq!((pages[0][8], pages[1][8]), (1, 2));
+}
+
+#[tokio::test]
+async fn installed_renderer_returns_both_pages_or_an_error() {
+    let Some(path) = renderer() else { return };
+    let mut pdf = String::from("%PDF-1.4\n");
+    let mut xref = String::from("xref\n0 5\n0000000000 65535 f \n");
+    for (i, object) in [
+        "/Type /Catalog /Pages 2 0 R",
+        "/Type /Pages /Count 2 /Kids [3 0 R 4 0 R]",
+        "/Type /Page /Parent 2 0 R /Resources <<>> /MediaBox [0 0 100 200]",
+        "/Type /Page /Parent 2 0 R /Resources <<>> /MediaBox [0 0 200 100]",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n<< {object} >>\nendobj\n", i + 1));
+    }
+    pdf.push_str(&format!(
+        "{xref}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        pdf.len()
+    ));
+    let pages = render(Some(&path), pdf.as_bytes(), 2, 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(pages.len(), 2);
+    assert_ne!(pages[0], pages[1]);
+    assert!(
+        render(Some(&path), pdf.as_bytes(), 1, 1 << 20)
+            .await
+            .is_err()
+    );
+}
