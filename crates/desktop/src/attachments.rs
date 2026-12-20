@@ -116,6 +116,10 @@ pub(super) fn choose() -> Result<Option<PathBuf>, String> {
 }
 
 impl super::Mercury {
+    pub(super) fn picking_file(&self) -> bool {
+        self.current.as_ref().is_some_and(|chat| self.draft_files.picking(&chat.id, self.run_id))
+    }
+
     pub(super) fn can_attach_file(&self) -> bool {
         self.screen == super::Screen::Chat && !self.onboarding.open && self.current.as_ref().is_some_and(|chat| {
             !self.draft_files.picking(&chat.id, self.run_id) && !self.draft_files.archiving(&chat.id, self.run_id)
@@ -436,6 +440,36 @@ mod tests {
     }
 
     #[test]
+    fn holding_enter_on_attach_cannot_accept_a_composer_suggestion() {
+        use iced::advanced::{clipboard, mouse, renderer::Headless, widget::operation::focusable};
+        use iced::keyboard::{self, Key, key::{Code, Named, Physical}};
+        use iced_runtime::{UserInterface, user_interface::Cache};
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let chat = open_chat(&mut app, "Pending picker");
+            app.composer = text_editor::Content::with_text("look at @");
+            assert!(!crate::slash::items(&app).is_empty());
+            let mut renderer = iced::futures::executor::block_on(
+                iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+            ).unwrap();
+            for picking in [true, false] {
+                app.draft_files.picking = picking.then(|| (chat.id.clone(), app.run_id));
+                let mut ui = UserInterface::build(app.composer_view(), iced::Size::new(900., 180.), Cache::new(), &mut renderer);
+                ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(crate::COMPOSER_ID)));
+                let enter = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+                    physical_key: Physical::Code(Code::Enter), location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(), text: None, repeat: true,
+                });
+                let mut messages = Vec::new();
+                let _ = ui.update(&[enter], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+                assert!(!messages.iter().any(|m| matches!(m, Message::Send | Message::Edit(_))));
+                assert_eq!(messages.iter().any(|m| matches!(m, Message::Slash(crate::slash::Action::Accept))), !picking);
+            }
+        });
+    }
+
+    #[test]
     fn keyboard_file_selection_uses_the_current_draft_and_cancel_keeps_it() {
         use crate::commands::{Command, Message as Palette};
         crate::interaction_tests::isolated_ui_test(|| {
@@ -465,6 +499,10 @@ mod tests {
             assert!(!app.commands.is_open());
             assert!(app.draft_files.picking(&chat.id, app.run_id));
             assert!(!app.palette_context().can_attach);
+            // A held Enter reaches the focused editor before the native picker opens.
+            let _ = app.update(Message::Send);
+            assert_eq!(app.composer.text(), "Unsaved draft");
+            assert!(app.chat.tasks.is_empty());
             let _ = app.attachment_action(Action::Selected(chat.id.clone(), app.run_id, app.draft_epoch, Ok(None)));
             assert!(app.palette_context().can_attach);
             assert_eq!(app.composer.text(), "Unsaved draft");

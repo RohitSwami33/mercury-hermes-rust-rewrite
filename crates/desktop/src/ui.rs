@@ -1205,6 +1205,7 @@ impl Mercury {
     pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
+        let picking = self.picking_file();
         let slash_open = !slash::items(self).is_empty();
         let capturing_shortcut = self.shortcuts.is_capturing();
         let lines = self.composer.line_count().clamp(1, 7) as f32;
@@ -1213,7 +1214,7 @@ impl Mercury {
             .placeholder(composer_placeholder(self.current.as_ref().map(|c| c.id.as_str()), self.history.turns.is_empty())).font(appearance::font()).size(appearance::chat_size(13.0)).line_height(1.38).padding([4, 3]).height(height)
             .key_binding(move |press| {
                 use keyboard::key::Named;
-                if !matches!(press.status, text_editor::Status::Focused { .. }) { return None; }
+                if picking || !matches!(press.status, text_editor::Status::Focused { .. }) { return None; }
                 // While the slash popup is open it owns the arrows, Tab, Enter and Escape.
                 if slash_open && !press.modifiers.command() && !press.modifiers.shift() {
                     match press.key {
@@ -1228,7 +1229,7 @@ impl Mercury {
                 else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && press.modifiers.command() && press.modifiers.shift() { Some(text_editor::Binding::Custom(Message::QueueResume)) }
                 else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && press.modifiers.command() { Some(text_editor::Binding::Custom(Message::QueueCurrent)) }
                 else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && !press.modifiers.shift() { Some(text_editor::Binding::Custom(Message::Send)) }
-                else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::SHIFT { Some(text_editor::Binding::Paste) }
+                else if press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::SHIFT { Some(text_editor::Binding::Paste) }
                 else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::CTRL { Some(text_editor::Binding::Copy) }
                 else { text_editor::Binding::from_key_press(press) }
             }).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });

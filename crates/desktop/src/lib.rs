@@ -1049,6 +1049,10 @@ impl Mercury {
         )
     }
     fn send(&mut self) -> Task<Message> {
+        // Enter can repeat before the native attachment picker takes focus.
+        if self.picking_file() {
+            return Task::none();
+        }
         let prompt = self.composer.text().trim().to_owned();
         self.send_prompt(prompt, true)
     }
