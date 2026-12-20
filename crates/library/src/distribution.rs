@@ -352,7 +352,22 @@ fn plan(source: &Path, roots: &[String], report: &mut Report) -> Result<Vec<Step
             steps.push(Step::File { src: path, rel });
         }
     }
-    Ok(dedupe(steps))
+    let steps = dedupe(steps);
+    one_cron_store(&steps)?;
+    Ok(steps)
+}
+
+/// One shipped store, or none. `cron/JOBS.JSON` and `cron/jobs.json` are two source entries and one
+/// profile file, so the second would be copied over the merged store: refuse both rather than pick
+/// one.
+fn one_cron_store(steps: &[Step]) -> Result<()> {
+    let stores: Vec<String> = steps.iter().filter(|step| is_cron_store(step.rel())).map(|step| step.rel().join("/")).collect();
+    ensure!(
+        stores.len() <= 1,
+        "The distribution ships more than one cron store; keep one: {}",
+        stores.join(", ")
+    );
+    Ok(())
 }
 
 /// One step per destination. A manifest may name a folder and a file inside it - `cron` beside
@@ -535,7 +550,7 @@ fn payload(source: &Path, home: &Path, manifest: &Manifest, preserve_config: boo
         source: manifest.source.clone(),
         ..Default::default()
     };
-    let mut steps = plan(source, &manifest.owned_roots(), &mut report)?;
+    let mut steps = destinations(plan(source, &manifest.owned_roots(), &mut report)?, home)?;
     validate(home, &steps)?;
     // A root entry the installer owns is reported even when no authored root reaches it: the
     // distribution shipped a credential store or user data, and the operator should read that.
@@ -571,27 +586,15 @@ fn write(home: &Path, step: &Step, preserve_config: bool, report: &mut Report) -
     match step {
         Step::Tree { src, rel } => replace_tree(src, &joined(home, rel), rel, report)?,
         Step::File { src, rel } => {
-            // A shipped environment template lands under the name that never shadows a real `.env`.
-            let mut dest_rel = rel.clone();
-            if rel.len() == 1 && names(&rel[0], ENV_TEMPLATE_FILE) {
-                dest_rel[0] = ENV_EXAMPLE_FILE.to_owned();
-            }
-            // A reserved file is one file: write the spelling this profile already holds, or a
-            // case-sensitive filesystem ends up with two configurations.
-            if dest_rel.len() == 1 && ownership(&dest_rel) == Ownership::Overridden {
-                if let Some(held) = held_name(home, &dest_rel[0])? {
-                    dest_rel[0] = held;
-                }
-            }
-            let dest = joined(home, &dest_rel);
-            let kept_config = preserve_config && dest.exists() && ownership(&dest_rel) == Ownership::Overridden;
+            let dest = joined(home, rel);
+            let kept_config = preserve_config && dest.exists() && ownership(rel) == Ownership::Overridden;
             if kept_config {
-                report.kept.push(dest_rel.join("/"));
+                report.kept.push(rel.join("/"));
                 return Ok(());
             }
             fs::create_dir_all(dest.parent().context("A profile path has no parent")?)?;
             fs::copy(src, &dest).with_context(|| format!("Could not write {}", dest.display()))?;
-            report.written.push(dest_rel.join("/"));
+            report.written.push(rel.join("/"));
         }
     }
     Ok(())
@@ -681,6 +684,33 @@ fn copy_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) -> Re
         }
     }
     Ok(())
+}
+
+/// The destination every step writes: the shipped template lands as the example, and a reserved
+/// name under the spelling the profile already holds. Both are decided before [`validate`] runs, so
+/// the path that is checked is the path that is written.
+fn destinations(steps: Vec<Step>, home: &Path) -> Result<Vec<Step>> {
+    let mut planned = Vec::with_capacity(steps.len());
+    for step in steps {
+        let mut rel = step.rel().to_vec();
+        if rel.len() == 1 && names(&rel[0], ENV_TEMPLATE_FILE) {
+            rel[0] = ENV_EXAMPLE_FILE.to_owned();
+        }
+        if rel.len() == 1 && ownership(&rel) == Ownership::Overridden {
+            if let Some(held) = held_name(home, &rel[0])? {
+                rel[0] = held;
+            }
+        }
+        if rel == step.rel() {
+            planned.push(step);
+            continue;
+        }
+        planned.push(match step {
+            Step::File { src, .. } => Step::File { src, rel },
+            Step::Tree { src, .. } => Step::Tree { src, rel },
+        });
+    }
+    Ok(planned)
 }
 
 /// The spelling this profile already holds for a root-level entry, if it holds one. A protected

@@ -704,6 +704,84 @@ fn an_owned_cron_store_named_twice_is_merged_once() {
 }
 
 #[test]
+fn more_than_one_planned_source_for_the_cron_store_is_refused() {
+    let store = |src: &str, name: &str| Step::File { src: PathBuf::from(src), rel: vec!["cron".to_owned(), name.to_owned()] };
+    let error = format!("{:#}", one_cron_store(&[store("a", "jobs.json"), store("b", "JOBS.JSON")]).unwrap_err());
+    assert!(error.contains("ships more than one cron store"), "{error}");
+    assert!(error.contains("cron/jobs.json") && error.contains("cron/JOBS.JSON"), "{error}");
+    one_cron_store(&[store("a", "jobs.json")]).unwrap();
+    one_cron_store(&[]).unwrap();
+}
+
+#[test]
+fn two_sources_for_the_cron_store_are_refused() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let mut body = fs::read_to_string(source.join("distribution.yaml")).unwrap();
+    body.push_str("distribution_owned:\n  - SOUL.md\n  - cron\n");
+    fs::write(source.join("distribution.yaml"), body).unwrap();
+    write_files(&source, &[("cron/JOBS.JSON", JOB)]);
+    let stores = fs::read_dir(source.join("cron"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case("jobs.json"))
+        .count();
+    if stores < 2 {
+        eprintln!("skipped: this host folds the two spellings into one file");
+        return;
+    }
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    let error = format!("{:#}", library.install_distribution(&source.to_string_lossy(), None).unwrap_err());
+    assert!(error.contains("ships more than one cron store"), "{error}");
+    assert!(error.contains("cron/JOBS.JSON") && error.contains("cron/jobs.json"), "{error}");
+    assert!(!library.profile_path("research-agent").unwrap().exists(), "a refused payload publishes no profile");
+
+    fs::remove_file(source.join("cron/JOBS.JSON")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    let before = fs::read(home.join("cron/jobs.json")).unwrap();
+    write_files(&source, &[("cron/JOBS.JSON", JOB)]);
+    let error = format!("{:#}", library.update_distribution("research-agent", false).unwrap_err());
+    assert!(error.contains("ships more than one cron store"), "{error}");
+    assert_eq!(fs::read(home.join("cron/jobs.json")).unwrap(), before, "a refused update leaves the store as it was");
+}
+
+#[test]
+fn a_protected_destination_is_refused_under_any_spelling() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    fs::remove_file(home.join("config.yaml")).unwrap();
+    fs::create_dir(home.join("config.yaml")).unwrap();
+    authored_second(&source);
+    fs::remove_file(source.join("config.yaml")).unwrap();
+    write_files(&source, &[("CONFIG.YAML", "model: new\n")]);
+
+    let error = format!("{:#}", library.update_distribution("research-agent", false).unwrap_err());
+    assert!(
+        error.contains("config.yaml is a directory in this profile"),
+        "the check reads the spelling the profile holds: {error}"
+    );
+    assert!(home.join("config.yaml").is_dir(), "nothing was written over it");
+    assert_eq!(configs(&home), vec!["config.yaml".to_owned()], "no second configuration appears");
+
+    let outside = directory(temporary.path(), "outside");
+    write_files(&outside, &[("target.yaml", "model: outside\n")]);
+    fs::remove_dir(home.join("config.yaml")).unwrap();
+    if !point_at(&outside.join("target.yaml"), &home.join("config.yaml")) {
+        eprintln!("skipped: this host does not allow creating a link");
+        return;
+    }
+    let error = format!("{:#}", library.update_distribution("research-agent", false).unwrap_err());
+    assert!(error.contains("config.yaml is a link in this profile"), "{error}");
+    assert_eq!(fs::read_to_string(outside.join("target.yaml")).unwrap(), "model: outside\n", "the link's target is untouched");
+}
+
+#[test]
 fn a_credential_store_the_ship_spells_in_another_case_is_never_written() {
     let temporary = tempfile::tempdir().unwrap();
     let source = directory(temporary.path(), "source");
