@@ -42,6 +42,9 @@ async fn send(State(state): State<Fixture>, Json(body): Json<Value>) -> Response
     if log.submissions.len() == 5 {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if log.submissions.len() == 6 {
+        admitted["admission_id"] = json!("withdrawn");
+    }
     (StatusCode::ACCEPTED, Json(admitted)).into_response()
 }
 
@@ -73,6 +76,9 @@ async fn history(State(state): State<Fixture>, OriginalUri(uri): OriginalUri) ->
         .contains("before_cursor=previous");
     let rows = if older {
         json!([{"role":"user","content":"oldest"}])
+    } else if state.lock().unwrap().submissions.len() >= 4 {
+        json!([{"role":"assistant","content":"stored answer"},
+            {"role":"tool","turn_id":"unknown-1","content":"saved partial result"}])
     } else if state.lock().unwrap().settled {
         json!([{"role":"user","content":"try echo"},{"role":"tool","content":"echo output"},
             {"role":"assistant","content":"stored answer"}])
@@ -118,15 +124,22 @@ const CHECKS: &str = r#"
   await wait('admitted', () => el('prompt').value === '');
   type('keep me');
   await wait('retired', () => el('receipt').textContent.includes('Receipt unavailable') && !el('send').disabled);
-  if (el('prompt').value !== 'keep me') throw Error('retired draft lost');
+  if (el('prompt').value !== 'keep me' || !live().includes('next draft')) throw Error('retired draft lost');
   await wait('restored', () => messages().includes('stored answer') && !messages().includes('oldest'));
   el('send').click();
   await wait('unknown', () => el('receipt').textContent.includes('Outcome unknown') && !selected.loading);
   if (!live().includes('keep me')) throw Error('unsaved turn lost');
+  if (!messages().includes('saved partial result')) throw Error('partial history hidden');
   type('denied');
   el('send').click();
   await wait('denied', () => el('receipt').textContent.includes('Sending unavailable'));
   if (el('prompt').value !== 'denied' || !messages().includes('stored answer')) throw Error('draft cleared');
+  type('new work');
+  el('send').click();
+  await wait('observing', () => el('prompt').value === '');
+  type('draft during stream');
+  await wait('forbidden lookup', () => el('receipt').textContent.includes('withdrawn') && !el('send').disabled);
+  if (el('prompt').value !== 'draft during stream' || !live().includes('new work')) throw Error('recovery blocked');
 "#;
 
 async fn exercise(prefix: &str) {
@@ -148,6 +161,10 @@ async fn exercise(prefix: &str) {
         .route("/api/sessions/chat/messages", get(history))
         .route("/api/sessions/chat/runs", post(send))
         .route("/api/sessions/chat/runs/turn-1/events", get(events))
+        .route(
+            "/api/sessions/chat/runs/withdrawn",
+            get(|| async { StatusCode::FORBIDDEN }),
+        )
         .route(
             "/api/sessions/chat/runs/turn-1",
             get(|State(state): State<Fixture>| async move {
@@ -176,7 +193,7 @@ async fn exercise(prefix: &str) {
     );
     browser::run(prefix, operator, CHECKS).await;
     let log = state.lock().unwrap();
-    assert_eq!((log.created, log.tools, log.submissions.len()), (1, 1, 5));
+    assert_eq!((log.created, log.tools, log.submissions.len()), (1, 1, 6));
     assert_eq!(log.submissions[0], log.submissions[1]);
     assert_eq!(log.submissions[2]["text"], "next draft");
     assert_ne!(

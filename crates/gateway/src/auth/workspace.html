@@ -141,7 +141,8 @@ el('compose').onsubmit = async event => {
     const receipt = await read(path, current, post(chat.retry));
     if (!current()) return;
     if (!receipt.admission_id || receipt.ref?.session_id !== chat.id) throw Error();
-    chat.uncertain = null;
+    chat.uncertain = false;
+    chat.preview = chat.text;
     chat.run = {id:receipt.admission_id, path:path + '/' + encodeURIComponent(receipt.admission_id),
       parts:[{role:'user', text:chat.text}]};
     chat.retry = null;
@@ -160,11 +161,11 @@ function finish(chat, receipt, status) {
   const run = chat.run;
   run.stream?.close();
   chat.run = null;
-  chat.uncertain = receipt.status === 'unknown' ? run.id : null;
-  chat.notice = 'Run ' + run.id + ' · ' + (chat.uncertain ?
+  chat.uncertain = receipt.status === 'unknown' || receipt.status === 'missing';
+  chat.notice = 'Run ' + run.id + ' · ' + (receipt.status === 'unknown' ?
     'Outcome unknown. Delivery unconfirmed. Check saved messages before sending again.' : status);
   chat.preview = receipt.result?.text || receipt.result?.error || chat.preview;
-  if (chat.uncertain) chat.preview = run.parts.map(part => part.text).join('\n\n');
+  if (chat.uncertain) chat.preview = 'Unconfirmed copy\n' + run.parts.map(part => part.text).join('\n\n');
   if (selected?.state === chat) {
     selected = {id:chat.id, button:selected.button, state:chat, replace:true};
     cursor = null;
@@ -240,8 +241,13 @@ function watch(chat) {
         }
       } catch (error) {
         if (!current()) return;
+        if (error.status === 403) {
+          finish(chat, {status:'unknown'}, 'unavailable');
+          loadIdentity();
+          return;
+        }
         if (error.status === 404) {
-          finish(chat, {}, 'Receipt unavailable. Check saved messages before sending again.');
+          finish(chat, {status:'missing'}, 'Receipt unavailable. Check saved messages before sending again.');
           return;
         }
       }
@@ -319,8 +325,7 @@ async function historyPage() {
     if (data.session_id !== owner.id) throw Error();
     const page = document.createDocumentFragment();
     for (const row of data.messages) {
-      if (row.display_kind === 'hidden' || (row.turn_id && (row.turn_id === owner.state.run?.id ||
-          row.turn_id === owner.state.uncertain))) continue;
+      if (row.display_kind === 'hidden' || (row.turn_id && row.turn_id === owner.state.run?.id)) continue;
       const article = document.createElement('article');
       const author = document.createElement('strong');
       author.textContent = row.role === 'user' ? 'You' : row.role === 'assistant' ? 'Mercury' : row.role;
