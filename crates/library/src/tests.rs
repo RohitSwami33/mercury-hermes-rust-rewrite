@@ -820,6 +820,19 @@ fn deleting_a_chat_removes_it_from_the_database() {
 }
 
 #[test]
+fn only_visible_client_chats_change_the_active_session() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let visible = library.create_client_session(None, "Visible", None, false, |_, _| Ok(())).unwrap();
+    assert_eq!(library.active_session().unwrap().unwrap().id, visible.id);
+
+    let hidden = library.create_client_session(None, "Mobile", Some("mobile"), true, |_, _| Ok(())).unwrap();
+    assert!(hidden.hidden);
+    let reopened = Library::open(temporary.path()).unwrap();
+    assert_eq!(reopened.active_session().unwrap().unwrap().id, visible.id);
+}
+
+#[test]
 fn a_guarded_deletion_asks_inside_each_catalog_write() {
     let temporary = tempfile::tempdir().unwrap();
     let library = Library::open(temporary.path()).unwrap();
