@@ -2208,6 +2208,32 @@ async fn opencode_go_requests_carry_bearer_session_and_mercury_identity() {
 }
 
 #[tokio::test]
+async fn notes_opt_out_removes_memory_from_the_next_provider_request() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let router = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        let tx = tx.clone();
+        async move {
+            tx.send(body["tools"].clone()).unwrap();
+            sse(OPENAI_TEXT)
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut session = crate::Session::open(home.path()).unwrap();
+    let (events, _receiver) = async_channel::unbounded();
+    for enabled in [true, false, true] {
+        crate::settings::ProfileSettings::update(
+            home.path(), json!({"memory_provider":"notes", "memory_tool":enabled}).as_object().unwrap(),
+        ).unwrap();
+        session.turn(config(format!("{base}/v1")), "Hello".into(), events.clone(), crate::CancellationToken::new()).await.unwrap();
+        let tools = rx.try_recv().unwrap();
+        let advertised = tools.as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "memory");
+        assert_eq!(advertised, enabled);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn opencode_go_session_header_is_stable_per_conversation() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let recorded = seen.clone();

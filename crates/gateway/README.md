@@ -852,6 +852,10 @@ Choose a provider in Desktop under **Settings → Memory & Context**, or set `me
 
 Gateway and Desktop include the Reliquary stock plugin by default. Desktop lists it under **Capabilities → Plugins**. To build without it, pass `--no-default-features` to `cargo build -p mercury-gateway` or `cargo build -p mercury-desktop`. An explicit `reliquary` selection reports that the provider is unavailable in those builds. Reliquary's MPL-2.0 license and corresponding source links are recorded in [`RELIQUARY-NOTICE`](../../RELIQUARY-NOTICE) and packaged with official releases.
 
+A chat keeps its current persona until you refresh its context. After editing `SOUL.md`, call `session.context.refresh` on the idle chat or start a new one. Turning memory off stops note injection and memory tools. It leaves the persona and the stored notes in place.
+
+Native backups keep `SOUL.md`, `memories/MEMORY.md` and `memories/USER.md` as manual recovery copies. Restoring a backup leaves the destination's active notes and provider choice alone. Check `memory_recovery_files` and `memory_scope` in the recovery manifest. Reliquary records, project grants, approved identities and external or plugin records stay with their providers. Forward imports report provider-owned data as pending when it cannot be transferred.
+
 ### Manage private Markdown notes
 
 Send a single JSON object on standard input to the local owner's `memory.notes` method.
