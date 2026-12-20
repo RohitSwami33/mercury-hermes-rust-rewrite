@@ -1016,6 +1016,16 @@ impl Mercury {
         if let Some(target) = &interrupt {
             params["interrupt_admission_id"] = json!(target);
         }
+        // The same draft switching how it is sent would reuse the uncertain submission's identity,
+        // and the gateway would replay the original action instead of the new one. Keep the
+        // original submission and its files: the user retries that action, or edits the prompt.
+        if let Some(pending) = self.chat.pending.as_ref()
+            && pending.same_submission(&params, origin)
+            && pending.interrupts() != interrupt.is_some()
+        {
+            self.note(tr("Your last message is still being confirmed. Retry it, or edit it to send something new."));
+            return Task::none();
+        }
         let id = self
             .chat
             .pending

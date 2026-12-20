@@ -2573,6 +2573,7 @@
   ["Your chats could not be checked. What was found before is still here.", "无法检查聊天，之前找到的内容仍保留在这里。", "無法檢查聊天，之前找到的內容仍保留在這裡。"],
   ["Your conversation was copied", "已复制对话", "已複製對話"],
   ["Your experts, with their settings and memory", "每位专家都有自己的设置和记忆", "每位專家都有自己的設定與記憶"],
+  ["Your last message is still being confirmed. Retry it, or edit it to send something new.", "你的上一条消息仍在确认中。请重试它，或编辑后再发送新内容。", "你的上一則訊息仍在確認中。請重試它，或編輯後再傳送新內容。"],
   ["Your messages", "你的消息", "你的訊息"],
   ["Your personal agent", "你的私人智能体", "你的個人代理程式"],
   ["Your pet hatched! It's now your desktop pet.", "孵化成功！它现在是你的桌面宠物。", "孵化成功！它現在是你的桌面寵物。"],

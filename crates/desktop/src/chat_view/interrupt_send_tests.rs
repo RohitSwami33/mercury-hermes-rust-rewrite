@@ -122,6 +122,118 @@ fn an_interrupting_send_reuses_its_submission_identity_after_a_lost_acknowledgem
 }
 
 #[test]
+fn a_lost_acknowledgement_keeps_a_queued_send_from_switching_to_send_now() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let (mut app, _boot) = Mercury::new();
+            let (conn, host) = attach(&mut app, "keep this", Some("layout.txt")).await;
+            app.running = true;
+            app.chat.active_admission = Some("turn-one".into());
+
+            let _queued = app.update(Message::Submit(Delivery::Queue));
+            let first_id = app.chat.pending.as_ref().expect("the queued send is journaled").id.clone();
+            let first_params = app.chat.pending.as_ref().unwrap().params.clone();
+            assert!(!app.chat.pending.as_ref().unwrap().interrupts(), "the first send queued behind the reply");
+            app.chat.submitting = false; // the acknowledgement was lost; the outcome is unknown
+
+            let _switch = app.update(Message::Submit(Delivery::Interrupt));
+            let pending = app.chat.pending.as_ref().unwrap();
+            assert_eq!(pending.id, first_id, "the uncertain submission keeps its identity");
+            assert_eq!(pending.params, first_params, "and the action it was sent with");
+            assert!(!pending.interrupts(), "Send now does not repurpose a queued submission");
+            assert_eq!(app.draft_files.files.len(), 1, "its attachment stays with it");
+            assert_eq!(app.banner.as_ref().map(|b| b.text.as_str()),
+                Some(tr("Your last message is still being confirmed. Retry it, or edit it to send something new.")));
+
+            // The original action still reconciles: retrying it replays the same submission.
+            let _retry = app.update(Message::Submit(Delivery::Queue));
+            assert_eq!(app.chat.pending.as_ref().unwrap().id, first_id, "retrying the original action keeps the id");
+            conn.close();
+            host.shutdown().await.unwrap();
+        });
+    });
+}
+
+#[test]
+fn a_lost_acknowledgement_keeps_send_now_from_switching_to_the_queue() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let (mut app, _boot) = Mercury::new();
+            let (conn, host) = attach(&mut app, "replace this", Some("layout.txt")).await;
+            app.running = true;
+            app.chat.active_admission = Some("turn-one".into());
+
+            let _now = app.update(Message::Submit(Delivery::Interrupt));
+            let first_id = app.chat.pending.as_ref().unwrap().id.clone();
+            let first_params = app.chat.pending.as_ref().unwrap().params.clone();
+            assert!(app.chat.pending.as_ref().unwrap().interrupts(), "the first send was a replacement");
+            app.chat.submitting = false; // lost acknowledgement
+
+            let _switch = app.update(Message::Submit(Delivery::Queue));
+            let pending = app.chat.pending.as_ref().unwrap();
+            assert_eq!(pending.id, first_id, "the uncertain replacement keeps its identity");
+            assert_eq!(pending.params, first_params, "and the action it was sent with");
+            assert!(pending.interrupts(), "Queue does not repurpose a replacement");
+            assert_eq!(pending.params["interrupt_admission_id"], json!("turn-one"), "and its original target");
+            assert_eq!(app.draft_files.files.len(), 1, "its attachment stays with it");
+            assert_eq!(app.banner.as_ref().map(|b| b.text.as_str()),
+                Some(tr("Your last message is still being confirmed. Retry it, or edit it to send something new.")));
+            conn.close();
+            host.shutdown().await.unwrap();
+        });
+    });
+}
+
+#[test]
+fn a_queued_retry_after_a_lost_acknowledgement_keeps_its_identity() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let (mut app, _boot) = Mercury::new();
+            let (conn, host) = attach(&mut app, "queue me", None).await;
+            app.running = true;
+            app.chat.active_admission = Some("turn-one".into());
+
+            let _first = app.update(Message::Submit(Delivery::Queue));
+            let id = app.chat.pending.as_ref().unwrap().id.clone();
+            app.chat.submitting = false;
+
+            let _retry = app.update(Message::Submit(Delivery::Queue));
+            assert_eq!(app.chat.pending.as_ref().unwrap().id, id, "an unchanged queued retry keeps its id");
+            assert!(app.banner.is_none(), "the retry is not refused");
+            conn.close();
+            host.shutdown().await.unwrap();
+        });
+    });
+}
+
+#[test]
+fn an_edited_prompt_after_a_lost_acknowledgement_is_a_new_submission() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let (mut app, _boot) = Mercury::new();
+            let (conn, host) = attach(&mut app, "keep this", None).await;
+            app.running = true;
+            app.chat.active_admission = Some("turn-one".into());
+
+            let _queued = app.update(Message::Submit(Delivery::Queue));
+            let first_id = app.chat.pending.as_ref().unwrap().id.clone();
+            app.chat.submitting = false;
+
+            // Different words are a different submission, so switching mode is allowed for them.
+            app.composer = text_editor::Content::with_text("different words");
+            let _edited = app.update(Message::Submit(Delivery::Interrupt));
+            let pending = app.chat.pending.as_ref().unwrap();
+            assert_ne!(pending.id, first_id, "an edited prompt is a new submission");
+            assert!(pending.interrupts(), "and it carries the replacement it names");
+            assert_eq!(pending.params["interrupt_admission_id"], json!("turn-one"));
+            assert_eq!(pending.params["text"], json!("different words"));
+            conn.close();
+            host.shutdown().await.unwrap();
+        });
+    });
+}
+
+#[test]
 fn an_interrupting_send_is_an_ordinary_send_when_no_turn_is_running() {
     crate::interaction_tests::isolated_ui_test(|| {
         tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {

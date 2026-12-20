@@ -171,7 +171,10 @@ impl Receipt {
             }),
             None => self.attachments == candidate.attachments,
         };
+        // A replacement and a queued send are different deliveries of the same identity: replaying
+        // one as the other would return the stored receipt as if the new delivery had been admitted.
         text_matches && attachments_match && self.unattended == candidate.unattended
+            && self.priority == candidate.priority
     }
 
     fn remember_original_text(&mut self) {
@@ -1292,7 +1295,7 @@ impl Shared {
                     return Err(RpcError::new(
                         4001,
                         "admission_conflict",
-                        "Submission identity was reused with a different payload",
+                        "Submission identity was reused with a different payload or delivery",
                     ));
                 }
                 return Ok(self.admission_value(existing, &sid));

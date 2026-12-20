@@ -3339,6 +3339,51 @@ async fn an_interrupting_send_runs_before_existing_queued_work_and_alone() {
 }
 
 #[tokio::test]
+async fn replaying_a_queued_submission_as_an_interrupt_is_refused() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Replay delivery"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let head = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"delivery-head","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    let queued = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"delivery-queued","text":"behind","queued":true}))
+        .await;
+    assert_eq!(queued["status"], "queued");
+
+    // The same identity coming back as a replacement is a different delivery, not a replay.
+    let refused = client
+        .call(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"delivery-queued","text":"behind",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["reason"],
+        "admission_conflict",
+        "{refused}"
+    );
+
+    // While the stored delivery is still honoured on its own identity.
+    let replayed = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"delivery-queued","text":"behind","queued":true}))
+        .await;
+    assert_eq!(replayed["admission_id"], queued["admission_id"]);
+    assert_eq!(replayed["status"], "queued");
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_interrupting_send_waits_behind_prompts_the_user_parked() {
     let provider = Provider::start_observing_requests().await;
     let root = TempDir::new().unwrap();
