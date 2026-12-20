@@ -1049,6 +1049,10 @@ impl Mercury {
         )
     }
     fn send(&mut self) -> Task<Message> {
+        // Enter can repeat before the native attachment picker takes focus.
+        if self.picking_file() {
+            return Task::none();
+        }
         let prompt = self.composer.text().trim().to_owned();
         self.send_prompt(prompt, true)
     }
@@ -1060,7 +1064,7 @@ impl Mercury {
         self.submit_gateway_prompt(prompt, from_composer)
     }
     fn palette_context(&self) -> commands::Context {
-        commands::Context { running: self.running, composer_has_text: !self.composer.text().trim().is_empty(), queued: self.chat.pending_queue.iter().any(|entry| entry.status == "parked"), terminal_visible: self.right_pane == Some(RightPane::Terminal) }
+        commands::Context { can_attach: self.can_attach_file(), running: self.running, composer_has_text: !self.composer.text().trim().is_empty(), queued: self.chat.pending_queue.iter().any(|entry| entry.status == "parked"), terminal_visible: self.right_pane == Some(RightPane::Terminal) }
     }
     fn refresh_palette_context(&mut self) {
         let context = self.palette_context();
@@ -1074,10 +1078,9 @@ impl Mercury {
             Command::Settings => self.update(Message::Navigate(Screen::Provider)),
             Command::Capabilities => self.update(Message::Navigate(Screen::Tools)),
             Command::Artifacts => self.update(Message::Navigate(Screen::Artifacts)),
-            Command::Routines => self.update(Message::Navigate(Screen::Cron)),
-            Command::Starmap => self.update(Message::Navigate(Screen::Starmap)),
+            Command::Navigate(screen) => self.update(Message::Navigate(screen)),
             Command::OpenFolder => self.open_folder_as_project(),
-            Command::SessionsImport => self.update(Message::Navigate(Screen::Import)),
+            Command::AttachFile => widget::operation::focus(COMPOSER_ID).chain(self.attachment_action(attachments::Action::Choose)),
             Command::Models => self.update(Message::SettingsView(settings::View::Models)),
             Command::Accounts => self.update(Message::SettingsView(settings::View::Accounts)),
             Command::About => self.update(Message::Navigate(Screen::About)),
@@ -1085,7 +1088,6 @@ impl Mercury {
             Command::ToggleStatusbar=>self.update(Message::Statusbar(statusbar::Action::ToggleVisible)),
             Command::ToggleHud=>self.update(Message::Hud(hud::Action::Toggle)),
             Command::TogglePet=>self.update(Message::Overlay(overlays::Action::TogglePet)),
-            Command::PetGallery=>{ let open = self.update(Message::Navigate(Screen::Pets)); open }
             Command::FlipPanes => self.update(Message::FlipPanes),
             Command::Files => self.update(Message::Navigate(Screen::Files)),
             Command::Review => self.update(Message::Navigate(Screen::Git)),
