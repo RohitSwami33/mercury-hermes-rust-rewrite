@@ -247,9 +247,12 @@ mod identity_tests {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SocketAuth { DirectLocalToken, Ticket }
+
 #[derive(Clone)]
 pub(crate) struct Principal {
-    pub(super) stock_profile_ticket: bool,
+    pub(super) socket_auth: Option<SocketAuth>,
     pub profile: String,
     pub actor: String,
     pub grant: Option<Arc<SessionGrant>>,
@@ -258,12 +261,12 @@ pub(crate) struct Principal {
 }
 
 impl Principal {
-    pub fn full(profile: String, actor: String) -> Self { Self { stock_profile_ticket: false, profile, actor, grant: None, peer_route: None, native_route_generation: None } }
+    pub fn full(profile: String, actor: String) -> Self { Self { socket_auth: None, profile, actor, grant: None, peer_route: None, native_route_generation: None } }
     pub fn scoped(profile: String, grant: SessionGrant) -> Self {
         Self::scoped_at_route(profile, grant, crate::peer_routes::initial_route_generation())
     }
     pub fn scoped_at_route(profile: String, grant: SessionGrant, generation: u64) -> Self {
-        Self { stock_profile_ticket: false, profile, actor: grant.actor.clone(), grant: Some(Arc::new(grant)), peer_route: None, native_route_generation: Some(generation) }
+        Self { socket_auth: None, profile, actor: grant.actor.clone(), grant: Some(Arc::new(grant)), peer_route: None, native_route_generation: Some(generation) }
     }
     pub fn peer(profile: String, route: crate::peer_routes::PeerRouteGrant) -> Self {
         let actor = route.identity.actor.clone();
@@ -272,7 +275,7 @@ impl Principal {
             sessions: BTreeSet::from([route.session_id.clone()]),
             operations: BTreeSet::from([SessionOperation::Discover, SessionOperation::Read, SessionOperation::Submit]),
         };
-        Self { stock_profile_ticket: false, profile, actor, grant: Some(Arc::new(grant)), peer_route: Some(Arc::new(route)), native_route_generation: None }
+        Self { socket_auth: None, profile, actor, grant: Some(Arc::new(grant)), peer_route: Some(Arc::new(route)), native_route_generation: None }
     }
 }
 
