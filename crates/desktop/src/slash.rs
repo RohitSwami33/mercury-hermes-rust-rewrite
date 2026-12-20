@@ -648,6 +648,8 @@ fn history_request(app: &Mercury, sid: &str, branch: bool, arg: &str) -> Result<
 }
 
 fn change_history(app: &mut Mercury, branch: bool, arg: &str, clear: impl FnOnce(&mut Mercury)) -> Task<Message> {
+    // Even a rejected replacement preview supersedes the previous request.
+    if branch || arg != "confirm" { app.slash.rewind = None; }
     let Some(conn) = app.chat.connection().filter(|_| !app.chat.is_remote() && app.chat.ready && !app.running && !app.chat.submitting && !app.picking_file() && app.draft_files.pending == 0) else {
         app.error(crate::tr_format!("Open an idle local chat first.", "请先打开空闲的本地对话。", "請先開啟閒置的本機對話。"));
         return Task::none();
@@ -658,7 +660,6 @@ fn change_history(app: &mut Mercury, branch: bool, arg: &str, clear: impl FnOnce
     let (kind, method, params) = match history_request(app, &sid, branch, arg) {
         Ok(request) => request,
         Err(error) => {
-            // Never let a failed preview leave an earlier rewind armed.
             app.slash.rewind = None;
             app.error(error);
             return Task::none();
@@ -666,7 +667,6 @@ fn change_history(app: &mut Mercury, branch: bool, arg: &str, clear: impl FnOnce
     };
     clear(app);
     app.slash.history_busy = Some(epoch);
-    if !matches!(kind, HistoryChange::Rewind) { app.slash.rewind = None; }
     let worker = conn.clone();
     Task::perform(async move { worker.request(method, params).await }, move |result| {
         Message::Slash(Action::History(conn.clone(), sid.clone(), epoch, kind.clone(), result))
