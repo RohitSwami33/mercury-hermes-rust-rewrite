@@ -429,7 +429,7 @@ fn a_clipboard_read_started_before_the_gateway_went_offline_lands_nowhere() {
 }
 
 fn channel_snapshot(channel: Value) -> remote::Update {
-    remote::Update::Snapshot(json!({
+    remote::Update::snapshot(json!({
         "messages": [],
         "info": {"model": "profile-model", "generation_options": {}, "channel_model": channel},
         "running": false,
@@ -578,7 +578,7 @@ fn one_model_id_takes_its_capabilities_from_the_routes_group() {
         // A snapshot carries this window's own options, so the profile's group is the one the
         // composer would otherwise read. Each case gives the two groups opposite capabilities.
         let snapshot = |group: &str, profile_group: &str| {
-            remote::Update::Snapshot(json!({
+            remote::Update::snapshot(json!({
                 "messages": [],
                 "info": {
                     "model": "profile-model",
@@ -611,7 +611,7 @@ fn an_ungrouped_channel_route_does_not_borrow_the_profiles_group() {
         let (mut app, _boot) = Mercury::new();
         offline_remote_chat(&mut app);
         let snapshot = |profile_group: &str| {
-            remote::Update::Snapshot(json!({
+            remote::Update::snapshot(json!({
                 "messages": [],
                 "info": {
                     "model": "profile-model",
@@ -678,7 +678,7 @@ fn a_chat_without_a_channel_route_reads_the_profiles_group() {
             .collect(),
             ..Default::default()
         }];
-        let _ = app.gateway_update(remote::Update::Snapshot(json!({
+        let _ = app.gateway_update(remote::Update::snapshot(json!({
             "messages": [],
             "info": {"model": "remote-model", "generation_options": {"provider_group": "team"}},
             "running": false,
