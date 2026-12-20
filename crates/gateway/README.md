@@ -803,6 +803,10 @@ Use the private profile client to review a proposal. `skill.review.list` lists p
 
 ## Headless Telegram
 
+The stock adapter keeps every reply part in the original chat and topic. A missing reply target or deleted topic ends delivery at that part. Earlier confirmed parts stay sent. A formatting retry keeps the same destination and reply reference.
+
+Before a topic has a session, an operator can use `/stop` to cancel their own pending media in that topic. Replaying that stop leaves later uploads alone. In a running session, `/stop` still interrupts the active turn.
+
 ### Tools and approvals
 
 With the profile gateway running, add `--tools` to the configure command to use the native Telegram adapter. This enables tools for the allowlisted direct users. Mercury uses the profile's tool and approval settings. Specify an allowlisted user with `--operator-id` to answer approval requests through Telegram's inline buttons.
