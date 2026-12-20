@@ -18,6 +18,28 @@ from mercury_client.client import Event
 from mercury_client.trajectory import build_trajectory, normalize_trajectory
 
 
+from mercury_client.errors import MercuryConnectionError
+
+
+class ReplayingFakeGateway:
+    """Mimics gateway Idempotency-Key replay for reserved keys."""
+
+    def __init__(self, outcomes):
+        self.outcomes = outcomes
+        self.reserved = {}
+        self.keys_seen = []
+        self.executions = 0
+
+    def __call__(self, prompt, auto_approve=False, idempotency_key=None, **kwargs):
+        self.keys_seen.append(idempotency_key)
+        if idempotency_key in self.reserved:
+            return self.reserved[idempotency_key]
+        self.executions += 1
+        result = self.outcomes(prompt, self.executions)
+        self.reserved[idempotency_key] = result
+        return result
+
+
 class TestBatchRunner(unittest.TestCase):
     def setUp(self):
         import os
@@ -277,6 +299,130 @@ class TestBatchRunner(unittest.TestCase):
             finally:
                 if old_env_token is not None:
                     os.environ["MERCURY_GATEWAY_TOKEN"] = old_env_token
+    def test_terminal_failure_retry_uses_new_attempt_key_under_replay_fake(self):
+        dataset_file = self.root / "prompts_replay_fail.jsonl"
+        dataset_file.write_text('{"prompt":"Retry me"}\n', encoding="utf-8")
+        out_dir = self.root / "out_replay_fail"
+
+        def outcomes(prompt, execution):
+            if execution == 1:
+                return {"status": "failed", "error": "provider failed", "output": "", "events": []}
+            return {"status": "completed", "output": "retry succeeded", "events": []}
+
+        fake = ReplayingFakeGateway(outcomes)
+        runner1 = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, auto_approve=True)
+        runner1.client.run_conversation = MagicMock(side_effect=fake)
+        res1 = runner1.run()
+        self.assertEqual(res1["failed_count"], 1)
+        self.assertEqual(fake.executions, 1)
+
+        ckpt1 = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+        batch_id = ckpt1["batch_id"]
+        row_key = next(iter(ckpt1["admitted_runs"]))
+        self.assertEqual(ckpt1["admitted_runs"][row_key]["terminal"], True)
+        self.assertEqual(ckpt1["admitted_runs"][row_key]["status"], "failed")
+
+        runner2 = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, resume=True, auto_approve=True)
+        runner2.client.run_conversation = MagicMock(side_effect=fake)
+        res2 = runner2.run()
+        self.assertEqual(res2["completed_count"], 1)
+        self.assertEqual(res2["failed_count"], 0)
+        self.assertEqual(len(fake.keys_seen), 2)
+        self.assertNotEqual(fake.keys_seen[0], fake.keys_seen[1])
+        self.assertEqual(fake.executions, 2)
+
+        ckpt2 = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+        self.assertEqual(ckpt2["batch_id"], batch_id)
+        self.assertIn("-attempt-1", fake.keys_seen[1])
+
+    def test_uncertain_outcome_reuses_attempt_key_and_durable_batch_identity(self):
+        dataset_file = self.root / "prompts_uncertain.jsonl"
+        dataset_file.write_text('{"prompt":"Recover me"}\n', encoding="utf-8")
+        out_dir = self.root / "out_uncertain"
+
+        reserved = {}
+        keys_seen = []
+
+        def fake(prompt, auto_approve=False, idempotency_key=None, **kwargs):
+            keys_seen.append(idempotency_key)
+            if idempotency_key not in reserved:
+                reserved[idempotency_key] = {
+                    "status": "completed",
+                    "output": "recovered after uncertain",
+                    "events": [],
+                }
+                raise MercuryConnectionError("connection dropped after admission")
+            return reserved[idempotency_key]
+
+        runner1 = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, auto_approve=True)
+        runner1.client.run_conversation = MagicMock(side_effect=fake)
+        res1 = runner1.run()
+        self.assertEqual(res1["failed_count"], 1)
+        ckpt1 = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+        batch_id = ckpt1["batch_id"]
+        row_key = next(iter(ckpt1["admitted_runs"]))
+        self.assertEqual(ckpt1["admitted_runs"][row_key]["terminal"], False)
+        self.assertEqual(ckpt1["admitted_runs"][row_key]["uncertain"], True)
+
+        runner2 = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, resume=True, auto_approve=True)
+        runner2.client.run_conversation = MagicMock(side_effect=fake)
+        res2 = runner2.run()
+        self.assertEqual(res2["completed_count"], 1)
+        self.assertEqual(len(keys_seen), 2)
+        self.assertEqual(keys_seen[0], keys_seen[1])
+        ckpt2 = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+        self.assertEqual(ckpt2["batch_id"], batch_id)
+
+    def test_separate_output_dirs_same_input_use_distinct_batch_identities(self):
+        dataset_file = self.root / "prompts_separate.jsonl"
+        dataset_file.write_text('{"prompt":"Same input"}\n', encoding="utf-8")
+        out_a = self.root / "out_a"
+        out_b = self.root / "out_b"
+
+        def outcomes(prompt, execution):
+            return {"status": "completed", "output": f"run-{execution}", "events": []}
+
+        fake = ReplayingFakeGateway(outcomes)
+        runner_a = BatchRunner(dataset_file=dataset_file, run_name="same_run", output_dir=out_a, auto_approve=True)
+        runner_b = BatchRunner(dataset_file=dataset_file, run_name="same_run", output_dir=out_b, auto_approve=True)
+        runner_a.client.run_conversation = MagicMock(side_effect=fake)
+        runner_b.client.run_conversation = MagicMock(side_effect=fake)
+
+        res_a = runner_a.run()
+        res_b = runner_b.run()
+        self.assertEqual(res_a["completed_count"], 1)
+        self.assertEqual(res_b["completed_count"], 1)
+        self.assertEqual(fake.executions, 2)
+        self.assertNotEqual(fake.keys_seen[0], fake.keys_seen[1])
+
+        ckpt_a = json.loads((out_a / "checkpoint.json").read_text(encoding="utf-8"))
+        ckpt_b = json.loads((out_b / "checkpoint.json").read_text(encoding="utf-8"))
+        self.assertNotEqual(ckpt_a["batch_id"], ckpt_b["batch_id"])
+        lines_a = [json.loads(line) for line in (out_a / "trajectories.jsonl").read_text(encoding="utf-8").strip().splitlines()]
+        lines_b = [json.loads(line) for line in (out_b / "trajectories.jsonl").read_text(encoding="utf-8").strip().splitlines()]
+        self.assertEqual(lines_a[0]["conversations"][-1]["value"], "run-1")
+        self.assertEqual(lines_b[0]["conversations"][-1]["value"], "run-2")
+
+    def test_trajectory_does_not_count_tool_starts_as_provider_api_calls(self):
+        events = [
+            Event(id="1", event="tool.started", data={"tool": "terminal", "tool_id": "t1", "preview": "ls"}),
+            Event(id="2", event="tool.completed", data={"tool": "terminal", "tool_id": "t1", "preview": "files", "error": False}),
+        ]
+        traj = build_trajectory(
+            prompt_index=0,
+            prompt="List files",
+            events=events,
+            terminal_state={"status": "completed", "output": "done"},
+        )
+        self.assertIsNone(traj["api_calls"])
+        traj_with_usage = build_trajectory(
+            prompt_index=0,
+            prompt="List files",
+            events=events,
+            terminal_state={"status": "completed", "output": "done", "usage": {"api_calls": 2}},
+        )
+        self.assertEqual(traj_with_usage["api_calls"], 2)
+
 
 
 if __name__ == "__main__":

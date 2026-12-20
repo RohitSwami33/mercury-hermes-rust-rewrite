@@ -125,6 +125,68 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'{"status":"completed","output":"approval stream result","receipt":{"status":"terminal"}}\n')
             return
 
+        if self.path.startswith("/v1/runs/run-parked/events"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            payload = (
+                b"id: p1\n"
+                b"event: run.started\n"
+                b'data: {"run_id":"run-parked"}\n\n'
+                b"id: p2\n"
+                b"event: run.parked\n"
+                b'data: {"status":"parked","output":"","error":"owner parked this turn","receipt":{"status":"parked"}}\n\n'
+            )
+            self.wfile.write(payload)
+            return
+
+        if self.path.startswith("/v1/runs/run-parked"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            if not hasattr(MockGatewayHandler, "parked_polls"):
+                MockGatewayHandler.parked_polls = 0
+            MockGatewayHandler.parked_polls += 1
+            if MockGatewayHandler.parked_polls == 1:
+                self.wfile.write(b'{"status":"started","pending_controls":[]}\n')
+            else:
+                self.wfile.write(b'{"status":"parked","output":"","error":"owner parked this turn","receipt":{"status":"parked"},"pending_controls":[]}\n')
+            return
+
+        if self.path.startswith("/v1/runs/run-snapshot-approval/events"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            snapshot = (
+                b"id: snap1\n"
+                b"event: run.snapshot\n"
+                b'data: {"run_id":"run-snapshot-approval","status":"waiting_for_approval","pending_controls":[{"kind":"approval","prompt_id":"snap_p1","request_id":"snap_p1","execution_generation":3,"choices":["once","deny"],"tool_name":"file"}],"output":"","receipt":{"status":"started"},"required":true}\n\n'
+            )
+            self.wfile.write(snapshot)
+            self.wfile.flush()
+            for _ in range(100):
+                if getattr(MockGatewayHandler, "snapshot_approval_posts", 0) > 0:
+                    break
+                time.sleep(0.02)
+            if getattr(MockGatewayHandler, "snapshot_approval_posts", 0) > 0:
+                self.wfile.write(
+                    b"id: snap2\n"
+                    b"event: run.completed\n"
+                    b'data: {"status":"completed","output":"snapshot approved","receipt":{"status":"terminal"}}\n\n'
+                )
+                self.wfile.flush()
+            return
+
+        if self.path.startswith("/v1/runs/run-snapshot-approval"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            if getattr(MockGatewayHandler, "snapshot_approval_posts", 0) > 0:
+                self.wfile.write(b'{"status":"completed","output":"snapshot approved","receipt":{"status":"terminal"}}\n')
+            else:
+                self.wfile.write(b'{"status":"started","pending_controls":[]}\n')
+            return
+
         if self.path.startswith("/v1/runs/run-timeout-ping/events"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -238,6 +300,16 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
             return
 
 
+        if self.path.startswith("/v1/runs/run-snapshot-approval/approval"):
+            if not hasattr(MockGatewayHandler, "snapshot_approval_posts"):
+                MockGatewayHandler.snapshot_approval_posts = 0
+            MockGatewayHandler.snapshot_approval_posts += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}\n')
+            return
+
         if self.path.startswith("/v1/runs/run-poll-replay-approval/approval"):
             if not hasattr(MockGatewayHandler, "approval_posts"):
                 MockGatewayHandler.approval_posts = 0
@@ -281,6 +353,20 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(b'{"run_id":"run-poll-replay-clarify","session_id":"s-1","admission_id":"a-1"}\n')
+                return
+
+            if "parked-stream" in inp:
+                self.send_response(202)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"run_id":"run-parked","session_id":"s-1","admission_id":"a-1"}\n')
+                return
+
+            if "snapshot-approval" in inp:
+                self.send_response(202)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"run_id":"run-snapshot-approval","session_id":"s-1","admission_id":"a-1"}\n')
                 return
 
             if "fast-terminal" in inp:
@@ -421,6 +507,38 @@ class TestMercuryClient(unittest.TestCase):
         self.assertEqual(turn_clar["status"], "completed")
         self.assertEqual(clar_callback_count, 1, "on_clarify must be called exactly once")
         self.assertEqual(MockGatewayHandler.clarify_posts, 1, "respond_clarify must be posted exactly once")
+
+    def test_parked_stream_settles_without_timeout(self):
+        MockGatewayHandler.parked_polls = 0
+        started = time.monotonic()
+        turn = self.client.run_conversation("parked-stream", timeout=2.0)
+        elapsed = time.monotonic() - started
+        self.assertEqual(turn["status"], "parked")
+        self.assertLess(elapsed, 1.5, f"parked stream hung for {elapsed:.2f}s")
+        self.assertTrue(any(e.event == "run.parked" for e in turn["events"]))
+
+    def test_snapshot_approval_is_settled_without_timeout(self):
+        MockGatewayHandler.snapshot_approval_posts = 0
+        callbacks = []
+
+        def on_approval(prompt_id, gen, choices, tool_name=None):
+            callbacks.append((prompt_id, gen, tool_name))
+            return "once"
+
+        started = time.monotonic()
+        turn = self.client.run_conversation(
+            "snapshot-approval",
+            auto_approve=False,
+            on_approval=on_approval,
+            timeout=2.0,
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(turn["status"], "completed")
+        self.assertEqual(turn["final_response"], "snapshot approved")
+        self.assertLess(elapsed, 1.5, f"snapshot approval hung for {elapsed:.2f}s")
+        self.assertEqual(callbacks, [("snap_p1", 3, "file")])
+        self.assertEqual(MockGatewayHandler.snapshot_approval_posts, 1)
+
 
 
 if __name__ == "__main__":

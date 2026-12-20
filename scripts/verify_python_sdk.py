@@ -76,8 +76,8 @@ class MockProviderHandler(BaseHTTPRequestHandler):
                                     "index": 0,
                                     "id": "gateway_clock_call_1",
                                     "function": {
-                                        "name": "get_current_time",
-                                        "arguments": "{}",
+                                        "name": "terminal",
+                                        "arguments": "{\"command\":\"echo fixture\"}",
                                     },
                                 }
                             ]
@@ -356,15 +356,15 @@ def test_agent_tool_restrictions_and_concurrent_jobs(gateway_exe: Path, provider
     gw_proc_b, info_b = _start_gateway(gateway_exe, profile_b, provider_url, token_b)
 
     try:
-        # Test AIAgent on Profile A with disabled_toolsets=["get_current_time"]
+        # Test AIAgent on Profile A with disabled_toolsets=["terminal"]
         agent = AIAgent(
             base_url=info_a["http_url"],
             api_key=token_a,
-            disabled_toolsets=["get_current_time"],
+            disabled_toolsets=["terminal"],
             auto_approve=True,
         )
         res = agent.chat("read-clock")
-        # When get_current_time was requested, agent denied approval, so execution finished without tool
+        # When terminal was requested, agent denied approval, so execution finished without tool
         assert "Clock read successfully." not in res
 
         # Test Concurrent Profile-Scoped Jobs with their own credentials

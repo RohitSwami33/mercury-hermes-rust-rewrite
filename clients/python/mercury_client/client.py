@@ -341,28 +341,97 @@ class MercuryClient:
         on_approval: Callable[[str, int, list[str]], str] | None = None,
         on_clarify: Callable[[str, int, str], str] | None = None,
     ) -> dict[str, Any]:
-        """Drive a conversation turn, handling streaming events and approvals."""
+        """Drive a conversation turn, handling streaming events, snapshots and approvals."""
         start = self.start_run(prompt, session_id=session_id, queued=queued, idempotency_key=idempotency_key)
         run_id = start["run_id"]
         active_session = start.get("session_id", session_id)
         deadline = time.monotonic() + timeout
 
+        terminal_statuses = ("completed", "failed", "cancelled", "interrupted", "parked")
+        terminal_events = ("run.completed", "run.failed", "run.cancelled", "run.interrupted", "run.parked")
         events_collected: list[Event] = []
         last_cursor: str | None = None
         settled_approvals: set[tuple[str, int]] = set()
         settled_clarifications: set[tuple[str, int]] = set()
 
+        def control_view(raw: Any) -> dict[str, Any]:
+            if not isinstance(raw, dict):
+                return {}
+            payload = raw.get("payload")
+            merged = dict(payload) if isinstance(payload, dict) else {}
+            for key, value in raw.items():
+                if key != "payload":
+                    merged[key] = value
+            return merged
+
+        def settle_control(raw: Any, default_kind: str | None = None) -> None:
+            ctrl = control_view(raw)
+            kind = ctrl.get("kind") or default_kind
+            is_clarification = kind == "clarification" or (
+                kind != "approval"
+                and ctrl.get("prompt_id") is None
+                and ctrl.get("request_id") is not None
+            )
+
+            if is_clarification:
+                req_id = ctrl.get("request_id") or ctrl.get("prompt_id")
+                if req_id is None:
+                    return
+                gen = int(ctrl.get("execution_generation", 0))
+                key = (str(req_id), gen)
+                if key in settled_clarifications:
+                    return
+                settled_clarifications.add(key)
+                question = str(ctrl.get("question", ""))
+                if on_clarify:
+                    answer = on_clarify(str(req_id), gen, question)
+                    self.respond_clarify(run_id, str(req_id), gen, answer=answer)
+                else:
+                    raise MercuryClarificationRequired(
+                        request_id=str(req_id),
+                        execution_generation=gen,
+                        question=question,
+                        payload=ctrl,
+                    )
+                return
+
+            prompt_id = ctrl.get("prompt_id") or ctrl.get("request_id")
+            if prompt_id is None:
+                return
+            gen = int(ctrl.get("execution_generation", 0))
+            key = (str(prompt_id), gen)
+            if key in settled_approvals:
+                return
+            settled_approvals.add(key)
+            choices = ctrl.get("choices") or ["once", "deny"]
+            tool_name = ctrl.get("tool_name") or ctrl.get("tool") or ctrl.get("name")
+            if on_approval:
+                try:
+                    choice = on_approval(str(prompt_id), gen, choices, tool_name)
+                except TypeError:
+                    choice = on_approval(str(prompt_id), gen, choices)
+                self.respond_approval(run_id, str(prompt_id), gen, choice=choice)
+            elif auto_approve:
+                self.respond_approval(run_id, str(prompt_id), gen, choice="once")
+            else:
+                raise MercuryApprovalRequired(
+                    prompt_id=str(prompt_id),
+                    execution_generation=gen,
+                    choices=choices,
+                    payload=ctrl,
+                )
+
         while time.monotonic() < deadline:
             poll = self.get_run(run_id)
             status = poll.get("status")
 
-            if status in ("completed", "failed", "cancelled", "interrupted"):
+            if status in terminal_statuses:
                 # If the run was already terminal on first poll, still recover retained events
                 if not events_collected:
                     try:
                         for ev in self.stream_events(run_id, cursor=None, deadline=deadline):
                             events_collected.append(ev)
-                            if ev.event in ("run.completed", "run.failed", "run.cancelled", "run.interrupted"):
+                            if ev.event in terminal_events:
                                 break
                     except Exception:
                         pass
@@ -378,56 +447,11 @@ class MercuryClient:
                     "events": events_collected,
                 }
 
-            # Check for parked controls from poll
-            if status == "waiting_for_approval":
-                controls = poll.get("pending_controls", [])
-                if controls:
-                    ctrl = controls[0]
-                    prompt_id = ctrl.get("prompt_id") or ctrl.get("request_id")
-                    gen = int(ctrl.get("execution_generation", 0))
-                    key = (str(prompt_id), gen)
-                    if key not in settled_approvals:
-                        settled_approvals.add(key)
-                        choices = ctrl.get("choices") or ["once", "deny"]
-                        tool_name = ctrl.get("tool_name") or ctrl.get("tool") or ctrl.get("name")
-                        if on_approval:
-                            try:
-                                choice = on_approval(str(prompt_id), gen, choices, tool_name)
-                            except TypeError:
-                                choice = on_approval(str(prompt_id), gen, choices)
-                            self.respond_approval(run_id, str(prompt_id), gen, choice=choice)
-                        elif auto_approve and prompt_id:
-                            self.respond_approval(run_id, str(prompt_id), gen, choice="once")
-                        else:
-                            raise MercuryApprovalRequired(
-                                prompt_id=str(prompt_id),
-                                execution_generation=gen,
-                                choices=choices,
-                                payload=ctrl,
-                            )
+            # Settle any parked controls reported by polling (approval or clarification).
+            for ctrl in poll.get("pending_controls") or []:
+                settle_control(ctrl)
 
-            if status == "waiting_for_clarification":
-                controls = poll.get("pending_controls", [])
-                if controls:
-                    ctrl = controls[0]
-                    req_id = ctrl.get("request_id")
-                    gen = int(ctrl.get("execution_generation", 0))
-                    key = (str(req_id), gen)
-                    if key not in settled_clarifications:
-                        settled_clarifications.add(key)
-                        question = ctrl.get("question", "")
-                        if on_clarify:
-                            answer = on_clarify(str(req_id), gen, question)
-                            self.respond_clarify(run_id, str(req_id), gen, answer=answer)
-                        else:
-                            raise MercuryClarificationRequired(
-                                request_id=str(req_id),
-                                execution_generation=gen,
-                                question=question,
-                                payload=ctrl,
-                            )
-
-            # Consume stream events live, resolving approvals and clarifications as they arrive
+            # Consume stream events live, resolving approvals/clarifications and snapshot controls.
             try:
                 for event in self.stream_events(run_id, cursor=last_cursor, deadline=deadline):
                     events_collected.append(event)
@@ -435,48 +459,16 @@ class MercuryClient:
                         last_cursor = event.id
 
                     if event.event == "approval.request":
-                        req_id = event.data.get("request_id") or event.data.get("payload", {}).get("prompt_id") or event.data.get("prompt_id")
-                        gen = int(event.data.get("execution_generation", event.data.get("payload", {}).get("execution_generation", 0)))
-                        key = (str(req_id), gen)
-                        if key not in settled_approvals:
-                            settled_approvals.add(key)
-                            choices = event.data.get("choices") or event.data.get("payload", {}).get("choices", ["once", "deny"])
-                            tool_name = event.data.get("tool_name") or event.data.get("tool") or event.data.get("payload", {}).get("tool_name") or event.data.get("payload", {}).get("name")
-                            if on_approval:
-                                try:
-                                    choice = on_approval(str(req_id), gen, choices, tool_name)
-                                except TypeError:
-                                    choice = on_approval(str(req_id), gen, choices)
-                                self.respond_approval(run_id, str(req_id), gen, choice=choice)
-                            elif auto_approve and req_id:
-                                self.respond_approval(run_id, str(req_id), gen, choice="once")
-                            else:
-                                raise MercuryApprovalRequired(
-                                    prompt_id=str(req_id),
-                                    execution_generation=gen,
-                                    choices=choices,
-                                    payload=event.data,
-                                )
-
+                        settle_control(event.data, default_kind="approval")
                     elif event.event == "clarify.request":
-                        req_id = event.data.get("request_id") or event.data.get("payload", {}).get("request_id")
-                        gen = int(event.data.get("execution_generation", event.data.get("payload", {}).get("execution_generation", 0)))
-                        key = (str(req_id), gen)
-                        if key not in settled_clarifications:
-                            settled_clarifications.add(key)
-                            question = event.data.get("question") or event.data.get("payload", {}).get("question", "")
-                            if on_clarify:
-                                answer = on_clarify(str(req_id), gen, question)
-                                self.respond_clarify(run_id, str(req_id), gen, answer=answer)
-                            else:
-                                raise MercuryClarificationRequired(
-                                    request_id=str(req_id),
-                                    execution_generation=gen,
-                                    question=question,
-                                    payload=event.data,
-                                )
-
-                    elif event.event in ("run.completed", "run.failed", "run.cancelled", "run.interrupted"):
+                        settle_control(event.data, default_kind="clarification")
+                    elif event.event == "run.snapshot":
+                        snapshot = event.data if isinstance(event.data, dict) else {}
+                        for ctrl in snapshot.get("pending_controls") or []:
+                            settle_control(ctrl)
+                        if snapshot.get("status") in terminal_statuses:
+                            break
+                    elif event.event in terminal_events:
                         break
             except MercuryConnectionError:
                 pass  # Gateway may be processing or restarting; fall back to poll loop tick

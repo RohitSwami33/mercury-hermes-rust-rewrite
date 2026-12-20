@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import uuid
 from typing import Any
 
 from .client import MercuryClient
@@ -55,6 +56,7 @@ class BatchRunner:
             data_dir=data_dir,
         )
         self.admitted_runs: dict[str, dict[str, Any]] = {}
+        self.batch_id: str | None = None
 
     def _hash_prompt(self, text: str) -> str:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -95,9 +97,14 @@ class BatchRunner:
                     # Migrate legacy checkpoints that previously serialized credentials.
                     ckpt.pop("token", None)
                     checkpoint_file.write_text(json.dumps(ckpt, indent=2), encoding="utf-8")
-                self.admitted_runs = ckpt.get("admitted_runs", {})
-                if self.client.base_url == "http://127.0.0.1:8080" and ckpt.get("base_url"):
-                    self.client.base_url = ckpt["base_url"]
+                if isinstance(ckpt, dict):
+                    stored_batch_id = ckpt.get("batch_id")
+                    if isinstance(stored_batch_id, str) and stored_batch_id:
+                        self.batch_id = stored_batch_id
+                    admitted = ckpt.get("admitted_runs", {})
+                    self.admitted_runs = admitted if isinstance(admitted, dict) else {}
+                    if self.client.base_url == "http://127.0.0.1:8080" and ckpt.get("base_url"):
+                        self.client.base_url = ckpt["base_url"]
             except Exception:
                 self.admitted_runs = {}
 
@@ -131,9 +138,13 @@ class BatchRunner:
 
         return completed_keys, records_by_row
 
+    def _attempt_key(self, row_key: str, attempt: int) -> str:
+        return f"mercury-batch-{self.batch_id}-{row_key}-attempt-{attempt}"
+
     def _save_checkpoint(self, completed_keys: set[str], total: int) -> None:
         checkpoint_file = self.output_dir / "checkpoint.json"
         data = {
+            "batch_id": self.batch_id,
             "completed_row_keys": sorted(completed_keys),
             "admitted_runs": self.admitted_runs,
             "base_url": self.client.base_url,
@@ -153,6 +164,9 @@ class BatchRunner:
 
         if self.resume:
             completed_keys, records_by_row = self._load_state(dataset)
+
+        if not self.batch_id:
+            self.batch_id = uuid.uuid4().hex
 
         if not self.client.token:
             raise MercuryError("Authentication token is required for batch runner execution; pass token or set MERCURY_GATEWAY_TOKEN")
@@ -186,27 +200,64 @@ class BatchRunner:
                 prompt_hash = item["_hash"]
                 row_key = f"{prompt_idx}:{prompt_hash}"
 
-                # Persist per-row idempotency key and admission
-                idempotency_key = f"mercury-batch-{self.run_name}-{prompt_idx}-{prompt_hash[:16]}"
-                admitted = self.admitted_runs.get(row_key, {})
-                if "idempotency_key" not in admitted:
-                    admitted["idempotency_key"] = idempotency_key
-                    self.admitted_runs[row_key] = admitted
-
+                # Persist durable batch identity, attempt number and idempotency key.
+                admitted = dict(self.admitted_runs.get(row_key, {}))
+                if admitted and "terminal" not in admitted and "uncertain" not in admitted:
+                    # Migrate legacy checkpoints: infer terminal outcome from recorded attempts.
+                    matching_attempts = [
+                        att for att in records_by_row.get(prompt_idx, [])
+                        if self._extract_prompt_hash(att) == prompt_hash
+                    ]
+                    if matching_attempts:
+                        last_attempt = matching_attempts[-1]
+                        admitted["status"] = "completed" if last_attempt.get("completed") else "failed"
+                        admitted["terminal"] = True
+                if admitted.get("terminal") is True and admitted.get("status") != "completed":
+                    # A confirmed non-success outcome is terminal in the idempotency ledger:
+                    # an explicit retry starts a fresh attempt under a new key.
+                    admitted = {
+                        "attempt": int(admitted.get("attempt", 0)) + 1,
+                        "terminal": False,
+                        "uncertain": False,
+                        "status": "pending",
+                    }
+                elif not admitted:
+                    admitted = {
+                        "attempt": 0,
+                        "terminal": False,
+                        "uncertain": False,
+                        "status": "pending",
+                    }
+                else:
+                    admitted.setdefault("attempt", 0)
+                    admitted.setdefault("terminal", False)
+                    admitted.setdefault("uncertain", False)
+                if not admitted.get("idempotency_key"):
+                    admitted["idempotency_key"] = self._attempt_key(row_key, int(admitted.get("attempt", 0)))
+                self.admitted_runs[row_key] = admitted
                 self._save_checkpoint(completed_keys, total_samples)
 
                 try:
                     turn = self.client.run_conversation(
                         prompt=prompt_text,
                         auto_approve=self.auto_approve,
-                        idempotency_key=admitted.get("idempotency_key", idempotency_key),
+                        idempotency_key=admitted["idempotency_key"],
                     )
                     status = turn.get("status", "completed")
                     admitted["run_id"] = turn.get("run_id")
                     admitted["session_id"] = turn.get("session_id")
                     admitted["admission_id"] = turn.get("admission_id")
+                    admitted["status"] = status
+                    admitted["terminal"] = status in ("completed", "failed", "cancelled", "interrupted", "parked")
+                    admitted["uncertain"] = False
                     self.admitted_runs[row_key] = admitted
                 except MercuryError as exc:
+                    # Outcome is uncertain: keep the same attempt key so resume can
+                    # recover or replay the admitted run instead of duplicating it.
+                    admitted["status"] = "uncertain"
+                    admitted["terminal"] = False
+                    admitted["uncertain"] = True
+                    self.admitted_runs[row_key] = admitted
                     turn = {
                         "status": "failed",
                         "error": str(exc),
@@ -215,6 +266,10 @@ class BatchRunner:
                     }
                     status = "failed"
                 except Exception as exc:
+                    admitted["status"] = "uncertain"
+                    admitted["terminal"] = False
+                    admitted["uncertain"] = True
+                    self.admitted_runs[row_key] = admitted
                     turn = {
                         "status": "failed",
                         "error": f"Unexpected client exception: {exc}",
@@ -222,6 +277,8 @@ class BatchRunner:
                         "output": "",
                     }
                     status = "failed"
+
+                self._save_checkpoint(completed_keys, total_samples)
 
                 traj = build_trajectory(
                     prompt_index=prompt_idx,

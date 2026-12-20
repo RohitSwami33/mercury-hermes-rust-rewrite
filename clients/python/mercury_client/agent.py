@@ -56,30 +56,89 @@ class AIAgent:
         )
         self.current_session_id: str | None = None
         self._permitted_tools: set[str] | None = None
+        self._denied_tools: set[str] = set()
+        self._has_tool_policy = enabled_toolsets is not None or disabled_toolsets is not None
 
     def _resolve_permitted_tools(self) -> set[str]:
-        """Validate and resolve permitted tools against the profile's configured toolsets."""
+        """Validate and resolve tool/toolset restrictions against the gateway catalog."""
         if self._permitted_tools is not None:
             return self._permitted_tools
 
         try:
-            profile_toolsets = {t["name"]: t.get("enabled", True) for t in self.client.get_toolsets()}
-        except Exception:
-            profile_toolsets = {}
+            rows = self.client.get_toolsets()
+        except Exception as exc:
+            if self._has_tool_policy:
+                raise ValueError("Cannot verify tool restrictions because the gateway toolsets could not be loaded") from exc
+            rows = []
+
+        groups: dict[str, dict[str, Any]] = {}
+        all_tools: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            raw_tools = row.get("tools")
+            if isinstance(raw_tools, list):
+                tools = {str(tool) for tool in raw_tools if isinstance(tool, str) and tool}
+            else:
+                tools = set()
+            if not tools:
+                tools = {name}
+            groups[name] = {"enabled": bool(row.get("enabled", True)), "tools": tools}
+            all_tools |= tools
+
+        known_names = set(groups) | all_tools
+        tool_groups: dict[str, list[str]] = {}
+        for group_name, info in groups.items():
+            for tool in info["tools"]:
+                tool_groups.setdefault(tool, []).append(group_name)
+
+        for policy_name, entries in (
+            ("enabled_toolsets", self.enabled_toolsets),
+            ("disabled_toolsets", self.disabled_toolsets),
+        ):
+            for entry in entries or []:
+                if entry not in known_names:
+                    raise ValueError(
+                        f"{policy_name} entry '{entry}' is not a tool or toolset exposed by this gateway"
+                    )
 
         if self.enabled_toolsets is not None:
-            for tool in self.enabled_toolsets:
-                if tool in profile_toolsets and not profile_toolsets[tool]:
-                    raise ValueError(f"Requested toolset '{tool}' is disabled on target profile")
-            permitted = set(self.enabled_toolsets)
+            permitted: set[str] = set()
+            for entry in self.enabled_toolsets:
+                if entry in groups:
+                    if not groups[entry]["enabled"]:
+                        raise ValueError(f"Requested toolset '{entry}' is disabled on target profile")
+                    permitted |= groups[entry]["tools"]
+                else:
+                    owning_groups = tool_groups.get(entry, [])
+                    if owning_groups and not any(groups[group]["enabled"] for group in owning_groups):
+                        raise ValueError(f"Requested tool '{entry}' belongs to a disabled toolset on target profile")
+                    permitted.add(entry)
         else:
-            permitted = {k for k, v in profile_toolsets.items() if v} if profile_toolsets else set()
+            permitted = set()
+            for info in groups.values():
+                if info["enabled"]:
+                    permitted |= info["tools"]
 
-        if self.disabled_toolsets is not None:
-            permitted -= set(self.disabled_toolsets)
+        denied: set[str] = set()
+        for entry in self.disabled_toolsets or []:
+            if entry in groups:
+                denied |= groups[entry]["tools"]
+            else:
+                denied.add(entry)
 
+        permitted -= denied
+        self._denied_tools = denied
         self._permitted_tools = permitted
         return self._permitted_tools
+
+    def _tool_allowed(self, tool_name: str) -> bool:
+        if self._has_tool_policy:
+            return tool_name in self._permitted_tools and tool_name not in self._denied_tools
+        return True
 
     def chat(self, message: str) -> str:
         """Send a message and return the assistant's final text reply."""
@@ -102,7 +161,7 @@ class AIAgent:
         if task_id:
             raise ValueError("Mercury public session API does not support caller-supplied task_id")
 
-        permitted = self._resolve_permitted_tools()
+        self._resolve_permitted_tools()
 
         target_session = session_id or self.current_session_id
         if target_session is None:
@@ -110,31 +169,18 @@ class AIAgent:
             target_session = created.get("id") or created.get("session_id")
             self.current_session_id = target_session
 
-        turn_run_id = ""
-
         def on_approval(request_id: str, gen: int, choices: list[str], tool_name: str | None = None) -> str:
-            resolved_tool = tool_name
-            if not resolved_tool:
-                try:
-                    poll = self.client.get_run(turn_run_id or request_id)
-                    for ctrl in poll.get("pending_controls", []):
-                        if ctrl.get("prompt_id") == request_id or ctrl.get("request_id") == request_id:
-                            resolved_tool = ctrl.get("tool_name") or ctrl.get("tool") or ctrl.get("name")
-                            break
-                except Exception:
-                    pass
-
-            if resolved_tool:
-                if self.disabled_toolsets and resolved_tool in self.disabled_toolsets:
+            if tool_name:
+                if not self._tool_allowed(tool_name):
                     return "deny"
-                if self.enabled_toolsets is not None and resolved_tool not in permitted:
-                    return "deny"
+            elif self._has_tool_policy:
+                # Never fall through to auto-approval when a restricted tool's identity is unresolved.
+                return "deny"
 
             if self.auto_approve:
                 return "once"
             raise MercuryApprovalRequired(prompt_id=request_id, execution_generation=gen, choices=choices)
 
-        # Bind run_id dynamically during start or polling if needed
         turn_result = self.client.run_conversation(
             prompt=user_message,
             session_id=target_session,

@@ -134,6 +134,118 @@ class TestAIAgent(unittest.TestCase):
         self.assertEqual(messages[0], {"role": "user", "content": "Hello"})
         self.assertEqual(messages[1], {"role": "assistant", "content": "Hello there!"})
 
+    def _make_real_toolsets(self, file_enabled=True, terminal_enabled=True):
+        return [
+            {
+                "name": "file",
+                "description": "Read and change files",
+                "tool_count": 5,
+                "enabled": file_enabled,
+                "tools": ["list_directory", "read_file", "write_file", "patch", "search_files"],
+            },
+            {
+                "name": "terminal",
+                "description": "Run commands",
+                "tool_count": 2,
+                "enabled": terminal_enabled,
+                "tools": ["terminal", "process_manage"],
+            },
+            {
+                "name": "skills",
+                "description": "Skills",
+                "tool_count": 3,
+                "enabled": True,
+                "tools": ["skills_list", "skill_view", "skill_manage"],
+            },
+            {
+                "name": "memory",
+                "description": "Memory",
+                "tool_count": 1,
+                "enabled": True,
+                "tools": ["memory"],
+            },
+        ]
+
+    def _approval_choice(self, agent, toolsets, tool_name):
+        agent.client.get_toolsets = MagicMock(return_value=toolsets)
+        agent.client.create_session = MagicMock(return_value={"id": "s-1"})
+        captured = {}
+
+        def fake_run_conversation(prompt, session_id=None, auto_approve=False, on_approval=None, **kwargs):
+            captured["on_approval"] = on_approval
+            captured["get_run"] = agent.client.get_run
+            on_approval("p-1", 1, ["once", "deny"], tool_name)
+            return {
+                "final_response": "done",
+                "session_id": "s-1",
+                "run_id": "r-1",
+                "status": "completed",
+                "events": [],
+            }
+
+        agent.client.run_conversation = MagicMock(side_effect=fake_run_conversation)
+        agent.run_conversation("test")
+        return captured["on_approval"]("p-1", 1, ["once", "deny"], tool_name)
+
+    def test_real_toolset_shape_disabled_file_group_denies_file_tools(self):
+        toolsets = self._make_real_toolsets()
+        agent = AIAgent(model="fixture-model", disabled_toolsets=["file"], auto_approve=True)
+        self.assertEqual(self._approval_choice(agent, toolsets, "read_file"), "deny")
+        self.assertEqual(self._approval_choice(agent, toolsets, "write_file"), "deny")
+        self.assertEqual(self._approval_choice(agent, toolsets, "terminal"), "once")
+
+    def test_real_toolset_shape_enabled_file_group_permits_file_tools(self):
+        toolsets = self._make_real_toolsets()
+        agent = AIAgent(model="fixture-model", enabled_toolsets=["file"], auto_approve=True)
+        self.assertEqual(self._approval_choice(agent, toolsets, "read_file"), "once")
+        self.assertEqual(self._approval_choice(agent, toolsets, "terminal"), "deny")
+
+    def test_disabled_terminal_group_denies_terminal_and_process_manage(self):
+        toolsets = self._make_real_toolsets()
+        agent = AIAgent(model="fixture-model", disabled_toolsets=["terminal"], auto_approve=True)
+        self.assertEqual(self._approval_choice(agent, toolsets, "terminal"), "deny")
+        self.assertEqual(self._approval_choice(agent, toolsets, "process_manage"), "deny")
+
+    def test_unresolved_tool_under_restrictions_does_not_fall_through_to_approval(self):
+        toolsets = self._make_real_toolsets()
+        agent = AIAgent(model="fixture-model", disabled_toolsets=["file"], auto_approve=True)
+        agent.client.get_toolsets = MagicMock(return_value=toolsets)
+        agent.client.create_session = MagicMock(return_value={"id": "s-1"})
+        agent.client.get_run = MagicMock(side_effect=AssertionError("fallback get_run must not be called"))
+        captured = {}
+
+        def fake_run_conversation(prompt, session_id=None, auto_approve=False, on_approval=None, **kwargs):
+            captured["choice"] = on_approval("p-1", 1, ["once", "deny"], None)
+            return {
+                "final_response": "done",
+                "session_id": "s-1",
+                "run_id": "r-1",
+                "status": "completed",
+                "events": [],
+            }
+
+        agent.client.run_conversation = MagicMock(side_effect=fake_run_conversation)
+        agent.run_conversation("test")
+        self.assertEqual(captured["choice"], "deny")
+        agent.client.get_run.assert_not_called()
+
+    def test_reject_unenforceable_policy_before_submitting(self):
+        toolsets = self._make_real_toolsets(file_enabled=False)
+        agent = AIAgent(model="fixture-model", disabled_toolsets=["unknown_toolset"], auto_approve=True)
+        agent.client.get_toolsets = MagicMock(return_value=toolsets)
+        agent.client.create_session = MagicMock(return_value={"id": "s-1"})
+        with self.assertRaises(ValueError):
+            agent.run_conversation("test")
+        agent.client.create_session.assert_not_called()
+
+        agent2 = AIAgent(model="fixture-model", enabled_toolsets=["file"], auto_approve=True)
+        agent2.client.get_toolsets = MagicMock(return_value=toolsets)
+        agent2.client.create_session = MagicMock(return_value={"id": "s-1"})
+        with self.assertRaises(ValueError):
+            agent2.run_conversation("test")
+        agent2.client.create_session.assert_not_called()
+
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,18 @@ def build_trajectory(
     toolsets_used: list[str] = []
     tool_stats: dict[str, dict[str, int]] = {}
     tool_error_counts: dict[str, int] = {}
-    api_calls = 0
+    tool_seq = 0
+    api_calls: int | None = terminal_state.get("api_calls")
+    if api_calls is None:
+        for container in (terminal_state.get("usage"), terminal_state.get("receipt")):
+            if api_calls is not None:
+                break
+            if isinstance(container, dict):
+                nested = container.get("usage") if container is terminal_state.get("receipt") else container
+                if isinstance(nested, dict) and isinstance(nested.get("api_calls"), int):
+                    api_calls = nested["api_calls"]
+                elif isinstance(container.get("api_calls"), int):
+                    api_calls = container["api_calls"]
 
     pending_tool_call: dict[str, Any] | None = None
 
@@ -31,11 +42,16 @@ def build_trajectory(
         event_type = getattr(ev, "event", "") or (ev.get("event") if isinstance(ev, dict) else "")
         data = getattr(ev, "data", {}) or (ev.get("data") if isinstance(ev, dict) else {})
 
+        if event_type in ("session.usage", "usage"):
+            usage = data.get("usage") if isinstance(data.get("usage"), dict) else data
+            if isinstance(usage, dict) and isinstance(usage.get("api_calls"), int):
+                api_calls = usage["api_calls"]
+
         if event_type == "tool.started":
-            api_calls += 1
+            tool_seq += 1
             tool_name = data.get("tool") or data.get("payload", {}).get("name", "unknown")
             args = data.get("arguments") or data.get("payload", {}).get("arguments", "{}")
-            tool_id = data.get("tool_id") or data.get("call_id") or data.get("request_id") or f"call_{api_calls}"
+            tool_id = data.get("tool_id") or data.get("call_id") or data.get("request_id") or f"call_{tool_seq}"
             preview = data.get("preview") or (args if isinstance(args, str) else json.dumps(args))
 
             if tool_name not in toolsets_used:
@@ -110,7 +126,7 @@ def build_trajectory(
         "metadata": meta,
         "completed": completed,
         "partial": partial,
-        "api_calls": max(1, api_calls),
+        "api_calls": api_calls,
         "toolsets_used": sorted(toolsets_used),
         "tool_stats": tool_stats,
         "tool_error_counts": tool_error_counts,
