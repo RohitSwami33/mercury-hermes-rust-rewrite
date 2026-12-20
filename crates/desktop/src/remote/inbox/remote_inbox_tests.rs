@@ -22,7 +22,10 @@ async fn remote_inbox_two_clients_follow_the_exact_old_run_and_keep_one_read_ite
     let local = app.library.as_ref().unwrap().root().to_path_buf();
     let host = tempfile::tempdir().unwrap();
     let library = mercury_library::Library::open(host.path()).unwrap();
-    let result = library.create_session(None, Some("Result")).unwrap();
+    let folder = host.path().join("reports");
+    std::fs::create_dir(&folder).unwrap();
+    let project = library.create_project(&folder, Some("Reports"), false).unwrap();
+    let result = library.create_session(Some(&project.id), Some("Result")).unwrap();
     let source = library.create_session(None, Some("Source")).unwrap();
     let item = {
         let store = Store::open_gateway(host.path()).unwrap();
@@ -56,28 +59,50 @@ async fn remote_inbox_two_clients_follow_the_exact_old_run_and_keep_one_read_ite
     let more = Action::More(inbox.request);
     drive(&mut inbox, &a, more).await;
     assert!(inbox.page.items.iter().any(|i| i.id == item.id && i.unread));
+    let shifted = fetch(a.clone(), INBOX_LIST_LIMIT, None, Some(item.id.clone())).await.unwrap();
+    assert!(shifted.items.iter().any(|i| i.id == item.id));
+    let script = inbox.page.items.iter().rev().find(|i| i.session_id.is_none()).unwrap().clone();
+    let old = fetch_run(a.clone(), script.clone()).await.unwrap();
+    assert_eq!(old["run_id"], script.run_id);
     let read = Action::Read(inbox.request, item.id.clone());
     drive(&mut inbox, &a, read).await;
     let run = Action::Run(inbox.request);
     drive(&mut inbox, &a, run).await;
     assert_eq!(inbox.run.as_ref().unwrap()["run_id"], item.run_id);
     let token = inbox.request;
+    inbox.start_lookup();
+    assert!(!inbox.chat(token, &result.id));
     app.connections.config.mode = connections::Mode::Remote;
     app.connections.config.url = url.clone();
     app.chat.connection = Some(a.clone());
     app.scheduled.remote = inbox;
+    app.chat.remote_projects.clear();
+    app.chat.scopes_available = false;
+    let mut window = crate::interaction_tests::Window::from_app(app);
     for id in [&result.id, &source.id] {
-        let _ = app.inbox_action(Action::Chat(token, id.clone()));
+        window.app.screen = crate::Screen::Cron;
+        let latest = window.app.scheduled.remote.request;
+        window.dispatch(crate::Message::Scheduled(crate::scheduled::Action::Remote(Action::Chat(latest, id.clone()))));
+        window.until(|app| app.chat.ready && app.current.as_ref().is_some_and(|s| &s.id == id)).await;
+        let app = &window.app;
+        let expected = (id == &result.id).then_some(&project.id);
+        assert_eq!(app.chat.scope.as_ref(), expected);
         let opened = app.current.as_ref().unwrap();
         assert_eq!(&opened.id, id);
         assert!(opened.directory.starts_with(local.join("gateway-views")));
         assert!(app.library.as_ref().unwrap().session(id).is_err());
     }
+    let app = &mut window.app;
+    let screen = app.screen;
+    let _ = app.update(crate::Message::Cron(crate::CronUi::Manage("local".into())));
+    assert_eq!(app.screen, screen);
     let mut other = Inbox::default();
     for conn in [&b, &client()] {
         drive(&mut other, conn, Action::Refresh).await;
         let more = Action::More(other.request);
         drive(&mut other, conn, more).await;
+        assert!(other.page.items.iter().any(|i| i.id == item.id && !i.unread));
+        assert_eq!(other.page.unread_count, INBOX_LIST_LIMIT);
         let read = Action::Read(other.request, item.id.clone());
         drive(&mut other, conn, read).await;
         assert_eq!(other.page.items.len(), INBOX_LIST_LIMIT + 1);

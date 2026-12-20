@@ -1445,6 +1445,7 @@ pub(super) mod inbox {
         Read(u64, String),
         Run(u64),
         Chat(u64, String),
+        Located(u64, u64, String, Result<Value, String>),
         Loaded(u64, Result<InboxPage, String>),
         Details(u64, Result<Value, String>),
     }
@@ -1457,6 +1458,7 @@ pub(super) mod inbox {
         pub(crate) page: InboxPage,
         selected: Option<String>,
         pub(crate) run: Option<Value>,
+        pub(crate) run_error: Option<String>,
         pub(crate) error: Option<String>,
     }
 
@@ -1475,11 +1477,17 @@ pub(super) mod inbox {
             })
         }
 
-        fn begin(&mut self) -> u64 {
+        pub fn start_lookup(&mut self) -> u64 {
             self.request = self.request.wrapping_add(1);
+            self.request
+        }
+
+        fn begin(&mut self) -> u64 {
+            self.start_lookup();
             self.busy = true;
             self.error = None;
             self.run = None;
+            self.run_error = None;
             self.request
         }
 
@@ -1487,7 +1495,7 @@ pub(super) mod inbox {
             let count = self.page.items.len().max(INBOX_LIST_LIMIT);
             let wanted = if more { count.saturating_add(INBOX_LIST_LIMIT) } else { count };
             let token = self.begin();
-            Task::perform(fetch(connection, wanted, read), move |result| Action::Loaded(token, result))
+            Task::perform(fetch(connection, wanted, read, self.selected.clone()), move |result| Action::Loaded(token, result))
         }
 
         pub fn update(&mut self, connection: Option<Arc<Connection>>, action: Action) -> Task<Action> {
@@ -1528,7 +1536,7 @@ pub(super) mod inbox {
                     self.busy = false;
                     match result {
                         Ok(run) => self.run = Some(run),
-                        Err(error) => self.error = Some(error),
+                        Err(error) => self.run_error = Some(error),
                     }
                 }
                 _ => {}
@@ -1541,7 +1549,7 @@ pub(super) mod inbox {
         }
     }
 
-    async fn fetch(conn: Arc<Connection>, wanted: usize, read: Option<String>) -> Result<InboxPage, String> {
+    async fn fetch(conn: Arc<Connection>, wanted: usize, read: Option<String>, selected: Option<String>) -> Result<InboxPage, String> {
         if let Some(id) = read {
             let ack = conn.request("inbox.read", json!({"id":id,"read":true})).await?;
             if ack["id"] != id || ack["unread"] != false { return Err(tr("Remote Inbox unavailable").into()); }
@@ -1550,6 +1558,7 @@ pub(super) mod inbox {
         // boundaries are reflected together. Never duplicate an item across pages.
         let mut page = InboxPage::default();
         let mut offset = 0;
+        let mut total = None;
         loop {
             let value = conn.request("inbox.list", json!({"offset":offset,"limit":INBOX_LIST_LIMIT})).await?;
             let next: InboxPage = serde_json::from_value(value).map_err(|_| tr("Remote Inbox unavailable"))?;
@@ -1562,15 +1571,22 @@ pub(super) mod inbox {
             for item in next.items {
                 if !page.items.iter().any(|old| old.id == item.id) { page.items.push(item); }
             }
-            let Some(n) = page.next_offset.filter(|n| *n < wanted) else { return Ok(page) };
+            // A new result may have shifted the selected row onto the next page.
+            let end = *total.get_or_insert(page.total_count);
+            let missing = selected.as_ref().is_some_and(|id| !page.items.iter().any(|i| &i.id == id));
+            let Some(n) = page.next_offset.filter(|n| *n < wanted || (missing && *n < end)) else { return Ok(page) };
             offset = n;
         }
+    }
+
+    pub async fn locate(conn: Arc<Connection>, id: String) -> Result<Value, String> {
+        conn.request("session.list", json!({"scope":"stored","query":id,"include_hidden":true,"archive":"all"})).await
     }
 
     async fn fetch_run(conn: Arc<Connection>, item: InboxItem) -> Result<Value, String> {
         let params = match &item.session_id {
             Some(id) => json!({"session_id":id,"admission_id":item.run_id}),
-            None => json!({"job_id":item.job_id}),
+            None => json!({"job_id":item.job_id,"run_id":item.run_id}),
         };
         let reply = conn.request("cron.status", params).await?;
         let rows = reply["runs"].as_array().into_iter().flatten();

@@ -48,6 +48,9 @@ mod remote_inbox {
                     body = body.push(text(format!("{} · {}", item.run_id, run["status"].as_str().unwrap_or_default())))
                         .push(text(run["finished_at"].as_str().unwrap_or_default()).size(12));
                 }
+                if let Some(error) = &self.run_error {
+                    body = body.push(text(format!("{} · {error}", item.run_id)));
+                }
                 body = body.push(text(&item.output).size(14));
             } else {
                 body = body.push(text(if self.page.items.is_empty() { tr("No results yet") } else { tr("Select a result") }));
@@ -203,8 +206,10 @@ impl Mercury {
             else if self.hud.window == Some(window) { self.hud_view() } else { self.view() };
         container(page).width(Fill).height(Fill).style(move |_| container::Style { background: Some(p.background.into()), ..Default::default() }).into()
     }
-    /// In the portal shell Routines and the agents overview are rail destinations: pages, not
-    /// cards floating over the chat. The view and the reveal (`floating_surface`) both ask here.
+    pub(super) fn has_local_jobs(&self) -> bool {
+        !self.remote_routines() && !self.scheduled.jobs().is_empty()
+    }
+
     fn inbox_current(&self) -> bool {
         self.inbox_connection().is_some_and(|c| self.scheduled.remote.matches(&c))
     }
@@ -230,6 +235,8 @@ impl Mercury {
         stage.map(Message::Scheduled)
     }
 
+    /// In the portal shell Routines and the agents overview are rail destinations: pages, not
+    /// cards floating over the chat. The view and the reveal (`floating_surface`) both ask here.
     fn portal_page(&self) -> bool { self.artwork.is_some() && matches!(self.screen, Screen::Cron | Screen::Agents) }
 
     /// The floating surface on screen, if any: an overlay card, a menu or the model picker. A new
@@ -562,7 +569,7 @@ impl Mercury {
                 body = body.push(container(menu).padding([3, 10]));
             }
             // Cron jobs sit at the bottom of the list, as in the redesign; hidden while searching.
-            let chats = if self.search.trim().is_empty() && !self.scheduled.jobs().is_empty() { chats.push(self.cron_section()) } else { chats };
+            let chats = if self.search.trim().is_empty() && self.has_local_jobs() { chats.push(self.cron_section()) } else { chats };
             body = body.push(scrollable(container(chats).padding([0, 10])).height(Fill));
         }
         container(body.push(container(rail).padding([2, 12]))).width(SIDEBAR_WIDTH).height(Fill).style(move |_| panel(p.sidebar, 0.0, None)).into()
