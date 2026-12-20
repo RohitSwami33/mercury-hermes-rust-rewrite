@@ -1096,6 +1096,7 @@
   ["Live · another viewer in control", "实时 · 其他查看者正在控制", "即時 · 其他檢視者正在控制"],
   ["Live · you are in control", "实时 · 你正在控制", "即時 · 你正在控制"],
   ["Load", "加载", "載入"],
+  ["Load older results", "加载更早的结果", "載入更早的結果"],
   ["Load saved items", "加载已保存的条目", "載入已儲存的項目"],
   ["Load the current provider or enter one and save it.", "加载当前提供商，或输入新提供商并保存。", "載入目前供應商，或輸入新供應商並儲存。"],
   ["Loaded the gateway provider.", "已加载网关提供商。", "已載入閘道供應商。"],
