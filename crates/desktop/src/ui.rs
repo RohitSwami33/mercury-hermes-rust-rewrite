@@ -1806,8 +1806,10 @@ fn the_slash_popup_owns_its_keys_and_insert_pastes_or_copies() {
     assert!(composer_binding(named(Named::Insert, Code::Insert, Modifiers::empty()), false, false, &bindings).is_none(),
         "a plain Insert is neither a paste nor a copy");
 
-    // Ctrl with an ordinary key stays the editor's own Select All, never a copy.
-    assert!(matches!(composer_binding(composer_press(Key::Character("a".into()), Code::KeyA, Modifiers::CTRL), false, false, &bindings),
+    // Command with an ordinary key stays the editor's own Select All, never a copy. `COMMAND` is
+    // Command on macOS and Ctrl elsewhere; the pinned iced_widget 0.14.2 reads a literal Ctrl+A as
+    // Home on macOS, so the chord has to be spelled the way the editor spells it.
+    assert!(matches!(composer_binding(composer_press(Key::Character("a".into()), Code::KeyA, Modifiers::COMMAND), false, false, &bindings),
         Some(text_editor::Binding::SelectAll)));
 }
 
