@@ -2691,6 +2691,7 @@ mod commandcode_tests {
                 retry_until: None,
                 cooldown_route: None,
                 committed: false,
+                byte_cap: false,
             }.into()
         };
         let cc = provider(ProviderKind::CommandCode);

@@ -9,6 +9,7 @@ pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL
 pub use channel_context::{ChannelContext, ChannelContextSource, ChannelHistoryMessage, ChannelQuote};
 pub mod environment;
 pub mod language;
+pub mod text;
 pub mod herdr;
 mod history;
 pub mod native_root;
@@ -129,6 +130,8 @@ pub enum TurnCorrection {
 
 #[derive(Default)]
 pub struct TurnControls {
+    /// Connections offered by the submitting local client for this turn only.
+    pub client_mcp: Vec<connector::ClientMcp>,
     pub corrections: Option<async_channel::Receiver<TurnCorrection>>,
     pub clarify: bool,
     pub channel_tools: bool,
@@ -773,7 +776,8 @@ impl Session {
             SessionInput::TextOnly if controls.restricted => "restricted",
             SessionInput::TextOnly => "text",
         };
-        let snapshot_key = prompt_snapshot::scope(&self.directory, &self.profile_root, scope);
+        let surface = connector::snapshot_surface(scope, &controls.client_mcp);
+        let snapshot_key = prompt_snapshot::scope(&self.directory, &self.profile_root, surface);
         let channel_attachments = channel_policy.and_then(|policy| policy.attachments.as_ref());
         let attachment_tool = allow_tools && channel_attachments.is_some()
             && self.settings.tool_enabled(channel_attachments::TOOL);
@@ -829,7 +833,7 @@ impl Session {
         };
         let mut memory_results = Vec::new();
         let mut python_results = Vec::new();
-        let mut mcp = Vec::new();
+        let mut mcp = connector::client_servers(&controls.client_mcp, &self.profile_root, native_contributions, allow_tools).await?;
         if allow_tools && self.settings.connect_profile_mcp() {
             match connector::connect_all(&self.profile_root).await {
                 Ok((connected, failed)) => {
@@ -1227,15 +1231,20 @@ impl Session {
                         _ => {}
                     }
                 }
-                match reply {
-                    Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
-                        // The window is smaller than it was thought to be. Fit this request and send it again.
+                if !streamed && !retried {
+                    if let Err(error) = &reply && context::is_overflow(error) {
+                        retried = true;
+                        // The window is smaller than it was thought to be, or the body is larger
+                        // in bytes than the provider takes. Fit this request and send it again.
                         hosted_effects::check()?;
-                        let budget = context::note_overflow(&provider, request_size);
+                        let budget = context::overflow_budget(&provider, request_size, error);
                         self.fit_model_messages(
                             index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(), events, controls.restricted,
                         ).await?;
+                        continue;
                     }
+                }
+                match reply {
                     Err(error) if !streamed && provider::can_fallback(&error) => {
                         fallbacks.set_tools(!advertised.is_empty());
                         fallbacks.set_images(messages_have_images(&messages));

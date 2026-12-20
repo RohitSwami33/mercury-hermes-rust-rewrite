@@ -636,7 +636,7 @@ pub async fn sign_in(profile: &(impl ProfileTarget + ?Sized), name: &str, open: 
 }
 pub fn signed_in(root: &Path, name: &str) -> bool {
     let data = root.join("plugin-data").join(name);
-    http_servers(root, name).is_ok_and(|s| !s.is_empty() && s.iter().all(|(n, _)| crate::mcp_oauth::token_path(&data, n).is_file()))
+    http_servers(root, name).is_ok_and(|s| !s.is_empty() && s.iter().all(|(n, url)| crate::mcp_oauth::grant_bound_to(&data, n, url)))
 }
 
 /// One `extensions.com.nousresearch.hermes.config_schema` field.
@@ -1415,6 +1415,7 @@ async fn connect_mcp_selected(
             }
             let prefix = unique_prefix(&mut prefixes, &plugin.name, &name);
             let mut oauth = None;
+            let mut bound_url = String::new();
             let connected = match server {
                 Server::Http { url, headers } => {
                     let (url, headers) = (expand(&url), headers.into_iter().map(|(k, v)| (k, expand(&v))).collect());
@@ -1422,7 +1423,7 @@ async fn connect_mcp_selected(
                         errors.push(format!("{} › {name}: {error:#}", plugin.title));
                         continue;
                     }
-                    let grant = match crate::mcp_oauth::authorization(profile, &data, &name).await {
+                    let grant = match crate::mcp_oauth::authorization(profile, &data, &name, &url).await {
                         Ok(Some(grant)) => Some(grant),
                         Ok(None) if !crate::mcp_oauth::token_path(&data, &name).exists() => None,
                         _ => {
@@ -1432,6 +1433,7 @@ async fn connect_mcp_selected(
                     };
                     let token = grant.as_ref().map(|grant| grant.bearer.clone());
                     oauth = Some(grant);
+                    bound_url = url.clone();
                     let result = Mcp::connect_installed_http(&url, token, headers, &prefix, admission.clone()).await;
                     if let Err(e) = &result && format!("{e:#}").contains("401") { errors.push(format!("{} › {name}: needs sign-in (Capabilities › Plugins › Sign in)", plugin.title)); continue }
                     result
@@ -1473,7 +1475,7 @@ async fn connect_mcp_selected(
                             && tool_config_stamp(root, &plugin.name).is_ok_and(|actual| actual == stamp)
                             && oauth.as_ref().is_none_or(|expected| {
                                 let data = root.join("plugin-data").join(&plugin.name);
-                                crate::mcp_oauth::current_authorization(&data, &name).is_ok_and(|current| current == *expected)
+                                crate::mcp_oauth::current_authorization(&data, &name, &bound_url).is_ok_and(|current| current == *expected)
                             })
                     }));
                 }
