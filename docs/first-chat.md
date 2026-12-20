@@ -2,6 +2,12 @@
 
 [Mercury documentation](INDEX.md) · [简体中文](first-chat.zh-CN.md) · [繁體中文](first-chat.zh-TW.md)
 
+## Try the optional guide
+
+Choose **Start guide** on the Welcome screen to walk through asking a question or attaching a file. Send a real prompt at any point. Guide replies stay in their own panel and never become chat messages. **Skip guide** hides the panel and saves your place. Open Welcome from the command palette and choose **Resume guide** to continue, or **Replay guide** after finishing.
+
+The Desktop `onboarding-guide` feature includes the stock plugin. It starts off for each profile. The plugin stores the current step in `plugin-data/onboarding/progress.json`. Builds without this feature retain normal setup and chat creation.
+
 ## Choose your language
 
 Choose **简体中文**, **繁體中文** or **English** on the welcome screen or under **Settings → Appearance → Interface language**. Changes take effect immediately. The choice stays in the current library’s `appearance-preferences.json`. **System default** follows `MERCURY_LANGUAGE` at startup, then the operating system. Use `zh-Hans` for Simplified Chinese, `zh-Hant` for Traditional Chinese or `en` for English. A saved explicit choice takes priority. Without a script, Chinese locales in Taiwan, Hong Kong and Macao select Traditional Chinese. Other Chinese locales select Simplified Chinese. Other languages fall back to English.

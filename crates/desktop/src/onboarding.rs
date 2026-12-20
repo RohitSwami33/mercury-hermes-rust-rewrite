@@ -4,6 +4,8 @@
 //! the library first met this splash gets "Mercury got a new look" (rename-splash.tsx) instead: each
 //! classic name beside its new one, what it is for and their own count of it.
 mod keys;
+#[cfg(feature = "onboarding-guide")]
+use mercury_onboarding_plugin::{Action as Reply, Guide};
 
 use crate::i18n::tr;
 use super::{Mercury, Message, ui};
@@ -14,7 +16,12 @@ use iced::{Alignment, Color, Element, Fill, Padding, widget::{Space, button, col
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Action { Next, Back, Close, /** A rename row: go to its new home. */ Go(super::Screen) }
+pub(super) enum Action {
+    #[cfg(feature = "onboarding-guide")]
+    Guide(Reply),
+    #[cfg(feature = "onboarding-guide")]
+    GuideSaved(uuid::Uuid, Result<Guide, ()>),
+    Next, Back, Close, /** A rename row: go to its new home. */ Go(super::Screen) }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Step { #[default] Places, Style }
@@ -23,7 +30,13 @@ enum Step { #[default] Places, Style }
 pub(super) enum Kind { #[default] Welcome, Rename }
 
 #[derive(Default)]
-pub(super) struct State { pub open: bool, step: Step, pub(super) kind: Kind }
+pub(super) struct State {
+    pub open: bool, step: Step, pub(super) kind: Kind,
+    #[cfg(feature = "onboarding-guide")]
+    pub(super) guide: Guide,
+    #[cfg(feature = "onboarding-guide")]
+    pub(super) saving: Option<uuid::Uuid>,
+}
 
 const DONE: &str = "onboarding-complete";
 /// Marks a library whose splash was the rename one: its person is not a newcomer.
@@ -35,7 +48,13 @@ impl State {
     pub fn load(root: &Path, had_chats: bool) -> Self {
         let done = root.join(DONE).exists();
         let kind = if root.join(RENAMED).exists() || (!done && had_chats) { Kind::Rename } else { Kind::Welcome };
-        Self { open: !done, step: Step::Places, kind }
+        Self {
+            open: !done, step: Step::Places, kind,
+            #[cfg(feature = "onboarding-guide")]
+            guide: Guide::load(root).unwrap_or_default(),
+            #[cfg(feature = "onboarding-guide")]
+            saving: None,
+        }
     }
 }
 
@@ -47,6 +66,18 @@ pub(super) fn newcomer(app: &Mercury) -> bool { completed(app) && app.onboarding
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<Message> {
     match action {
+        #[cfg(feature = "onboarding-guide")]
+        Action::Guide(reply) => return reply_to_guide(app, reply),
+        #[cfg(feature = "onboarding-guide")]
+        Action::GuideSaved(request, result) => {
+            if app.onboarding.saving == Some(request) {
+                app.onboarding.saving = None;
+                match result {
+                    Ok(guide) => app.onboarding.guide = guide,
+                    Err(()) => app.error(tr("Could not save guide progress. Try again.")),
+                }
+            }
+        }
         Action::Next => app.onboarding.step = Step::Style,
         Action::Back => {
             close_picker(app);
@@ -124,6 +155,38 @@ const PLACES: [(&str, &str, &str, &str); 4] = [
     ("files", "Library", "Everything your agents make, in one place.", "e.g. every brief, report and doc it made, from every chat"),
 ];
 
+#[cfg(feature = "onboarding-guide")]
+fn reply_to_guide(app: &mut Mercury, reply: Reply) -> iced::Task<Message> {
+    let Some(library) = app.library.as_ref() else { return iced::Task::none() };
+    if app.chat.is_remote() || app.onboarding.saving.is_some() { return iced::Task::none(); }
+    let root = library.root().to_owned();
+    let guide = app.onboarding.guide;
+    let request = uuid::Uuid::new_v4();
+    app.onboarding.saving = Some(request);
+    if reply == Reply::Start {
+        let _ = update(app, Action::Close);
+        app.screen = super::Screen::Chat;
+    }
+    iced::Task::perform(async move {
+        tokio::task::spawn_blocking(move || guide.apply(&root, reply))
+            .await.map_err(|_| ())?.map_err(|_| ())
+    }, move |result| Message::Onboarding(Action::GuideSaved(request, result)))
+}
+
+#[cfg(feature = "onboarding-guide")]
+pub(super) fn guide_panel(app: &Mercury) -> Option<Element<'_, Message>> {
+    if app.chat.is_remote() { return None; }
+    let line = app.onboarding.guide.line()?;
+    let p = ui::palette(app.dark);
+    let mut replies = row![].spacing(6);
+    for &(label, action) in line.replies.iter().chain(&[("Skip guide", Reply::Skip)]) {
+        replies = replies.push(button(text(tr(label)).size(12))
+            .on_press_maybe(app.onboarding.saving.is_none().then_some(Message::Onboarding(Action::Guide(action)))));
+    }
+    Some(container(column![text(tr(line.text)).size(14), replies].spacing(8)).width(Fill).padding(12)
+        .style(move |_| ui::panel(p.ink(0.04), 6.0, Some(p.border))).into())
+}
+
 pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let eyebrow = |label: &'static str| text(label.to_uppercase()).size(11).font(ui::medium()).color(p.ink(0.6));
@@ -159,6 +222,13 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             row![text(tr("← → theme · Backspace to go back · Enter to finish")).size(12).color(p.muted), Space::new().width(Fill), action(tr("Let’s get to work"), Message::Onboarding(Action::Close))],
         ].spacing(20).into(),
     } };
+    #[cfg(feature = "onboarding-guide")]
+    let body: Element<'_, Message> = if app.chat.is_remote() { body } else {
+        let guide = app.onboarding.guide;
+        let (label, reply) = if guide.line().is_some() { ("Skip guide", Reply::Skip) } else { (guide.start_label(), Reply::Start) };
+        column![body, button(text(tr(label)).size(13)).style(ui::quiet_button)
+            .on_press_maybe(app.onboarding.saving.is_none().then_some(Message::Onboarding(Action::Guide(reply))))].spacing(8).into()
+    };
     let panel = container(super::settings::quiet_scroll(container(body).padding(Padding { top: 40.0, right: 40.0, bottom: 40.0, left: 40.0 }).max_width(640)))
         .max_width(640).max_height(720)
         .style(move |_| ui::panel(p.background, 8.0, Some(p.ink(0.08))));

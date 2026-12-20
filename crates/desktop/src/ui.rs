@@ -877,6 +877,8 @@ impl Mercury {
         let mut content = column![].height(Fill);
         if let Some(banner) = &self.banner { content = content.push(self.banner_view(banner)); }
         content = content.extend(self.workspace_repair_bar());
+        #[cfg(feature = "onboarding-guide")]
+        { content = content.extend(onboarding::guide_panel(self)); }
         let portal = self.artwork.is_some();
         // The redesign's new chat is the composer alone, centred on the artwork.
         let fresh = self.history.turns.is_empty() && !self.running;

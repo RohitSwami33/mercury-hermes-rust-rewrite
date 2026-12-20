@@ -10,7 +10,8 @@ path = "src/main.rs"
 
 [features]
 warlock = ["mercury-gateway/warlock", "mercury-engine/warlock"]
-default = ["reliquary"]
+default = ["reliquary", "onboarding-guide"]
+onboarding-guide = ["dep:mercury-onboarding-plugin"]
 reliquary = ["mercury-gateway/reliquary", "dep:mercury-reliquary-plugin"]
 embedded-herdr = ["mercury-engine/embedded-herdr"]
 ui-test = []
@@ -22,6 +23,7 @@ anyhow.workspace = true
 mercury-engine = { path = "../engine" }
 mercury-library = { path = "../library" }
 mercury-telegram = { path = "../telegram" }
+mercury-onboarding-plugin = { path = "../plugins/onboarding", optional = true }
 mercury-video-plugin = { path = "../plugins/video", optional = true }
 mercury-gateway = { path = "../gateway", default-features = false }
 mercury-reliquary-plugin = { path = "../plugins/reliquary", features = ["native"], optional = true }
