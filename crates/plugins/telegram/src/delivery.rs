@@ -998,6 +998,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_targets_do_not_use_format_or_edit_fallbacks() {
+        let rejected = |message: &str| Error {
+            kind: ErrorKind::Rejected,
+            message: message.into(),
+            retry_after: None,
+        };
+        let unsupported = rejected("Bad Request: rich messages unsupported");
+        assert!(can_downgrade(&Method::SendRichMessage, &unsupported));
+        assert!(!can_downgrade(&Method::EditMessageText, &unsupported));
+        assert!(can_downgrade(&Method::EditMessageText, &rejected("can't parse entities")));
+        assert_eq!(failure(unsupported, true, false), DeliveryResult::EditNotPublished);
+
+        let lost = rejected("Bad Request: message thread not found");
+        assert!(!can_downgrade(&Method::SendRichMessage, &lost));
+        assert_eq!(failure(lost, true, false), DeliveryResult::Rejected);
+    }
+
+    #[test]
     fn a_deny_only_card_offers_deny_alone() {
         let responses = |prompt: &Prompt| -> Vec<Response> {
             prompt_options(prompt).1.into_iter().map(|(_, response)| response).collect()
