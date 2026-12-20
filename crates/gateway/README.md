@@ -247,6 +247,20 @@ Profile operators can inspect `GET /api/jobs` and `GET /api/jobs/{id}`. A change
 | `POST /api/jobs/{id}/run` | Fire once. Repeat the same `Idempotency-Key` with a new private ticket to recover that firing. |
 | `DELETE /api/jobs/{id}` | Remove the definition and request cancellation of its active firings. |
 
+#### Python SDK and batch workloads
+
+A thin supported client library and resumable batch runner are available in [`clients/python`](../../clients/python). The client uses standard library HTTP requests to drive public session runs, server-sent events, approvals, cancellation, and tool discovery without embedding the agent runtime.
+
+Install the client package:
+
+```bash
+pip install clients/python
+```
+
+1. Use `MercuryClient` to start runs, stream SSE frames, resolve approvals or clarifications, and cancel turns over `POST /v1/runs`, `GET /v1/runs/{id}/events`, and `POST /v1/runs/{id}/stop`.
+2. Use `BatchRunner` or the `mercury-batch` CLI to process JSONL prompt datasets into ShareGPT-format trajectories (`data/<run_name>/trajectories.jsonl`), with checkpoint resumption (`checkpoint.json`), single-retention deduplication of completed prompts, failure reason capture, and normalized trajectory reproducibility (`--normalize`).
+3. Tool restrictions follow each target profile's settings (such as `agent-settings.json`). Multiple batch workloads targeting different profiles execute concurrently and write their outputs separately.
+
 ### Named MCP servers
 
 Choose a server name without `__` or a trailing underscore. Mercury reserves `__` to separate the server name from each tool name. Pass `config.tools` when adding a named server to limit its tools independently of other entries at the same URL. The default `mcp` server and entries without an explicit filter continue to use the URL policy. Removing a server invalidates its pending sign-ins, even if you add the same name and URL again.
