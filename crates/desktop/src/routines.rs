@@ -179,6 +179,12 @@ pub(super) fn inbox_row_ink(selected: bool, dark: bool) -> Color {
     if selected { roles::ink(dark, 1.0) } else { roles::ink(dark, 0.78) }
 }
 
+/// The Load-older-results row: a plain text control with no button face.
+pub(super) fn inbox_more_style(dark: bool) -> button::Style {
+    use super::portal_shell::roles;
+    button::Style { text_color: roles::ink(dark, 0.6), ..Default::default() }
+}
+
 /// An Inbox row's hover and selection tint, and its ink, as the routines list colours a row.
 pub(super) fn inbox_row_style(dark: bool, status: button::Status, selected: bool) -> button::Style {
     use super::portal_shell::roles;
@@ -216,6 +222,7 @@ mod tests {
             assert_eq!(selected.text_color, roles::ink(dark, 1.0));
             assert_eq!(selected.border.radius, 3.0.into());
             assert_eq!(inbox_row_style(dark, button::Status::Hovered, true).background, Some(roles::ink(dark, 0.05).into()), "selection outweighs hover");
+            assert_eq!(inbox_more_style(dark).text_color, roles::ink(dark, 0.6), "the load-more control keeps readable ink in both modes");
         }
     }
 

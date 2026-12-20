@@ -937,7 +937,7 @@ impl Scheduled {
                 list = list.push(container(text(tr("No Inbox results yet")).size(13).color(roles::ink(dark, 0.5))).padding([8, 10]));
             }
             if self.inbox_next.is_some() { list = list.push(button(text(tr("Load older results")).size(12)).padding([6, 10]).width(Fill).on_press(Action::InboxMore)
-                .style(move |_, _| button::Style { background: None, text_color: roles::ink(dark, 0.6), ..Default::default() })); }
+                .style(move |_, _| super::routines::inbox_more_style(dark))); }
             return list.into();
         }
         let mut list = column![].spacing(2);
