@@ -1,4 +1,7 @@
 [
+  ["Remote Inbox unavailable", "远程收件箱不可用", "遠端收件匣無法使用"],
+  ["Remote run unavailable", "远程运行记录不可用", "遠端執行記錄無法使用"],
+  ["Select a result", "选择一条结果", "選擇一筆結果"],
   ["\n\n[Diff preview truncated at 512 KiB. Select an individual file to inspect a smaller diff.]\n", "\n\n[差异预览已截断至 512 KiB。请选择单个文件以查看较小的差异。]\n", "\n\n[差異預覽已截斷至 512 KiB。請選擇單個檔案以檢視較小的差異。]\n"],
   ["  New section…", "  新建分区…", "  新增分區…"],
   [" (denied)", "（已拒绝）", "（已拒絕）"],

@@ -1398,6 +1398,46 @@ impl Mercury {
         let queued = std::mem::take(&mut self.chat.tasks);
         Task::batch([alert, work, settings, held, Task::batch(queued)])
     }
+    fn remote_routines(&self) -> bool {
+        self.connections.config.mode != connections::Mode::Local || self.chat.is_remote()
+    }
+
+    fn inbox_connection(&self) -> Option<Arc<remote::Connection>> {
+        let root = self.library.as_ref()?.root();
+        let route = remote::Route::selected(root, &self.connections).ok()?;
+        self.chat.connection().filter(|c| c.route.view_key().is_some() && c.matches(root, &route))
+    }
+
+    fn open_routines(&mut self) -> Task<Message> {
+        if self.remote_routines() {
+            return self.inbox_action(scheduled::RemoteAction::Refresh);
+        }
+        let profile = self.library.as_ref().map(|library| library.root().to_path_buf());
+        Task::batch([self.scheduled.reset(profile, self.workspace()).map(Message::Scheduled),
+            self.scheduled.update(scheduled::Action::Refresh, self.config.clone()).map(Message::Scheduled)])
+    }
+
+    fn open_local_result(&mut self, id: &str) {
+        if self.remote_routines() { return; }
+        if self.running { self.note(tr("Stop the current response before opening another session.")); }
+        else if let Some(library) = &self.library && let Ok(summary) = library.session(id) { self.open_chat(summary); }
+    }
+
+    fn inbox_action(&mut self, action: scheduled::RemoteAction) -> Task<Message> {
+        if !self.remote_routines() { return Task::none(); }
+        let connection = self.inbox_connection();
+        if let scheduled::RemoteAction::Chat(token, id) = action {
+            if self.running { self.note(tr("Stop the current response before opening another session.")); }
+            else if connection.as_ref().is_some_and(|c| self.scheduled.remote.matches(c))
+                && self.scheduled.remote.chat(token, &id)
+                && let Some(summary) = self.find_chat(&id) {
+                self.open_chat(summary);
+            }
+            return Task::none();
+        }
+        self.scheduled.remote.update(connection, action).map(|a| Message::Scheduled(scheduled::Action::Remote(a)))
+    }
+
     fn chat_mounted(&self) -> bool {
         matches!(
             self.screen,
@@ -1786,9 +1826,7 @@ impl Mercury {
                 if screen==Screen::Tools{return capabilities::open(self);}
                 if screen == Screen::Messaging { return self.messaging.load(self.library.clone()).map(Message::Messaging); }
                 if screen == Screen::Cron {
-                    let profile = self.library.as_ref().map(|library| library.root().to_path_buf());
-                    let workspace = self.workspace();
-                    return Task::batch([self.scheduled.reset(profile, workspace).map(Message::Scheduled), self.scheduled.update(scheduled::Action::Refresh, self.config.clone()).map(Message::Scheduled)]);
+                    return self.open_routines();
                 }
                 if matches!(screen, Screen::CommandCenter | Screen::Agents) { self.refresh_command_center(); }
                 if screen == Screen::Artifacts {
@@ -2100,10 +2138,8 @@ impl Mercury {
                 }
                 return self.scheduled.update(scheduled::Action::Refresh, self.config.clone()).map(Message::Scheduled);
             }
-            Message::Scheduled(scheduled::Action::OpenRunChat(id)) => {
-                if self.running { self.note(tr("Stop the current response before opening another session.")); }
-                else if let Some(library) = &self.library && let Ok(summary) = library.session(&id) { self.open_chat(summary); self.screen = Screen::Chat; }
-            }
+            Message::Scheduled(scheduled::Action::Remote(action)) => return self.inbox_action(action),
+            Message::Scheduled(scheduled::Action::OpenRunChat(id)) => self.open_local_result(&id),
             Message::Scheduled(action) => {
                 return self.scheduled.update(action, self.config.clone()).map(Message::Scheduled);
             }
