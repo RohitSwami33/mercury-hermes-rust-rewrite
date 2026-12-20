@@ -275,3 +275,23 @@ fn matching_an_unoffered_guide_does_not_accept_other_references() {
     state.reconcile("SKILL.md", &files("B", "1"), &files("B", "2"));
     assert_eq!(state.accepted, files("B", "1"));
 }
+
+#[test]
+fn editing_a_restored_reference_leaves_the_recovery_backup_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = directory(tmp.path(), "home");
+    let source = directory(tmp.path(), "source");
+    let file = "skills/arxiv/references/guide.md";
+    write_files(&source, &[(file, "new")]);
+    let steps = plan(&source, &[file.to_owned()], &mut Report::default()).unwrap();
+    let backup = directory(&home, SWAP);
+    write_files(&backup, &[("target", file), ("tree", "retired")]);
+    fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+    recover_skill(&home, &steps).unwrap();
+    assert_eq!(fs::read_to_string(home.join(file)).unwrap(), "retired");
+    assert!(!backup.exists());
+    fs::write(home.join(file), "after recovery").unwrap();
+    let saved = fs::read_dir(&home).unwrap().map(|entry| entry.unwrap())
+        .find(|entry| entry.file_name().to_string_lossy().starts_with(".recovered-skill-")).unwrap();
+    assert_eq!(fs::read_to_string(saved.path().join("backup/tree")).unwrap(), "retired");
+}

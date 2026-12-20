@@ -414,7 +414,7 @@ A skill update compares each file with its last distributed SHA-256 digest in th
 
 A distribution proposes one atomic batch of up to 32 managed edits. Larger batches are refused before publication. For a matching active, unprotected managed import with the same original guide, `managed_reviews` lists pending review IDs. Inspect the diff and approve or reject it in the existing skill review UI. The active managed revision remains unchanged until approval. Local-only references stay out of the proposal. Plugin catalog documents remain with their owner. No timeline plugin is required.
 
-Retry an interrupted update from the same source. Staging stays outside discovery. If the old folder was moved aside and publication did not finish, Mercury restores it before retrying. If the new folder already landed, it stays live. The previous backup is retained under `.recovered-skill-*` for inspection. An unrelated occupied backup path stops the update.
+Retry an interrupted update from the same source. Staging stays outside discovery. If the old folder was moved aside and publication did not finish, Mercury restores it before retrying. If the new folder already landed, it stays live. The previous backup is retained under `.recovered-skill-*` for inspection. Editing a restored reference leaves that backup unchanged. An unrelated occupied backup path stops the update.
 
 The report lists profile-relative paths and job and review IDs without file contents. It never reads `.env`, and the manifest's environment requirements reach the profile as `.env.EXAMPLE`, which an existing `.env` always shadows.
 

@@ -740,8 +740,15 @@ fn recover_skill(home: &Path, steps: &[Step]) -> Result<()> {
     let dest = joined(home, step.rel());
     if !dest.try_exists()? {
         ensure!(if step.is_tree() { old.is_dir() } else { old.is_file() }, "Incomplete skill backup");
-        if step.is_tree() { scan_links(&old, step.rel())?; }
-        publish_entry(&old, &dest)?;
+        if step.is_tree() {
+            scan_links(&old, step.rel())?;
+            fs::rename(&old, &dest)?;
+        } else {
+            // The retained backup must not share a writable file with the restored profile.
+            let copy = tempfile::NamedTempFile::new_in(home)?;
+            fs::copy(&old, copy.path())?;
+            copy.persist_noclobber(&dest)?;
+        }
     }
     // Preserve the previous revision after an interrupted publication for operator review.
     let recovered = tempfile::Builder::new().prefix(".recovered-skill-").tempdir_in(home)?;
