@@ -726,6 +726,20 @@ fn an_update_keeps_a_skill_installed_inside_a_category_the_ship_owns() {
     authored_second(&source);
     write_files(&source, &[("skills/research/SKILL.md", "---\nname: research\n---\nCategory skill.\n")]);
 
+    // The ship also puts files under the operator's own skill folder: a directory of that name does
+    // not make the skill theirs, so the update is refused before anything is written.
+    write_files(&source, &[("skills/research/mine/README.md", "shipped readme\n")]);
+    let error = format!("{:#}", library.update_distribution("research-agent", false).unwrap_err());
+    assert!(error.contains("skills/research/mine is a skill this profile installed"), "{error}");
+    assert_eq!(fs::read_to_string(home.join("skills/research/mine/SKILL.md")).unwrap(), mine, "the skill is untouched");
+    assert_eq!(
+        fs::read_to_string(home.join("skills/arxiv/SKILL.md")).unwrap(),
+        "---\nname: arxiv\n---\nSearch papers.\n",
+        "nothing was written before the refusal"
+    );
+    assert!(!home.join("skills/research/SKILL.md").exists(), "the shipped category skill did not land");
+    fs::remove_dir_all(source.join("skills/research/mine")).unwrap();
+
     let report = library.update_distribution("research-agent", false).unwrap();
     assert_eq!(
         fs::read_to_string(home.join("skills/research/mine/SKILL.md")).unwrap(),
@@ -1135,6 +1149,32 @@ fn an_environment_template_lands_as_an_example() {
     let report = library.install_distribution(&shipped.to_string_lossy(), None).unwrap();
     assert!(!report.env_example && report.written.contains(&ENV_EXAMPLE_FILE.to_owned()));
     assert_eq!(fs::read_to_string(library.profile_path("shipped").unwrap().join(ENV_EXAMPLE_FILE)).unwrap(), "# authored template\n");
+
+    // A template beside `env_requires`: the plan supplies the example, so nothing is generated over
+    // it and the report keeps saying the example came from the distribution.
+    let both = directory(temporary.path(), "both");
+    write_files(
+        &both,
+        &[
+            (
+                "distribution.yaml",
+                &format!(
+                    "{venv}env_requires:\n  - name: OPENAI_API_KEY\n    description: Model access\n",
+                    venv = manifest("both")
+                ),
+            ),
+            ("SOUL.md", "Run.\n"),
+            (ENV_TEMPLATE_FILE, "# authored template\n"),
+        ],
+    );
+    let report = library.install_distribution(&both.to_string_lossy(), None).unwrap();
+    assert!(!report.env_example, "the shipped template is the example: {report:?}");
+    assert!(report.written.contains(&ENV_EXAMPLE_FILE.to_owned()), "{:?}", report.written);
+    assert_eq!(
+        fs::read_to_string(library.profile_path("both").unwrap().join(ENV_EXAMPLE_FILE)).unwrap(),
+        "# authored template\n",
+        "the authored template is not overwritten by a generated one"
+    );
 }
 
 #[test]

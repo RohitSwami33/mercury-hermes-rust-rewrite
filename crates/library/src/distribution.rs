@@ -555,14 +555,18 @@ fn payload(source: &Path, home: &Path, manifest: &Manifest, preserve_config: boo
     // The environment example is written after the payload, so its destination is checked with the
     // rest: a link or a directory there would otherwise fail half way through the update.
     let example = vec![ENV_EXAMPLE_FILE.to_owned()];
-    // Only a file already in place keeps the example out of the plan: a directory or a link there
-    // is the operator's to clear, and it is refused below rather than skipped.
-    let generate_example = !manifest.env_requires.is_empty() && !home.join(ENV_EXAMPLE_FILE).is_file();
+    // Only a file already in place, or one the plan itself supplies, keeps the example out of the
+    // plan: a directory or a link there is the operator's to clear, and it is refused below rather
+    // than skipped.
+    let supplied_example = steps.iter().any(|step| step.rel() == [ENV_EXAMPLE_FILE.to_owned()]);
+    let generate_example =
+        !manifest.env_requires.is_empty() && !supplied_example && !home.join(ENV_EXAMPLE_FILE).is_file();
     let mut checked = steps.clone();
     if generate_example {
         checked.push(Step::File { src: PathBuf::new(), rel: example.clone() });
     }
     validate(home, &checked)?;
+    preflight_trees(home, &steps)?;
     // A root entry the installer owns is reported even when no authored root reaches it: the
     // distribution shipped a credential store or user data, and the operator should read that.
     for entry in sorted(source)? {
@@ -623,7 +627,7 @@ fn replace_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) ->
     copy_tree(src, &fresh, rel, report)?;
     let mut kept = Vec::new();
     if dest.is_dir() {
-        preserved_entries(dest, &fresh, rel, &mut kept)?;
+        kept = carried_entries(dest, src, rel)?;
     }
     for (from, child) in kept {
         copy_entry(&from, &joined(&fresh, &child[rel.len()..]))?;
@@ -642,21 +646,56 @@ fn replace_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) ->
     Ok(())
 }
 
-/// Collect the entries a replacement must carry over: the installer's own data, and a skill folder
-/// it installed inside the one being replaced (`skills/research/mine` when the ship now owns
+/// What a replacement must carry over: the installer's own data, and a skill folder it installed
+/// inside the one being replaced (`skills/research/mine` when the ship now owns
 /// `skills/research`). A managed file is not collected, so the ones the author retired disappear.
-fn preserved_entries(existing: &Path, fresh: &Path, rel: &[String], found: &mut Vec<(PathBuf, Vec<String>)>) -> Result<()> {
+///
+/// A skill folder the ship also ships files under - but without a `SKILL.md` of its own - is a
+/// collision this cannot resolve, so it is refused rather than carried or dropped.
+fn carried_entries(existing: &Path, shipped: &Path, rel: &[String]) -> Result<Vec<(PathBuf, Vec<String>)>> {
+    let mut found = Vec::new();
+    collect_carried(existing, shipped, rel, &mut found)?;
+    Ok(found)
+}
+
+fn collect_carried(existing: &Path, shipped: &Path, rel: &[String], found: &mut Vec<(PathBuf, Vec<String>)>) -> Result<()> {
     for entry in sorted(existing)? {
         let mut child = rel.to_vec();
         child.push(entry.file_name().to_string_lossy().into_owned());
         let path = entry.path();
-        let shipped = fresh.join(entry.file_name());
-        if ownership(&child) == Ownership::Preserved || (!shipped.exists() && path.join(SKILL_FILE).is_file()) {
+        let ship = shipped.join(entry.file_name());
+        if ownership(&child) == Ownership::Preserved {
             found.push((path, child));
             continue;
         }
+        // The same name is not the same owner: a skill this profile installed stays here even when
+        // the distribution ships files under that folder.
+        if path.join(SKILL_FILE).is_file() {
+            ensure!(
+                !ship.exists() || ship.join(SKILL_FILE).is_file(),
+                "{} is a skill this profile installed, and the distribution ships files there; move one before updating",
+                child.join("/")
+            );
+            if !ship.exists() {
+                found.push((path, child));
+            }
+            continue;
+        }
         if !is_link(&entry)? && entry.file_type()?.is_dir() {
-            preserved_entries(&path, &fresh.join(entry.file_name()), &child, found)?;
+            collect_carried(&path, &ship, &child, found)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a collision the replacement cannot resolve before the first write: a folder that is a
+/// skill here and only files there.
+fn preflight_trees(home: &Path, steps: &[Step]) -> Result<()> {
+    for step in steps {
+        let Step::Tree { src, rel } = step else { continue };
+        let dest = joined(home, rel);
+        if dest.is_dir() {
+            carried_entries(&dest, src, rel)?;
         }
     }
     Ok(())
