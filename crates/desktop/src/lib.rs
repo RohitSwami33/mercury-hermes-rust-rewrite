@@ -2353,7 +2353,7 @@ impl Mercury {
                 if let Err(e) = shell_art::choose(&root, shell_art::Choice { classic: Some(classic), ..Default::default() }) { self.error(crate::tr_format!("Could not save the layout: {e}", "无法保存布局：{e}", "無法儲存版面配置：{e}")); }
                 self.artwork = shell_art::shell_artwork(&root, &shell_art::load_choices(&root));
             }
-            Message::ProfileSetting(action)=>return profiles::with_owner(self, |app| profile_settings::update(app,action)),
+            Message::ProfileSetting(action)=>return profiles::settings_action(self, action),
             Message::Checkpoint(action)=>return checkpoint_ui::update(self,action),
             Message::SettingsView(view) if self.hud.on => {
                 // Settings pages belong in the app window, just like other full-page destinations.

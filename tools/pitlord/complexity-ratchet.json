@@ -38,7 +38,7 @@
     "crates/desktop/src/profile_settings.rs#update_other": 67,
     "crates/desktop/src/profile_settings.rs#view": 51,
     "crates/desktop/src/profiles.rs#settings_body": 30,
-    "crates/desktop/src/profiles.rs#update": 86,
+    "crates/desktop/src/profiles.rs#update": 77,
     "crates/desktop/src/profiles.rs#view": 30,
     "crates/desktop/src/project_discovery.rs#scan": 39,
     "crates/desktop/src/project_discovery.rs#update": 32,
