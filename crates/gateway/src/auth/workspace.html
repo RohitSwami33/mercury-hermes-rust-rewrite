@@ -26,7 +26,7 @@ article p { white-space:pre-wrap; margin:.35rem 0 }
 <main>
 <nav aria-label="Conversation history">
 <h1>Conversations</h1>
-<button id="new">New conversation</button>
+<button id="new" hidden>New conversation</button>
 <button id="refresh">Refresh</button>
 <p id="notice" role="status"></p>
 <div id="chats"></div>
@@ -55,6 +55,8 @@ let revision = 0, offset = 0, selected, cursor;
 const known = new Map();
 function reset() {
   creation = null;
+  canSend = false;
+  el('new').hidden = true;
   for (const chat of drafts.values()) chat.run?.stream?.close();
   drafts.clear();
   resetList();
@@ -72,10 +74,22 @@ function resetList() {
   el('status').textContent = '';
 }
 const drafts = new Map();
-let creation;
+let creation, canSend = false;
+async function loadIdentity() {
+  const generation = revision;
+  try {
+    const response = await fetch(base + 'api/auth/me', {mode:'same-origin', cache:'no-store'});
+    if (!response.ok) return;
+    const identity = await response.json();
+    if (generation !== revision) return;
+    canSend = !!identity.user_id && identity.member_id == null;
+    el('new').hidden = !canSend;
+    display();
+  } catch { /* History is still available when identity lookup fails. */ }
+}
 function display() {
   const chat = selected?.state;
-  el('compose').hidden = !chat;
+  el('compose').hidden = !chat || !canSend;
   el('live').textContent = chat?.preview || '';
   el('receipt').textContent = chat?.notice || '';
   if (!chat) { el('prompt').value = ''; return; }
@@ -89,6 +103,7 @@ function post(body, headers = {}) {
     body:JSON.stringify(body), signal:AbortSignal.timeout(30000)};
 }
 el('new').onclick = async () => {
+  if (!canSend || el('new').disabled) return;
   const previous = selected;
   creation ??= crypto.randomUUID();
   const key = creation;
@@ -115,7 +130,7 @@ el('prompt').oninput = event => {
 el('compose').onsubmit = async event => {
   event.preventDefault();
   const chat = selected?.state;
-  if (!chat || chat.sending || chat.run || !chat.text.trim()) return;
+  if (!canSend || !chat || chat.sending || chat.run || !chat.text.trim()) return;
   if (chat.retry?.text !== chat.text) chat.retry = {text:chat.text, submission_id:crypto.randomUUID()};
   const current = () => drafts.get(chat.id) === chat;
   chat.sending = true;
@@ -126,14 +141,16 @@ el('compose').onsubmit = async event => {
     const receipt = await read(path, current, post(chat.retry));
     if (!current()) return;
     if (!receipt.admission_id || receipt.ref?.session_id !== chat.id) throw Error();
+    chat.uncertain = null;
     chat.run = {id:receipt.admission_id, path:path + '/' + encodeURIComponent(receipt.admission_id),
-      prompt:chat.text, answer:'', tools:new Map()};
+      parts:[{role:'user', text:chat.text}]};
     chat.retry = null;
     chat.text = '';
     if (['terminal','unknown','parked'].includes(receipt.status)) finish(chat, receipt, receipt.outcome || receipt.status);
     else watch(chat);
-  } catch {
-    if (current()) chat.notice = 'Send unconfirmed. Retry unchanged text to check the same submission.';
+  } catch (error) {
+    if (current()) chat.notice = error.status === 403 ? 'Sending unavailable for this conversation. Your draft is saved on this page.'
+      : 'Send unconfirmed. Retry unchanged text to check the same submission.';
   } finally {
     chat.sending = false;
     display();
@@ -143,15 +160,24 @@ function finish(chat, receipt, status) {
   const run = chat.run;
   run.stream?.close();
   chat.run = null;
-  chat.notice = 'Run ' + run.id + ' · ' + status;
-  chat.preview = receipt.result?.text || receipt.result?.error || run.answer;
-  if (selected?.state === chat) select(selected.button, chat.id);
+  chat.uncertain = receipt.status === 'unknown' ? run.id : null;
+  chat.notice = 'Run ' + run.id + ' · ' + (chat.uncertain ?
+    'Outcome unknown. Delivery unconfirmed. Check saved messages before sending again.' : status);
+  chat.preview = receipt.result?.text || receipt.result?.error || chat.preview;
+  if (chat.uncertain) chat.preview = run.parts.map(part => part.text).join('\n\n');
+  if (selected?.state === chat) {
+    selected = {id:chat.id, button:selected.button, state:chat, replace:true};
+    cursor = null;
+    el('earlier').hidden = true;
+    display();
+    historyPage();
+  }
 }
 function watch(chat) {
   const run = chat.run;
   const current = () => drafts.get(chat.id) === chat && chat.run === run;
   function preview() {
-    chat.preview = [run.prompt, ...run.tools.values(), run.answer].filter(Boolean).join('\n\n');
+    chat.preview = run.parts.map(part => (part.role === 'user' ? 'You · ' : '') + part.text).join('\n\n');
     if (selected?.state === chat) display();
   }
   chat.notice = 'Waiting for Mercury…';
@@ -165,16 +191,24 @@ function watch(chat) {
     run.delay = 0;
     chat.notice = 'Working…';
     switch (event.type) {
-      case 'message.delta': run.answer += data.delta; break;
-      case 'message.correction': run.answer = data.payload.text; break;
-      case 'tool.started':
-      case 'tool.completed':
-        run.tools.set(data.tool_id, data.tool + ' · ' + (event.type === 'tool.started' ? 'running' : data.preview));
+      case 'message.delta':
+        if (run.parts.at(-1)?.role !== 'assistant') run.parts.push({role:'assistant', text:''});
+        run.parts.at(-1).text += data.delta;
         break;
+      case 'message.correction': run.parts.push({role:'user', text:data.payload.text}); break;
+      case 'tool.started':
+      case 'tool.completed': {
+        const tool = run.parts.find(part => part.role === 'tool' && part.id === data.tool_id);
+        const text = data.tool + ' · ' + (event.type === 'tool.started' ? 'running' : data.preview);
+        if (tool) tool.text = text;
+        else run.parts.push({role:'tool', id:data.tool_id, text});
+        break;
+      }
       case 'run.snapshot':
-        run.tools.clear();
-        run.answer = (data.messages || []).filter(m => ['assistant','tool'].includes(m.role))
-          .map(m => m.text ?? m.content).join('\n');
+        if (data.messages?.length) {
+          run.parts = data.messages.filter(m => ['user','assistant','tool'].includes(m.role))
+            .map(m => ({role:m.role, id:m.tool_call_id, text:m.text ?? m.content}));
+        }
         if (data.pending_controls?.length) chat.notice = 'Waiting for input in Desktop.';
         break;
       case 'approval.request':
@@ -204,7 +238,13 @@ function watch(chat) {
           finish(chat, receipt, receipt.outcome || receipt.status);
           return;
         }
-      } catch { if (!current()) return; }
+      } catch (error) {
+        if (!current()) return;
+        if (error.status === 404) {
+          finish(chat, {}, 'Receipt unavailable. Check saved messages before sending again.');
+          return;
+        }
+      }
       watch(chat);
     }, run.delay);
   }
@@ -214,11 +254,11 @@ function watch(chat) {
 
 async function read(path, current, options = {}) {
   const response = await fetch(base + 'api/sessions' + path, {cache:'no-store', mode:'same-origin', ...options});
-  if (current() && (response.status === 401 || response.status === 403)) {
+  if (current() && response.status === 401) {
     reset();
     el('notice').textContent = 'Access unavailable. Reload to sign in again.';
   }
-  if (!response.ok) throw Error();
+  if (!response.ok) throw Object.assign(Error(), {status:response.status});
   return response.json();
 }
 function select(button, id) {
@@ -279,7 +319,8 @@ async function historyPage() {
     if (data.session_id !== owner.id) throw Error();
     const page = document.createDocumentFragment();
     for (const row of data.messages) {
-      if (row.display_kind === 'hidden') continue;
+      if (row.display_kind === 'hidden' || (row.turn_id && (row.turn_id === owner.state.run?.id ||
+          row.turn_id === owner.state.uncertain))) continue;
       const article = document.createElement('article');
       const author = document.createElement('strong');
       author.textContent = row.role === 'user' ? 'You' : row.role === 'assistant' ? 'Mercury' : row.role;
@@ -291,8 +332,11 @@ async function historyPage() {
       article.append(author, body);
       page.append(article);
     }
-    el('messages').prepend(page);
-    if (!cursor && !owner.state.run) {
+    if (owner.replace) {
+      el('messages').replaceChildren(page);
+      owner.replace = false;
+    } else el('messages').prepend(page);
+    if (!cursor && !owner.state.run && !owner.state.uncertain) {
       owner.state.preview = '';
       display();
     }
@@ -311,10 +355,11 @@ async function historyPage() {
   }
 }
 el('more').onclick = list;
-el('refresh').onclick = () => { resetList(); list(); };
+el('refresh').onclick = () => { resetList(); loadIdentity(); list(); };
 el('earlier').onclick = historyPage;
 window.addEventListener('pagehide', reset);
-window.addEventListener('pageshow', event => { if (event.persisted) list(); });
+window.addEventListener('pageshow', event => { if (event.persisted) { loadIdentity(); list(); } });
+loadIdentity();
 list();
 </script>
 </html>

@@ -31,7 +31,18 @@ async fn send(State(state): State<Fixture>, Json(body): Json<Value>) -> Response
     if log.submissions.len() == 1 {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    (StatusCode::ACCEPTED, Json(receipt(false))).into_response()
+    let mut admitted = receipt(false);
+    if log.submissions.len() == 3 {
+        admitted["admission_id"] = json!("retired");
+    }
+    if log.submissions.len() == 4 {
+        admitted["admission_id"] = json!("unknown-1");
+        admitted["status"] = json!("unknown");
+    }
+    if log.submissions.len() == 5 {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    (StatusCode::ACCEPTED, Json(admitted)).into_response()
 }
 
 // Close each stream after one batch. The second connection has missed the replay
@@ -42,11 +53,13 @@ async fn events(State(state): State<Fixture>, OriginalUri(uri): OriginalUri) -> 
         None => {
             log.tools += 1;
             "id: one\nevent: message.delta\ndata: {\"delta\":\"streaming\"}\n\n\
+             id: steer\nevent: message.correction\ndata: {\"payload\":{\"text\":\"redirect\"}}\n\n\
+             id: reply\nevent: message.delta\ndata: {\"delta\":\"continued\"}\n\n\
              id: two\nevent: tool.completed\ndata: {\"tool_id\":\"call\",\"tool\":\"echo\",\"preview\":\"preview\"}\n\n"
         }
         Some("cursor=two") => {
             log.settled = true;
-            "id: three\nevent: run.snapshot\ndata: {\"messages\":[{\"role\":\"assistant\",\"text\":\"after gap\"}]}\n\n"
+            "id: three\nevent: run.snapshot\ndata: {\"messages\":[{\"role\":\"user\",\"text\":\"try echo\"},{\"role\":\"user\",\"text\":\"redirect\"},{\"role\":\"assistant\",\"text\":\"after gap\"}]}\n\n"
         }
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
@@ -63,6 +76,8 @@ async fn history(State(state): State<Fixture>, OriginalUri(uri): OriginalUri) ->
     } else if state.lock().unwrap().settled {
         json!([{"role":"user","content":"try echo"},{"role":"tool","content":"echo output"},
             {"role":"assistant","content":"stored answer"}])
+    } else if state.lock().unwrap().tools > 0 {
+        json!([{"role":"user","turn_id":"turn-1","content":"try echo"}])
     } else {
         json!([])
     };
@@ -74,7 +89,7 @@ const CHECKS: &str = r#"
   const type = value => { el('prompt').value = value; el('prompt').dispatchEvent(new Event('input')); };
   const messages = () => el('messages').textContent;
   const live = () => el('live').textContent;
-  await wait('history list', () => known.has('other'));
+  await wait('history list', () => known.has('other') && !el('new').hidden);
   el('new').click();
   await wait('create', () => selected?.id === 'chat');
   type('try echo');
@@ -85,12 +100,33 @@ const CHECKS: &str = r#"
   if (el('prompt').value !== 'try echo') throw Error('draft lost');
   el('send').click();
   await wait('delta and tool', () => live().includes('streaming') && live().includes('preview'));
+  if (!live().includes('You · redirect') || !live().includes('continued')) throw Error('missing steer');
+  known.get('other').click();
+  known.get('chat').click();
+  await wait('history loaded', () => !selected.loading);
+  if (messages().includes('try echo')) throw Error('duplicate prompt');
+  el('prompt').focus();
   type('next draft');
   await wait('gap', () => live().includes('after gap') && !live().includes('streaming'));
+  if (!live().includes('redirect')) throw Error('lost steer on snapshot');
   await wait('terminal', () => el('receipt').textContent.includes('turn-1') && messages().includes('stored answer'));
   if (live() || !messages().includes('echo output') || el('prompt').value !== 'next draft') throw Error('reconcile');
+  if (document.activeElement !== el('prompt')) throw Error('lost focus');
   el('earlier').click();
   await wait('paging', () => messages().includes('oldest') && messages().includes('stored answer'));
+  el('send').click();
+  await wait('admitted', () => el('prompt').value === '');
+  type('keep me');
+  await wait('retired', () => el('receipt').textContent.includes('Receipt unavailable') && !el('send').disabled);
+  if (el('prompt').value !== 'keep me') throw Error('retired draft lost');
+  await wait('restored', () => messages().includes('stored answer') && !messages().includes('oldest'));
+  el('send').click();
+  await wait('unknown', () => el('receipt').textContent.includes('Outcome unknown') && !selected.loading);
+  if (!live().includes('keep me')) throw Error('unsaved turn lost');
+  type('denied');
+  el('send').click();
+  await wait('denied', () => el('receipt').textContent.includes('Sending unavailable'));
+  if (el('prompt').value !== 'denied' || !messages().includes('stored answer')) throw Error('draft cleared');
 "#;
 
 async fn exercise(prefix: &str) {
@@ -119,10 +155,34 @@ async fn exercise(prefix: &str) {
             }),
         )
         .with_state(state.clone());
-    browser::run(prefix, routes, CHECKS).await;
+    let member = routes.clone().route(
+        "/api/auth/me",
+        get(|| async { Json(json!({"user_id":"reader","member_id":"member"})) }),
+    );
+    browser::run(
+        prefix,
+        member,
+        r#"
+      await wait('member', () => known.has('other'));
+      known.get('other').click();
+      await wait('loaded', () => !selected.loading);
+      if (!el('compose').hidden || !el('new').hidden) throw Error('read only');
+    "#,
+    )
+    .await;
+    let operator = routes.route(
+        "/api/auth/me",
+        get(|| async { Json(json!({"user_id":"operator"})) }),
+    );
+    browser::run(prefix, operator, CHECKS).await;
     let log = state.lock().unwrap();
-    assert_eq!((log.created, log.tools, log.submissions.len()), (1, 1, 2));
+    assert_eq!((log.created, log.tools, log.submissions.len()), (1, 1, 5));
     assert_eq!(log.submissions[0], log.submissions[1]);
+    assert_eq!(log.submissions[2]["text"], "next draft");
+    assert_ne!(
+        log.submissions[2]["submission_id"],
+        log.submissions[1]["submission_id"]
+    );
     assert_eq!(log.submissions[1]["text"], "try echo");
     assert!(
         log.submissions[1]["submission_id"]
