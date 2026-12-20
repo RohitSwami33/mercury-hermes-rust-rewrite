@@ -2611,6 +2611,7 @@ mod tests {
                 Ok((source, vec![route_model("other", "messages", &[]), route_model("kimi-k3", "responses", &[])])),
             )));
             assert_eq!(app.models.catalog.len(), 2);
+            assert_eq!(app.usage_display(), (true, true, false));
             assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"));
             assert_eq!(app.models.options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
             assert_eq!(app.models.options.reasoning_efforts, ["low", "high"]);
@@ -3302,15 +3303,15 @@ mod tests {
             app.models.selected_endpoint = Some("second".into());
             let second = app.begin_usage();
             app.models.usage_apply = Some(second.clone());
-            assert_eq!(app.usage_applied(first, Ok(serde_json::json!({}))).units(), 0);
+            assert_eq!(app.models_update(Action::UsageApplied(first, Ok(serde_json::json!({})))).units(), 0);
             assert!(app.current_usage(&second) && app.models.usage_loading);
-            let _ = app.usage_applied(second, Err("not applied".into()));
+            let _ = app.models_update(Action::UsageApplied(second, Err("not applied".into())));
             assert!(!app.models.usage_loading);
             assert!(app.models.usage.is_none());
             assert_eq!(app.models.error.as_deref(), Some("not applied"));
             let current = app.begin_usage();
             app.models.usage_apply = Some(current.clone());
-            let task = app.usage_applied(current.clone(), Ok(serde_json::json!({})));
+            let task = app.models_update(Action::UsageApplied(current.clone(), Ok(serde_json::json!({}))));
             assert!(task.units() > 0 && app.models.usage_loading);
             assert!(!app.current_usage(&current));
         });
