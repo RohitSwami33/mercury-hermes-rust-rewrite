@@ -35,6 +35,7 @@ mod audio;
 mod checkpoints;
 pub(crate) use checkpoints::RefitRequired;
 mod inference;
+mod limits;
 mod dialing;
 pub(crate) use responses_reasoning::clear_replay;
 mod responses_reasoning;
@@ -514,25 +515,24 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
             Status::Interrupted => Some("[The user stopped this reply before it finished.]"),
             Status::Failed(_) => Some("[This reply failed before it finished.]"),
         };
-        let mut unanswered: Vec<&str> = Vec::new();
+        let mut batch = replay::Batch::default();
         let prompt = if turn.context.is_empty() { std::borrow::Cow::Borrowed(turn.prompt.as_str()) } else { std::borrow::Cow::Owned(format!("{}{}", turn.prompt, turn.context)) };
         messages.push(json!({"role":"user","content":crate::Attachment::user_content(directory,&prompt,&turn.attachments)?}));
         for entry in &turn.entries {
             match entry {
                 Entry::User { text } => {
-                    answer_unfinished(&mut messages, &mut unanswered);
+                    batch.finish(&mut messages);
                     messages.push(json!({"role":"user","content":text}));
                 }
                 Entry::Assistant { text, calls, continuation } => {
                     if stopped.is_some() {
-                        answer_unfinished(&mut messages, &mut unanswered);
+                        batch.finish(&mut messages);
                         // A reply cut off while streaming can hold arguments that are not JSON yet.
-                        let valid = calls.iter().all(|call| serde_json::from_str::<serde_json::Map<String, Value>>(&call.arguments).is_ok());
-                        if !valid || (text.trim().is_empty() && calls.is_empty()) {
+                        if !replay::complete_message(text, calls) {
                             if !text.trim().is_empty() { messages.push(json!({"role":"assistant","content":text})); }
                             continue;
                         }
-                        unanswered.extend(calls.iter().map(|call| call.id.as_str()));
+                        batch.begin(calls);
                     }
                     let mut value = json!({"role":"assistant","content":text});
                     if let Some(saved) = continuation {
@@ -548,10 +548,10 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                     messages.push(value);
                 }
                 Entry::Tool { id, name, result, content, .. } => {
-                    if stopped.is_some() {
-                        let Some(position) = unanswered.iter().position(|call| call == id) else { continue };
-                        unanswered.remove(position);
-                    }
+                    let slot = if stopped.is_some() {
+                        let Some(slot) = batch.slot(id) else { continue };
+                        Some(slot)
+                    } else { None };
                     let mut message = json!({"role":"tool","tool_call_id":id,"content":result});
                     if let Some(content) = content {
                         message["tool_media"] = content.parts(directory)?;
@@ -559,12 +559,15 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                         message["content"] = json!("See the attached tool result.");
                         message["tool_media"] = parts;
                     }
-                    messages.push(message);
+                    match slot {
+                        Some(slot) => *slot = Some(message),
+                        None => messages.push(message),
+                    }
                 }
             }
         }
         if let Some(note) = stopped {
-            answer_unfinished(&mut messages, &mut unanswered);
+            batch.finish(&mut messages);
             match messages.last_mut() {
                 Some(last) if last["role"] == "assistant" && last.get("tool_calls").is_none() => {
                     let text = last["content"].as_str().unwrap_or_default();
@@ -577,12 +580,7 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
     Ok(messages)
 }
 
-/// Every tool call sent to a provider needs a result, including calls that never ran.
-fn answer_unfinished(messages: &mut Vec<Value>, unanswered: &mut Vec<&str>) {
-    for id in unanswered.drain(..) {
-        messages.push(json!({"role":"tool","tool_call_id":id,"content":"{\"error\":\"The reply stopped before this tool ran\"}"}));
-    }
-}
+mod replay;
 
 /// Anthropic reuses a prompt prefix it was asked to cache: the tools and system prompt, then the
 /// conversation up to each of the last two user messages (the previous round's end and this one's).
@@ -1149,9 +1147,21 @@ struct ProviderFailure {
     retry_until: Option<Instant>,
     cooldown_route: Option<[u8; 32]>,
     committed: bool,
+    /// The provider refused the body for its size in bytes, not in tokens. Compaction still
+    /// helps, but the route's learned token window is not what was over the cap.
+    byte_cap: bool,
 }
 
 impl ProviderFailure {
+    /// Record which limit the provider named, when that is why the body was refused.
+    fn note_limit(&mut self, status: Option<u16>, message: &str) {
+        self.byte_cap = self.kind == FailureKind::Overflow
+            && match status {
+                Some(code) => limits::refused(Some(code), message) == Some(limits::Limit::Bytes),
+                None => limits::byte_cap(message),
+            };
+    }
+
     fn new(kind: FailureKind, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -1160,12 +1170,7 @@ impl ProviderFailure {
             retry_until: None,
             cooldown_route: None,
             committed: false,
-        }
-    }
-
-    fn set_retry_after(&mut self, retry_after: Option<Instant>) {
-        if matches!(self.kind, FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient) {
-            self.retry_until = retry_after;
+            byte_cap: false,
         }
     }
 }
@@ -1197,10 +1202,15 @@ pub(crate) fn is_overflow(error: &anyhow::Error) -> Option<bool> {
     error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::Overflow && !failure.committed)
 }
 
+/// Whether the refusal named a byte cap, so the route's learned token window is still right.
+pub(crate) fn is_byte_cap(error: &anyhow::Error) -> Option<bool> {
+    error.downcast_ref::<ProviderFailure>().map(|failure| failure.byte_cap)
+}
+
 /// An error a provider sent inside its stream. `event` is the whole event: the error is its
 /// `error` member when it has one, and the event itself otherwise. Fields beside `error` still
 /// count, because some proxies put the only usable code there.
-fn provider_error(event: &Value) -> anyhow::Error {
+pub(super) fn provider_error(event: &Value) -> anyhow::Error {
     let error = event.get("error").filter(|error| !error.is_null()).unwrap_or(event);
     let parts = [error, event];
     let named = parts.iter().find_map(|part| {
@@ -1214,7 +1224,9 @@ fn provider_error(event: &Value) -> anyhow::Error {
     let kind = classify_failure(status, event, message, true);
     let detail = upstream_detail(Some(event), named).unwrap_or_else(|| message.to_owned());
     let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {detail}"));
+    failure.note_limit(status.map(|status| status.as_u16()), message);
     failure.status = status;
+    failure.set_retry_after(retry::Hints::default().with_body(event));
     failure.into()
 }
 
@@ -1250,14 +1262,22 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
                 "invalid access token", "access token expired"].iter().any(|text| normalized.contains(text))) {
         return Authentication;
     }
-    // A body larger than the provider accepts is an overflow, so compaction can trigger.
-    if status == Some(413)
-        || has_code(&["request_too_large", "payload_too_large", "content_too_large"]) {
+    // A refused request body names the limit it enforced: a byte or token cap compacts, while
+    // a quota behind the same status only needs a wait.
+    if let Some(limit) = limits::refused(status, message) {
+        return if limit == limits::Limit::Throttle { RateLimit } else { Overflow };
+    }
+    if has_code(&["request_too_large", "payload_too_large", "content_too_large"]) {
         return Overflow;
     }
     if has_code(&["context_length_exceeded", "context_window_exceeded", "model_context_window_exceeded", "prompt_too_long", "max_tokens_exceeded"])
         || crate::context::is_overflow(&anyhow!("{message}"))
     {
+        return Overflow;
+    }
+    // A proxy that re-wraps the body cap without a status leaves nothing else to recognize it,
+    // and compaction is the only recovery that changes what is sent.
+    if status.is_none() && limits::byte_cap(message) {
         return Overflow;
     }
     if has_code(&[
@@ -3063,6 +3083,7 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         }
     }
     let value = serde_json::from_slice::<Value>(&data).ok();
+    let retry_after = retry_after.with_body(value.as_ref().unwrap_or(&Value::Null));
     let reason = value.as_ref().and_then(|value| {
         value
             .pointer("/error/message")
@@ -3106,6 +3127,7 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         let mut failure = ProviderFailure::new(kind, message);
         failure.status = Some(status);
         failure.set_retry_after(retry_after);
+        failure.note_limit(Some(status.as_u16()), reason.unwrap_or_default());
         failure.into()
     };
     if let Some(detail) = upstream_detail(value.as_ref(), reason) {
@@ -3260,21 +3282,10 @@ fn opencode_go_entitlement_error(
     Some(anyhow!("Provider HTTP {status} — {code}{detail}"))
 }
 
-fn retry_after(response: &Response) -> Option<Instant> {
-    parse_retry_after(response.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?)
-}
+mod retry;
 
-fn parse_retry_after(value: &str) -> Option<Instant> {
-    let value = value.trim();
-    let wait = if let Ok(seconds) = value.parse() {
-        Duration::from_secs(seconds)
-    } else if let Ok(seconds) = value.parse() {
-        Duration::try_from_secs_f64(seconds).ok()?
-    } else {
-        let time = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-        (time.to_utc() - chrono::Utc::now()).to_std().unwrap_or_default()
-    };
-    Instant::now().checked_add(wait)
+fn retry_after(response: &Response) -> retry::Hints {
+    retry::Hints::from_headers(response.headers())
 }
 
 #[cfg(test)]

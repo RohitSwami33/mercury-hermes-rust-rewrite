@@ -13,7 +13,10 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use std::path::{Path, PathBuf};
 
+mod path_match;
 mod worktrees;
+
+pub use path_match::{path_depth, path_within};
 
 /// Collapse `.` and `..` components lexically: a `..` pops the previous
 /// component (and is dropped at the root), so `/a/x/../b` normalizes to

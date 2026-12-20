@@ -141,17 +141,19 @@ impl Context {
     /// root are dropped, since their paths no longer name the same files.
     /// Checkpoint, profile-home and limit configuration are kept.
     pub fn set_workspace_root(&mut self, workspace: impl AsRef<Path>) -> Result<()> {
-        let fresh = Self::new(workspace)?;
-        self.root = fresh.root;
-        self.input_root = fresh.input_root;
-        self.dir = fresh.dir;
-        self.observations
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Read observation cache is unavailable"))?
-            .clear();
+        self.adopt_workspace(&Self::new(workspace)?);
+        Ok(())
+    }
+
+    /// Share only the opened directory. Each profile keeps its own configuration
+    /// and starts with empty observations and no approval for the new root.
+    pub(crate) fn adopt_workspace(&mut self, opened: &Self) {
+        self.root.clone_from(&opened.root);
+        self.input_root.clone_from(&opened.input_root);
+        self.dir = opened.dir.clone();
+        self.observations = Arc::default();
         self.hinted = Arc::default();
         self.write_approved = false;
-        Ok(())
     }
 
     /// Instruction files from the subfolders this tool call reaches, the first time each is reached.
@@ -1582,14 +1584,17 @@ fn discover_skills(context: &Context) -> Result<(Vec<Skill>, Walk)> {
             .to_string_lossy()
             .into_owned();
         let name = frontmatter_field(&text, "name").unwrap_or(fallback);
-        let description = frontmatter_field(&text, "description").unwrap_or_else(|| {
-            text.lines()
-                .find(|line| {
-                    !line.trim().is_empty() && !line.starts_with('#') && line.trim() != "---"
-                })
-                .map(|line| truncate_text(line.trim(), 240).0.to_owned())
-                .unwrap_or_default()
-        });
+        let description = crate::skill_description::from_header(&text)
+            .map(|value| truncate_text(&value, 1024).0.to_owned())
+            .or_else(|| frontmatter_field(&text, "description"))
+            .unwrap_or_else(|| {
+                text.lines()
+                    .find(|line| {
+                        !line.trim().is_empty() && !line.starts_with('#') && line.trim() != "---"
+                    })
+                    .map(|line| truncate_text(line.trim(), 240).0.to_owned())
+                    .unwrap_or_default()
+            });
         let category = frontmatter_field(&text, "category").unwrap_or_else(|| {
             parent
                 .parent()

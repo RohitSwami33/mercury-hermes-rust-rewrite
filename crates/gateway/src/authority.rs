@@ -1,24 +1,18 @@
 //! Durable admission and ordered execution for a gateway-owned session.
 use super::*;
+mod group;
 mod background;
 mod batch;
 pub(crate) use background::Submitter;
 pub(super) use batch::Claim;
 mod recovery;
+use group::GroupMember;
 use crate::peer_routes::{
     PeerAdmission, PeerIdentity, PeerRouteGrant, RouteHandoff, SessionRoute,
     initial_route_generation, is_initial_route_generation,
 };
 use super::session_loop::{LoopMutation, LoopOccurrence, LoopState};
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct GroupMember {
-    pub(super) round: String,
-    pub(super) name: String,
-    pub(super) display: String,
-    pub(super) title: String,
-    pub(super) first: bool,
-}
 
 enum QueueClaimSource {
     Connector,
@@ -68,6 +62,9 @@ pub(super) struct Receipt {
     pub(super) route_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) peer_admission: Option<PeerAdmission>,
+    /// A connection may lend the executing turn tools, never a restart or a retry.
+    #[serde(skip)]
+    pub(super) client_turn: Option<ClientTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_epoch: Option<u64>,
     pub(super) status: String,
@@ -129,7 +126,7 @@ impl Receipt {
         })
     }
 
-    fn group_round_outcome(&self, running: bool) -> GroupRoundOutcome<'_> {
+    pub(super) fn group_round_outcome(&self, running: bool) -> GroupRoundOutcome<'_> {
         let status = match self.status.as_str() {
             "queued" => "pending",
             "started" if running => "pending",
@@ -220,7 +217,7 @@ impl Receipt {
             result["loop_occurrence"] = json!(occurrence);
         }
         if let Some(group) = &self.group {
-            result["group_round_id"] = json!(group.round);
+            group.attribute(&mut result);
         }
         if include_result {
             result["result"] = json!(self.result);
@@ -385,6 +382,7 @@ impl Authority {
                 },
                 route_generation: self.route.generation,
                 peer_admission: None,
+                client_turn: None,
                 owner_epoch: turn_index.is_some().then_some(1),
                 status: if turn_index.is_some() {
                     "unknown"
@@ -447,11 +445,17 @@ impl Authority {
         receipt.group.as_ref().map(|group| group.round.as_str())
     }
 
-    pub(super) fn group_round(&self, round: &str, running: bool) -> Option<GroupRoundOutcome<'_>> {
-        let mut members = self.receipts.iter()
-            .skip_while(|receipt| receipt.id != round)
-            .take_while(|receipt| receipt.group.as_ref().is_some_and(|group| group.round == round))
-            .peekable();
+    /// Both the round outcome and the reconnect roster cover the contiguous
+    /// admissions starting at the root. A child ID never selects a partial round.
+    pub(super) fn round_receipts<'a>(&'a self, round: &'a str) -> impl Iterator<Item = &'a Receipt> {
+        self.receipts.iter()
+            .skip_while(move |receipt| receipt.id != round)
+            .take_while(move |receipt| receipt.group.as_ref()
+                .is_some_and(|group| group.round == round))
+    }
+
+    pub(super) fn group_round<'a>(&'a self, round: &'a str, running: bool) -> Option<GroupRoundOutcome<'a>> {
+        let mut members = self.round_receipts(round).peekable();
         members.peek()?;
         // Use the first unfinished or unsuccessful member, not the last receipt:
         // a failure can cancel several later members in the same commit.
@@ -551,6 +555,11 @@ impl Authority {
         })
     }
 
+    // Admission and a deferred FIFO claim can straddle a new delegation.
+    fn loop_ready(&self, session: &LiveSession) -> bool {
+        self.session_loop.as_ref().is_some_and(|state| !state.waiting_for_child(session))
+    }
+
     /// Start the FIFO head and the compatible queued prefix behind it as one execution,
     /// at one generation, in one durable write. `allow_loop` is answered once, for a
     /// scheduled head only; a loop wake is never batched with anything else.
@@ -599,7 +608,10 @@ struct LegacyEntry {
 
 enum AdmissionOrigin<'a> {
     Loop(LoopOccurrence),
-    Chat { login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64>, actor: EffectActor, local_native: bool },
+    Chat {
+        login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64>,
+        actor: EffectActor, local_native: bool, client_turn: Option<ClientTurn>,
+    },
     Member {
         actor: teams::MemberTurn,
         login: auth::mercury::VerifiedLogin,
@@ -616,6 +628,13 @@ enum AdmissionOrigin<'a> {
 }
 
 impl AdmissionOrigin<'_> {
+    fn client_turn(&self) -> Option<ClientTurn> {
+        match self {
+            Self::Chat { client_turn, .. } => client_turn.clone(),
+            _ => None,
+        }
+    }
+
     /// A local-native desktop client captures draft blobs itself and
     /// submits full objects without gateway staging, so the staged
     /// digest fence does not apply to its Chat admissions; admission
@@ -725,81 +744,22 @@ pub(super) fn staged_cap_error(
 }
 
 impl Shared {
-    pub(super) async fn attach_file(&self, params: &Value, peer: &Peer) -> RpcResult {
-        let session = self.attached(params, peer).await?;
-        let name = required_string(params, "name")?.to_owned();
-        let _admissions = lock(&self.admissions);
-        self.require_admission()?;
-        let summary = lock(&session.summary).clone();
-        let expected = params.get("expected_route_generation").map(|v| v.as_u64().filter(|n| *n > 0)
-            .ok_or_else(|| RpcError::invalid("expected_route_generation must be a positive integer"))).transpose()?.unwrap_or_else(initial_route_generation);
-        let mut view = lock(&session.view);
-        require_attachment_route(&view, expected)?;
-        self.member_session_publication(peer.member, &summary, &["view_session", "attach_files"], || {
-            // Preview first: identify the attachment without writing its
-            // blob, refuse over-cap staging, and only then capture. A
-            // refused `file.attach` leaves no new blob behind.
-            let source = self.staged_source(&session, peer, params)?;
-            // A staged upload is read exactly once: the preview and the
-            // capture both derive from these in-memory bytes, so the
-            // checked identity and the stored snapshot cannot diverge
-            // if the source file changes between the two steps (the
-            // `image.*` path variants do the same).
-            let staged_data = match &source {
-                Some(source) => {
-                    let opened = fs::File::open(source).map_err(|e| RpcError::invalid(e.to_string()))?;
-                    Some(Attachment::read_validated(&name, opened).map_err(|e| RpcError::invalid(e.to_string()))?)
-                }
-                None => None,
-            };
-            let preview = match &staged_data {
-                Some(data) => Attachment::preview_bytes(name.clone(), data).map_err(|e| RpcError::invalid(e.to_string()))?,
-                None => Attachment::preview_data_url(name.clone(), required_string(params, "data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?,
-            };
-            let preview_key = preview.blob_path(&session.dir).to_string_lossy().into_owned();
-            if let Some(error) = staged_cap_error(&view.authority.staged, &preview_key, &preview) {
-                return Err(error);
-            }
-            let attachment = match &staged_data {
-                Some(data) => Attachment::capture_bytes(&session.dir, name.clone(), data).map_err(|e| RpcError::invalid(e.to_string()))?,
-                None => Attachment::capture_data_url(&session.dir, name.clone(), required_string(params, "data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?,
-            };
-            let path = attachment.snapshot_path(&session.dir).map_err(|e| RpcError::invalid(e.to_string()))?;
-            let key = path.to_string_lossy().into_owned();
-            if attachment != preview
-                && let Some(error) = staged_cap_error(&view.authority.staged, &key, &attachment)
-            {
-                return Err(error);
-            }
-            if view.authority.staged.get(&key) != Some(&attachment) {
-                let mut next = view.authority.clone();
-                next.staged.insert(key.clone(),attachment.clone());
-                next.persist(&session.writer,None).map_err(RpcError::internal)?;
-                view.authority = next;
-            }
-            Ok(json!({"attached":true,"uploaded":true,"path":path,"name":attachment.name,
-                "ref_text":format!("@file:{key}"),"attachment":attachment}))
-        })
-    }
-
-    pub(super) async fn submit(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
-        self.submit_chat(params, Some(peer), peer.verified_identity.clone()).await
-    }
-
     pub(super) async fn submit_http(
         self: &Arc<Self>,
         params: &Value,
         login: Option<auth::mercury::VerifiedLogin>,
     ) -> RpcResult {
         required_string(params, "submission_id")?;
-        self.submit_chat(params, None, login).await
+        reject_options(params, &["client_mcp"])?;
+        self.submit_chat(params, None, login, None).await
     }
 
-    async fn submit_chat(
+    pub(super) async fn submit_chat(
         self: &Arc<Self>,
         params: &Value,
         peer: Option<&Peer>,
         login: Option<auth::mercury::VerifiedLogin>,
+        client_turn: Option<ClientTurn>,
     ) -> RpcResult {
         reject_options(
             params,
@@ -926,7 +886,7 @@ impl Shared {
             let actor = peer.map(Peer::effect_actor).unwrap_or_else(|| EffectActor::operator(
                 login.as_ref().map(|login| EffectActor::account(login.identity())),
             ));
-            AdmissionOrigin::Chat { login, expected_route_generation, actor, local_native }
+            AdmissionOrigin::Chat { login, expected_route_generation, actor, local_native, client_turn }
         };
         let input = member.zip(input.as_deref()).map_or(input.clone(), |(actor, id)| {
             Some(format!("teams:{}:{id}", actor.member()))
@@ -1090,7 +1050,7 @@ impl Shared {
             rewound_attachments_digest: None,
             model: turn.model.clone(), options: GenerationOptions::default(), admitted_endpoint: None, sequence: authority.receipts.len() as u64 + 1,
             generation: authority.generation, owner_epoch: Some(self.authority_epoch), status: "terminal".into(), outcome: Some("published".into()),
-            route_generation: authority.route.generation, peer_admission: None,
+            route_generation: authority.route.generation, peer_admission: None, client_turn: None,
             result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, model_route_pinned: None, channel: None,
             committed_ns: None, python_selection: None, python_delivery: None,
             capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None, member_turn: None, verified_login: None, governed_memory: None,
@@ -1192,6 +1152,7 @@ impl Shared {
             sequence: 0,
             generation: 0,
             route_generation: initial_route_generation(),
+            client_turn: origin.client_turn(),
             peer_admission: match &origin {
                 AdmissionOrigin::Peer { admission, .. } => Some(admission.clone()),
                 _ => None,
@@ -1294,11 +1255,10 @@ impl Shared {
                 {
                     return Ok(existing.value(&self.profile_id, &sid, self.authority_epoch, false));
                 }
-                let blocked = summary.archived || summary.bot.as_deref().is_some_and(|bot| bot.starts_with("group:"));
                 let due = view.authority.session_loop.as_ref().filter(|state| {
-                    state.due(chrono::Utc::now().timestamp_millis()).as_ref() == Some(occurrence)
+                    state.due_for(&session, chrono::Utc::now().timestamp_millis()).as_ref() == Some(occurrence)
                 });
-                let Some(state) = due.filter(|_| !blocked) else {
+                let Some(state) = due.filter(|_| session_loop::eligible(&summary)) else {
                     return Ok(json!({"status":"stale"}));
                 };
                 candidate.text = state.wake_prompt(occurrence);
@@ -1337,13 +1297,9 @@ impl Shared {
                 let group = self.library.groups().map_err(RpcError::internal)?.into_iter().find(|group| group.id == id)
                     .ok_or_else(|| RpcError::new(4004, "not_found", "Group no longer exists"))?;
                 if group.members.is_empty() { return Err(RpcError::invalid("Group has no members")); }
-                let bots = self.library.bots().map_err(RpcError::internal)?;
-                let mut members = Vec::new();
-                for name in group.members {
-                    let bot = bots.iter().find(|bot| bot.name == name).ok_or_else(|| RpcError::invalid("Group member no longer exists"))?;
-                    members.push((name, bot.display_name.clone()));
-                }
-                members
+                let bots = self.library.registered_bots().map_err(RpcError::internal)?;
+                GroupMember::capture(&group, &bots, &candidate.id, &summary.title)
+                    .ok_or_else(|| RpcError::invalid("Group member no longer exists"))?
             } else { Vec::new() };
             if pending + members.len().max(1) > 51 {
                 return Err(RpcError::new(4001, "queue_full", "Session queue is full"));
@@ -1367,11 +1323,10 @@ impl Shared {
                 next.session_loop.as_mut().expect("validated due loop").reserve(occurrence);
             }
             candidate.sequence = next.receipts.len() as u64 + 1;
-            if let Some((name, display)) = members.first() {
-                candidate.group = Some(GroupMember { round: candidate.id.clone(), name: name.clone(), display: display.clone(), title: summary.title.clone(), first: true });
-            }
+            candidate.group = members.first().cloned();
             next.receipts.push_back(candidate.clone());
-            for (name, display) in members.into_iter().skip(1) {
+            for member in members.into_iter().skip(1) {
+                let display = &member.display;
                 let mut child = candidate.clone();
                 child.id = new_id();
                 if child.peer_admission.is_none() {
@@ -1382,7 +1337,7 @@ impl Shared {
                 child.rewound_attachments_digest = None;
                 child.attachments.clear();
                 child.sequence = next.receipts.len() as u64 + 1;
-                child.group = Some(GroupMember { round: candidate.id.clone(), name, display, title: summary.title.clone(), first: false });
+                child.group = Some(member);
                 next.receipts.push_back(child);
             }
             // A scheduled loop submission already holds the catalog fence. A
@@ -1399,6 +1354,7 @@ impl Shared {
                         }
                     }
                     self.library.session(&sid).is_ok_and(|summary| !summary.archived)
+                        && view.authority.loop_ready(&session)
                 }, &|receipt| self.submitter_admits(&summary, receipt))
             };
             if claim.is_none() && next.cancel_unavailable_hosted_queue(self.hosted_rooms) {
@@ -1493,19 +1449,23 @@ impl Shared {
     fn claim_pending_locked(
         &self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>, source: QueueClaimSource,
     ) -> Result<Option<Claim>> {
-        let sid = lock(&session.summary).id.clone();
+        // Summary preparation and session reads take summary before view. Snapshot
+        // it once so neither queue settlement nor the claim reverses that order.
+        let summary = lock(&session.summary).clone();
+        let sid = &summary.id;
         let mut view = lock(&session.view);
         let report_failure = matches!(source, QueueClaimSource::Worker);
         self.settle_unavailable_hosted_queue(session, &mut view).inspect_err(|error| {
             if report_failure {
-                self.emit_locked(session, &sid, &mut view, "error",
+                self.emit_locked(session, sid, &mut view, "error",
                     json!({"message":format!("Could not claim queued turn: {error:#}")}));
             }
         })?;
         if view.running || !self.is_accepting_work() {
             return Ok(None);
         }
-        self.settle_unadmitted_queue(session, &mut view)?;
+        let admits = |receipt: &Receipt| self.submitter_admits(&summary, receipt);
+        Self::settle_unadmitted_queue(&session.writer, &mut view, &admits)?;
         let mut next = view.authority.clone();
         if let Some((key, permissions)) = channel {
             let Some(head) = next.receipts.iter_mut().find(|receipt| receipt.status != "terminal") else {
@@ -1522,13 +1482,14 @@ impl Shared {
         }
         let mut catalog = None;
         let drain = !matches!(source, QueueClaimSource::Connector);
-        let summary = lock(&session.summary).clone();
-        let admits = |receipt: &Receipt| self.submitter_admits(&summary, receipt);
         let Some(claim) = next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, drain, || {
+            if !view.authority.loop_ready(session) {
+                return false;
+            }
             // Archive takes the opposite lock order. A busy catalog leaves the
             // loop queued for the scheduler to retry.
             catalog = self.catalog_edits.try_lock().ok();
-            catalog.is_some() && self.library.session(&sid).is_ok_and(|summary| !summary.archived)
+            catalog.is_some() && self.library.session(sid).is_ok_and(|summary| !summary.archived)
         }, &admits) else {
             return Ok(None);
         };
@@ -1545,7 +1506,7 @@ impl Shared {
                     payload["group_round_id"] = json!(group.round);
                 }
                 if report_failure {
-                    self.emit_scoped_locked(session, &sid, &mut view, "error", payload.clone(), EventScope::Session);
+                    self.emit_scoped_locked(session, sid, &mut view, "error", payload.clone(), EventScope::Session);
                 }
                 if retain_failure {
                     view.queued_claim_failure = Some(payload);
@@ -1615,6 +1576,10 @@ impl Shared {
         {
             root.verified_login = Some(login.clone());
         }
+        if let Some(member) = &root.group {
+            member.check_owner(&self.library, summary.bot.as_deref())
+                .map_err(|_| RpcError::invalid("The original group member is unavailable. The prompt remains parked"))?;
+        }
         root.status = "queued".into();
         if root.model.is_empty() { root.model = self.provider().model.clone(); }
         let mut children = Vec::new();
@@ -1623,20 +1588,17 @@ impl Shared {
             let group = self.library.groups().map_err(RpcError::internal)?.into_iter().find(|group| group.id == group_id)
                 .ok_or_else(|| RpcError::new(4004, "not_found", "Group no longer exists; the prompt remains parked"))?;
             if group.members.is_empty() { return Err(RpcError::invalid("Group has no members; the prompt remains parked")); }
-            let bots = self.library.bots().map_err(RpcError::internal)?;
-            let mut members = Vec::new();
-            for name in group.members {
-                let bot = bots.iter().find(|bot| bot.name == name).ok_or_else(|| RpcError::invalid("Group member no longer exists; the prompt remains parked"))?;
-                members.push((name, bot.display_name.clone()));
-            }
+            let bots = self.library.registered_bots().map_err(RpcError::internal)?;
+            let members = GroupMember::capture(&group, &bots, &root.id, &summary.title)
+                .ok_or_else(|| RpcError::invalid("Group member no longer exists; the prompt remains parked"))?;
             let pending = next.receipts.iter().filter(|receipt| receipt.status != "terminal").count();
             if pending + members.len() - 1 > 51 { return Err(RpcError::new(4001, "queue_full", "Group round exceeds the queue limit; the prompt remains parked")); }
             if next.receipts.iter().skip(index + 1).any(|receipt| receipt.status == "terminal") {
                 return Err(RpcError::unsupported("Cannot expand this legacy group prompt without changing completed receipts; the prompt remains parked"));
             }
-            let (name, display) = members.remove(0);
-            root.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: true });
-            for (offset, (name, display)) in members.into_iter().enumerate() {
+            root.group = members.first().cloned();
+            for (offset, member) in members.into_iter().skip(1).enumerate() {
+                let display = &member.display;
                 let mut child = root.clone();
                 child.id = new_id();
                 child.input_id = Some(format!("group-child:{}:legacy-{}", root.id, offset + 1));
@@ -1644,7 +1606,7 @@ impl Shared {
                 child.original_text_digest = None;
                 child.rewound_attachments_digest = None;
                 child.attachments.clear();
-                child.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: false });
+                child.group = Some(member);
                 children.push(child);
             }
         }

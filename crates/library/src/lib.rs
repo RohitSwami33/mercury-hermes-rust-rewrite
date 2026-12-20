@@ -26,6 +26,7 @@ pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_
 pub use lifecycle::{ArchiveFilter, DeletionArchive, DeletionGuard, GuardedDeletion, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, NativeRestoreRequest, NativeRestoreTarget, inspect_native_backup};
 pub use storage::{ProfileStorage, StorageTally, expired_web_upload};
+pub use projects::{path_depth, path_within};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};

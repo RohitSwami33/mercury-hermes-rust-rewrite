@@ -224,6 +224,14 @@ impl OwnerConnection {
             .context("Missing local token")?
             .to_owned())
     }
+    /// Single-use proof for a local HTTP scheduler change. It cannot open
+    /// a gateway socket. Send it only to this owner's API base.
+    pub async fn job_ticket(&self) -> Result<String> {
+        let mut params = self.identity();
+        params["purpose"] = json!("job");
+        self.ticket("session-ticket", params).await
+    }
+
     pub async fn terminal_ticket(&self) -> Result<(String, String)> {
         let token = self.local_token().await?;
         let api_base = self.api_base_url();
@@ -467,6 +475,26 @@ fn native_endpoint(endpoint: &Value) -> bool {
     matches!(endpoint["implementation"].as_str(), Some("mercury" | "hermes-rust"))
 }
 
+/// Connect a private skill reader to one existing local owner, without
+/// starting a profile, changing its provider or accepting a remote URL.
+pub async fn connect_skill_client(root: Option<PathBuf>) -> Result<GatewayClient> {
+    let root = match root {
+        Some(root) => root,
+        None => migration::existing_dir()?,
+    };
+    let root = fs::canonicalize(root).context("Could not open the profile data directory")?;
+    let owner = discover(&root)
+        .await?
+        .context("Start the local profile gateway first")?;
+    ensure!(
+        owner.is_native(),
+        "This command requires the native profile gateway"
+    );
+    let client = GatewayClient::new(crate::client::ClientOptions::default());
+    owner.connect(&client).await?;
+    Ok(client)
+}
+
 pub async fn discover(root: &Path) -> Result<Option<OwnerConnection>> {
     discover_until(root, Instant::now() + STARTUP_TIMEOUT).await
 }
@@ -628,6 +656,29 @@ async fn serve_control(
     }
 }
 
+fn profile_ticket(shared: &Shared, params: &Value) -> Result<String> {
+    ensure!(
+        params
+            .as_object()
+            .is_some_and(|obj| obj.keys().all(|key| matches!(
+                key.as_str(),
+                "profile_id" | "instance_id" | "purpose" | "scope" | "restart_wait"
+            )))
+            && params.get("scope").is_none_or(|scope| scope == "profile")
+            && params
+                .get("restart_wait")
+                .is_none_or(|policy| policy == "refuse"),
+        "PermissionError: invalid bootstrap parameters"
+    );
+    ensure!(!shared.shutdown.is_cancelled(), "owner_draining");
+    match params["purpose"].as_str() {
+        Some("interactive") => shared.issue_ticket(),
+        Some("job") => shared.tickets.issue_job(&shared.profile_id),
+        _ => anyhow::bail!("unsupported_purpose"),
+    }
+    .context("too_many_tickets")
+}
+
 async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value, bool) {
     let id = &req["id"];
     let instance = &shared.instance_id;
@@ -683,19 +734,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                     "owner_identity_mismatch"
                 );
                 match verb {
-                    "session-ticket" => {
-                        ensure!(params["purpose"] == "interactive", "unsupported_purpose");
-                        ensure!(
-                            params.as_object().is_some_and(|obj| obj.keys().all(|key|
-                                matches!(key.as_str(), "profile_id" | "instance_id" | "purpose" | "scope" | "restart_wait")))
-                                && params.get("scope").is_none_or(|scope| scope == "profile")
-                                && params.get("restart_wait").is_none_or(|policy| policy == "refuse"),
-                            "PermissionError: invalid bootstrap parameters"
-                        );
-                        ensure!(!shared.shutdown.is_cancelled(), "owner_draining");
-                        let ticket = shared.issue_ticket().context("too_many_tickets")?;
-                        Ok(ticket_reply(ticket))
-                    }
+                    "session-ticket" => Ok(ticket_reply(profile_ticket(shared, params)?)),
                     "rust.scoped-session-ticket" => {
                         ensure!(
                             params.as_object().is_some_and(|params| params.keys().all(|key| {

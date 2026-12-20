@@ -68,13 +68,13 @@ fn groups_remain_readable_and_deletable_after_the_last_bot_is_removed() {
         assert!(shown.iter().any(|label| label == &group.name), "{shown:?}");
         assert!(!shown.iter().any(|label| label == "No bots yet"));
 
-        let _ = update(&mut app, Action::OpenGroup(group.id.clone()));
+        let _ = update(&mut app, Action::OpenGroup(group.id.clone(), None));
         assert_eq!(app.current.as_ref().unwrap().id, chat.id);
         assert_eq!(
             mercury_engine::read_history(&chat.directory).unwrap().turns[0].prompt,
             "Keep this discussion"
         );
-        let _ = update(&mut app, Action::DeleteGroup(group.id));
+        let _ = update(&mut app, Action::DeleteGroup(group.id, None));
         let _ = update(&mut app, Action::ConfirmDelete);
         let archived = library.session(&chat.id).unwrap();
         assert!(archived.archived && archived.bot.is_none());

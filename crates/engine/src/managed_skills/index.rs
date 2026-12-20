@@ -27,6 +27,8 @@ pub fn description_limit(profile: &Path) -> usize {
 }
 
 pub(crate) fn clip(text: &str, limit: usize) -> String {
+    let row = crate::skill_description::one_line(text);
+    let text = row.as_ref();
     if text.chars().count() <= limit {
         return text.to_owned();
     }

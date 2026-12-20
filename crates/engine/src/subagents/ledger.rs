@@ -64,6 +64,9 @@ impl DelegationControls {
             .values_mut()
             .filter(|progress| unfinished(&progress.status))
         {
+            if progress.status == "cancelling" && let Some(saved) = &mut progress.recovery {
+                saved.stopped = true;
+            }
             progress.status = "interrupted".into();
             progress.summary =
                 Some("The conversation owner ended before the child settled.".into());
@@ -148,24 +151,37 @@ impl DelegationControls {
     }
 
     pub fn cancel(&self, id: Option<&str>) -> Result<usize> {
+        self.stop_matching(|row| id.is_none_or(|id| row.id == id || row.delegation_id == id))
+    }
+
+    /// A parent stop must fence a retry even between discovering and claiming it.
+    /// Ordinary background jobs continue to have their own cancel control.
+    pub fn stop_automatic_resume(&self) -> Result<usize> {
+        self.stop_matching(|row| row.recovery.as_ref().is_some_and(|saved| {
+            saved.automatic || row.status == "interrupted"
+        }))
+    }
+
+    fn stop_matching(&self, matches: impl Fn(&Progress) -> bool) -> Result<usize> {
         let mut state = self.0.state.lock().unwrap();
         let mut updated = state.records.clone();
-        let ids: Vec<_> = updated
-            .values_mut()
-            .filter(|row| {
-                id.is_none_or(|id| row.id == id || row.delegation_id == id)
-                    && matches!(row.status.as_str(), "queued" | "running")
-            })
-            .map(|row| {
-                row.status = "cancelling".into();
-                row.updated_at = super::now();
-                row.id.clone()
-            })
-            .collect();
+        let mut ids = Vec::new();
+        for row in updated.values_mut().filter(|row| matches(row)) {
+            match row.status.as_str() {
+                "queued" | "running" => row.status = "cancelling".into(),
+                "interrupted" if row.recovery.as_ref().is_some_and(|saved| !saved.stopped) => {}
+                _ => continue,
+            }
+            if let Some(saved) = &mut row.recovery {
+                saved.stopped = true;
+            }
+            row.updated_at = super::now();
+            ids.push(row.id.clone());
+        }
         if ids.is_empty() {
             return Ok(0);
         }
-        persist(&self.0.path, &updated)?;
+        let result = persist(&self.0.path, &updated);
         state.records = updated;
         for id in &ids {
             if let Some(cancel) = state.cancellations.get(id) {
@@ -173,7 +189,57 @@ impl DelegationControls {
             }
         }
         self.0.changed.notify_waiters();
+        result?;
         Ok(ids.len())
+    }
+
+    pub(super) fn owner(&self) -> &Path {
+        self.0.path.parent().expect("conversation directory")
+    }
+
+    pub(super) fn bind(&self, row: &mut Progress, scope: [u8; 32]) -> Result<()> {
+        let mut state = self.0.state.lock().unwrap();
+        let mut updated = state.records.clone();
+        let live = updated.get_mut(&row.id).context("The child disappeared")?;
+        ensure!(live.status == "running" && live.recovery.is_none(), "The child stopped");
+        let recovery = super::Recovery::new(scope);
+        live.recovery = Some(recovery.clone());
+        persist(&self.0.path, &updated)?;
+        state.records = updated;
+        row.recovery = Some(recovery);
+        Ok(())
+    }
+
+    pub(crate) fn candidates(&self) -> Vec<Progress> {
+        self.list(None).into_iter().filter(|row| {
+            row.background && row.status == "interrupted"
+                && row.recovery.as_ref().is_some_and(super::Recovery::automatic_candidate)
+        }).take(super::MAX_TASKS).collect()
+    }
+
+    pub(super) fn resume(
+        &self, row: &mut Progress, automatic: bool, parent: &CancellationToken,
+    ) -> Result<CancellationToken> {
+        let mut state = self.0.state.lock().unwrap();
+        ensure!(!state.closed && !parent.is_cancelled(), "The conversation is stopping");
+        ensure!(!state.paused.0.load(Ordering::SeqCst), "Delegation spawning is paused");
+        ensure!(state.records.get(&row.id) == Some(row) && row.status == "interrupted"
+            && row.background, "Choose an interrupted background child in this conversation");
+        let saved = row.recovery.as_mut().context("This child predates safe continuation")?;
+        ensure!(!automatic || saved.automatic_candidate(), "Automatic continuation was stopped");
+        saved.attempts = saved.attempts.checked_add(1).context("Too many continuations")?;
+        saved.automatic = automatic;
+        saved.stopped = false;
+        row.status = "queued".into();
+        row.updated_at = super::now();
+        row.summary = None;
+        let mut updated = state.records.clone();
+        updated.insert(row.id.clone(), row.clone());
+        persist(&self.0.path, &updated)?;
+        state.records = updated;
+        let token = parent.child_token();
+        state.cancellations.insert(row.id.clone(), token.clone());
+        Ok(token)
     }
 
     pub async fn wait_idle(&self) {
@@ -240,12 +306,12 @@ impl DelegationControls {
     }
 
     pub fn interrupt_all(&self) {
-        self.0.state.lock().unwrap().closed = true;
-        if let Err(error) = self.cancel(None) {
-            eprintln!("Could not record delegation cancellation: {error:#}");
-            for token in self.0.state.lock().unwrap().cancellations.values() {
-                token.cancel();
-            }
+        // A service shutdown is not an explicit operator stop. Preserve any existing
+        // stop decision but leave other unfinished jobs eligible after reopening.
+        let mut state = self.0.state.lock().unwrap();
+        state.closed = true;
+        for token in state.cancellations.values() {
+            token.cancel();
         }
     }
 
@@ -313,8 +379,10 @@ impl DelegationControls {
                         .get_mut(&progress.id)
                         .context("Delegation task disappeared")?;
                     row.status = "running".into();
-                    row.started_at = super::now();
-                    row.updated_at = row.started_at;
+                    row.updated_at = super::now();
+                    if row.recovery.is_none() {
+                        row.started_at = row.updated_at;
+                    }
                     let started = row.clone();
                     persist(&self.0.path, &updated)?;
                     // Recheck after persisting: an ancestor's pause
@@ -343,11 +411,21 @@ impl DelegationControls {
 
     pub(super) fn finish(&self, mut progress: Progress) -> Result<Progress> {
         let mut state = self.0.state.lock().unwrap();
-        if state
-            .records
-            .get(&progress.id)
-            .is_some_and(|row| row.status == "cancelling")
-        {
+        let live = state.records.get(&progress.id).context("The child disappeared")?;
+        let attempt = |row: &Progress| row.recovery.as_ref().map_or(0, |r| r.attempts);
+        ensure!(unfinished(&live.status) && attempt(live) == attempt(&progress),
+            "The child attempt already settled");
+        let stopped = live.status == "cancelling" || (live.recovery.as_ref().is_some_and(|r| r.automatic)
+            && state.cancellations.get(&progress.id).is_some_and(CancellationToken::is_cancelled));
+        progress.recovery.clone_from(&live.recovery);
+        if let Some(saved) = &mut progress.recovery {
+            if stopped {
+                saved.stopped = true;
+                saved.last_stopped_outcome = progress.summary.clone();
+            }
+            saved.recovered = !stopped && saved.attempts > 0 && progress.status == "completed";
+        }
+        if stopped {
             progress.status = "interrupted".into();
         }
         progress.current_tool = None;

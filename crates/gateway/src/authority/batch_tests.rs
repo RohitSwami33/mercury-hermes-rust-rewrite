@@ -25,6 +25,7 @@ mod tests {
             generation: 0,
             route_generation: initial_route_generation(),
             peer_admission: None,
+            client_turn: None,
             owner_epoch: None,
             status: "queued".into(),
             outcome: None,
@@ -135,6 +136,17 @@ mod tests {
     }
 
     #[test]
+    fn an_editor_tool_grant_never_crosses_a_batch_boundary() {
+        let mut editor = receipt("editor", "use my tools");
+        editor.client_turn = Some(Default::default());
+        let plain = receipt("plain", "ordinary prompt");
+        let mut first = queue(vec![editor.clone(), plain.clone()]);
+        let mut last = queue(vec![plain, editor]);
+        assert_eq!(ids(&claim(&mut first)), ["editor"]);
+        assert_eq!(ids(&claim(&mut last)), ["plain"]);
+    }
+
+    #[test]
     fn every_independent_shape_is_a_fifo_boundary() {
         let boundaries: Vec<(&str, fn(&mut Receipt))> = vec![
             ("parked", |row| row.status = "parked".into()),
@@ -144,10 +156,9 @@ mod tests {
             ("other options", |row| row.options.provider_group = Some("other".into())),
             ("loop wake", |row| row.loop_occurrence = Some(LoopOccurrence { loop_id: "loop".into(), ordinal: 1 })),
             ("channel input", |row| row.channel = Some(ChannelExecution::default())),
-            ("group member", |row| row.group = Some(GroupMember {
-                round: "round".into(), name: "name".into(), display: "display".into(),
-                title: "title".into(), first: true,
-            })),
+            ("group member", |row| row.group = Some(serde_json::from_value(json!({
+                "round":"round", "name":"name", "display":"display", "title":"title", "first":true
+            })).unwrap())),
         ];
         for (label, change) in boundaries {
             let mut follower = receipt("b", "second");

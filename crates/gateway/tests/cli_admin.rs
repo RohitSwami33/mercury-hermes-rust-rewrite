@@ -1,3 +1,5 @@
+#[path = "cli_admin/notes.rs"]
+mod notes;
 mod support;
 
 use axum::{Router, http::header, routing::post};
@@ -676,3 +678,7 @@ async fn admin_session_discovery_preserves_native_refusals() {
     let outcome = admin_outcome(cli(), &["resolve", name, "--params", &params]).await;
     assert_admin_rpc_refusal(outcome, &unknown, 4004, "unknown_command");
 }
+
+#[cfg(feature = "acp")]
+#[path = "cli_admin/acp.rs"]
+mod acp;
