@@ -91,6 +91,10 @@ class BatchRunner:
         if checkpoint_file.is_file():
             try:
                 ckpt = json.loads(checkpoint_file.read_text(encoding="utf-8"))
+                if isinstance(ckpt, dict) and "token" in ckpt:
+                    # Migrate legacy checkpoints that previously serialized credentials.
+                    ckpt.pop("token", None)
+                    checkpoint_file.write_text(json.dumps(ckpt, indent=2), encoding="utf-8")
                 self.admitted_runs = ckpt.get("admitted_runs", {})
                 if self.client.base_url == "http://127.0.0.1:8080" and ckpt.get("base_url"):
                     self.client.base_url = ckpt["base_url"]
@@ -140,8 +144,6 @@ class BatchRunner:
 
     def run(self) -> dict[str, Any]:
         """Execute the batch run with checkpointing and trajectory output."""
-        if not self.client.token:
-            raise MercuryError("Authentication token is required for batch runner execution; pass token or set MERCURY_GATEWAY_TOKEN")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         dataset = self._read_dataset()
         total_samples = len(dataset)
@@ -151,6 +153,9 @@ class BatchRunner:
 
         if self.resume:
             completed_keys, records_by_row = self._load_state(dataset)
+
+        if not self.client.token:
+            raise MercuryError("Authentication token is required for batch runner execution; pass token or set MERCURY_GATEWAY_TOKEN")
 
         # Filter items: match row and prompt together
         remaining = [

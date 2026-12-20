@@ -21,11 +21,17 @@ from mercury_client.trajectory import build_trajectory, normalize_trajectory
 class TestBatchRunner(unittest.TestCase):
     def setUp(self):
         import os
+        self._old_gateway_token = os.environ.get("MERCURY_GATEWAY_TOKEN")
         os.environ["MERCURY_GATEWAY_TOKEN"] = "fixture-token-1234567890abcdef"
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
 
     def tearDown(self):
+        import os
+        if self._old_gateway_token is None:
+            os.environ.pop("MERCURY_GATEWAY_TOKEN", None)
+        else:
+            os.environ["MERCURY_GATEWAY_TOKEN"] = self._old_gateway_token
         self.temp_dir.cleanup()
 
     def test_failed_retry_followed_by_success_keeps_success(self):
@@ -251,6 +257,23 @@ class TestBatchRunner(unittest.TestCase):
                 with self.assertRaises(MercuryError) as cm:
                     runner_no_token.run()
                 self.assertIn("token", str(cm.exception).lower())
+
+                # 3. Legacy checkpoint containing a token is scrubbed on load and never trusted.
+                checkpoint_path = out_dir / "checkpoint.json"
+                legacy = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+                legacy["token"] = secret_token
+                checkpoint_path.write_text(json.dumps(legacy, indent=2), encoding="utf-8")
+                runner_migrate = BatchRunner(
+                    dataset_file=dataset_file,
+                    output_dir=out_dir,
+                    resume=True,
+                    token=None,
+                    data_dir=empty_env_dir,
+                )
+                runner_migrate.client.token = None
+                with self.assertRaises(MercuryError):
+                    runner_migrate.run()
+                self.assertNotIn(secret_token, checkpoint_path.read_text(encoding="utf-8"))
             finally:
                 if old_env_token is not None:
                     os.environ["MERCURY_GATEWAY_TOKEN"] = old_env_token
