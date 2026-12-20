@@ -87,7 +87,7 @@ pub fn for_base_url(base: &str) -> Option<&'static Provider> {
 }
 
 fn client() -> Result<Client> {
-    Ok(Client::builder().user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?)
+    Ok(Client::builder().user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).no_proxy().build()?)
 }
 /// MiniMax moved its OAuth endpoints to account.minimax.io behind 307s; follow
 /// those (method and body kept) only within https *.minimax.io.
@@ -97,7 +97,7 @@ fn minimax_client() -> Result<Client> {
             && attempt.url().host_str().is_some_and(|h| h == "minimax.io" || h.ends_with(".minimax.io"));
         if ok { attempt.follow() } else { attempt.stop() }
     });
-    Ok(Client::builder().user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(20)).redirect(policy).build()?)
+    Ok(Client::builder().user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(20)).redirect(policy).no_proxy().build()?)
 }
 fn now() -> i64 { chrono::Utc::now().timestamp() }
 
@@ -472,6 +472,7 @@ fn replace_token(store: &Store, id: &str, state: &Value, mut renewed: Value) -> 
 async fn refresh(id: &str, state: Value) -> Result<Value> {
     let refresh = state["refresh_token"].as_str().filter(|t| !t.is_empty()).context("The session expired. Sign in again in Settings › Accounts")?.to_owned();
     let client = client()?;
+    let refresh_secret = refresh.clone();
     let (url, form): (String, Vec<(&str, String)>) = match id {
         "openai-codex" => (CODEX_TOKEN_URL.into(), vec![("grant_type", "refresh_token".into()), ("refresh_token", refresh), ("client_id", CODEX_CLIENT_ID.into())]),
         "xai-oauth" => (match state["token_endpoint"].as_str() { Some(e) => https_on(e, "x.ai")?, None => xai_token_endpoint(&client).await? },
@@ -480,7 +481,8 @@ async fn refresh(id: &str, state: Value) -> Result<Value> {
         _ => bail!("This account cannot be refreshed here"),
     };
     let client = if id == "minimax-oauth" { minimax_client()? } else { client };
-    let response = client.post(url).header("Accept", "application/json").form(&form).send().await?;
+    let response = client.post(url).header("Accept", "application/json").form(&form).send().await
+        .map_err(|error| crate::privacy::redacted_request_error("Token refresh failed", error, &[refresh_secret.as_str()]))?;
     ensure!(response.status().is_success(), "Token refresh returned HTTP {}. Sign in again in Settings › Accounts", response.status());
     let body: Value = response.json().await?;
     if id == "minimax-oauth" {
@@ -495,7 +497,8 @@ async fn qwen_token() -> Result<String> {
     if expiry_ms / 1000 > now() + 120 { return creds["access_token"].as_str().map(str::to_owned).context("Missing Qwen access token"); }
     let refresh = creds["refresh_token"].as_str().context("The Qwen session expired. Run `qwen` to sign in again")?.to_owned();
     let body: Value = client()?.post(QWEN_TOKEN_URL).header("Accept", "application/json").form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", QWEN_CLIENT_ID)])
-        .send().await?.error_for_status().context("Qwen token refresh failed")?.json().await?;
+        .send().await.map_err(|error| crate::privacy::redacted_request_error("Qwen token refresh failed", error, &[refresh.as_str()]))?
+        .error_for_status().context("Qwen token refresh failed")?.json().await?;
     let access = body["access_token"].as_str().context("Qwen returned no access token")?.to_owned();
     creds["access_token"] = json!(access);
     if let Some(r) = body["refresh_token"].as_str() { creds["refresh_token"] = json!(r); }
@@ -522,6 +525,10 @@ where
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    pub(crate) fn oauth_clients() -> [Client; 2] {
+        [client().unwrap(), minimax_client().unwrap()]
+    }
 
     #[tokio::test]
     async fn account_clients_do_not_forward_sign_in_outside_allowed_hosts() {
