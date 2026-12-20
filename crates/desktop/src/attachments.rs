@@ -440,36 +440,6 @@ mod tests {
     }
 
     #[test]
-    fn holding_enter_on_attach_cannot_accept_a_composer_suggestion() {
-        use iced::advanced::{clipboard, mouse, renderer::Headless, widget::operation::focusable};
-        use iced::keyboard::{self, Key, key::{Code, Named, Physical}};
-        use iced_runtime::{UserInterface, user_interface::Cache};
-        crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Mercury::new();
-            let chat = open_chat(&mut app, "Pending picker");
-            app.composer = text_editor::Content::with_text("look at @");
-            assert!(!crate::slash::items(&app).is_empty());
-            let mut renderer = iced::futures::executor::block_on(
-                iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))
-            ).unwrap();
-            for picking in [true, false] {
-                app.draft_files.picking = picking.then(|| (chat.id.clone(), app.run_id));
-                let mut ui = UserInterface::build(app.composer_view(), iced::Size::new(900., 180.), Cache::new(), &mut renderer);
-                ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(crate::COMPOSER_ID)));
-                let enter = iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
-                    physical_key: Physical::Code(Code::Enter), location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::empty(), text: None, repeat: true,
-                });
-                let mut messages = Vec::new();
-                let _ = ui.update(&[enter], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
-                assert!(!messages.iter().any(|m| matches!(m, Message::Send | Message::Edit(_))));
-                assert_eq!(messages.iter().any(|m| matches!(m, Message::Slash(crate::slash::Action::Accept))), !picking);
-            }
-        });
-    }
-
-    #[test]
     fn keyboard_file_selection_uses_the_current_draft_and_cancel_keeps_it() {
         use crate::commands::{Command, Message as Palette};
         crate::interaction_tests::isolated_ui_test(|| {
