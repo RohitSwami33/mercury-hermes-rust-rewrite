@@ -156,10 +156,15 @@ const PLACES: [(&str, &str, &str, &str); 4] = [
 ];
 
 #[cfg(feature = "onboarding-guide")]
+fn guide_available(app: &Mercury) -> bool {
+    app.library.is_some() && !app.chat.is_remote() && app.connections.config.mode == crate::connections::Mode::Local
+}
+
+#[cfg(feature = "onboarding-guide")]
 fn reply_to_guide(app: &mut Mercury, reply: Reply) -> iced::Task<Message> {
     let Some(library) = app.library.as_ref() else { return iced::Task::none() };
-    if app.chat.is_remote() || app.onboarding.saving.is_some() { return iced::Task::none(); }
-    let root = library.root().to_owned();
+    if !guide_available(app) || app.onboarding.saving.is_some() { return iced::Task::none(); }
+    let library = library.clone();
     let guide = app.onboarding.guide;
     let request = uuid::Uuid::new_v4();
     app.onboarding.saving = Some(request);
@@ -168,19 +173,21 @@ fn reply_to_guide(app: &mut Mercury, reply: Reply) -> iced::Task<Message> {
         app.screen = super::Screen::Chat;
     }
     iced::Task::perform(async move {
-        tokio::task::spawn_blocking(move || guide.apply(&root, reply))
+        tokio::task::spawn_blocking(move || library.with_profile_write(|root| Ok(guide.apply(root, reply)?)))
             .await.map_err(|_| ())?.map_err(|_| ())
     }, move |result| Message::Onboarding(Action::GuideSaved(request, result)))
 }
 
 #[cfg(feature = "onboarding-guide")]
 pub(super) fn guide_panel(app: &Mercury) -> Option<Element<'_, Message>> {
-    if app.chat.is_remote() { return None; }
+    if !guide_available(app) { return None; }
     let line = app.onboarding.guide.line()?;
     let p = ui::palette(app.dark);
     let mut replies = row![].spacing(6);
-    for &(label, action) in line.replies.iter().chain(&[("Skip guide", Reply::Skip)]) {
-        replies = replies.push(button(text(tr(label)).size(12))
+    for (index, &(label, action)) in line.replies.iter().chain(&[("Skip guide", Reply::Skip)]).enumerate() {
+        let shortcut = if action == Reply::Skip { "S" } else if index == 0 { "A" } else { "B" };
+        let caption = if app.onboarding.open { format!("{shortcut} · {}", tr(label)) } else { tr(label).to_owned() };
+        replies = replies.push(button(text(caption).size(12))
             .on_press_maybe(app.onboarding.saving.is_none().then_some(Message::Onboarding(Action::Guide(action)))));
     }
     Some(container(column![text(tr(line.text)).size(14), replies].spacing(8)).width(Fill).padding(12)
@@ -223,11 +230,12 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         ].spacing(20).into(),
     } };
     #[cfg(feature = "onboarding-guide")]
-    let body: Element<'_, Message> = if app.chat.is_remote() { body } else {
-        let guide = app.onboarding.guide;
-        let (label, reply) = if guide.line().is_some() { ("Skip guide", Reply::Skip) } else { (guide.start_label(), Reply::Start) };
-        column![body, button(text(tr(label)).size(13)).style(ui::quiet_button)
-            .on_press_maybe(app.onboarding.saving.is_none().then_some(Message::Onboarding(Action::Guide(reply))))].spacing(8).into()
+    let body: Element<'_, Message> = if !guide_available(app) { body } else if let Some(panel) = guide_panel(app) {
+        column![panel, body].spacing(8).into()
+    } else {
+        let caption = format!("G · {}", tr(app.onboarding.guide.start_label()));
+        column![body, button(text(caption).size(13)).style(ui::quiet_button)
+            .on_press_maybe(app.onboarding.saving.is_none().then_some(Message::Onboarding(Action::Guide(Reply::Start))))].spacing(8).into()
     };
     let panel = container(super::settings::quiet_scroll(container(body).padding(Padding { top: 40.0, right: 40.0, bottom: 40.0, left: 40.0 }).max_width(640)))
         .max_width(640).max_height(720)
@@ -284,6 +292,18 @@ fn shortcut(app: &Mercury, key: keyboard::Key<&str>) -> Option<Message> {
     let style = !rename && app.onboarding.step == Step::Style;
     if editing_color(app) {
         return None;
+    }
+    #[cfg(feature = "onboarding-guide")]
+    if let Key::Character(c) = &key && guide_available(app) && app.onboarding.saving.is_none() {
+        let line = app.onboarding.guide.line();
+        let action = match (c.to_ascii_lowercase().as_str(), line.as_ref()) {
+            ("g", None) => Some(Reply::Start),
+            ("s", Some(_)) => Some(Reply::Skip),
+            ("a", Some(line)) => line.replies.first().map(|r| r.1),
+            ("b", Some(line)) => line.replies.get(1).map(|r| r.1),
+            _ => None,
+        };
+        if let Some(reply) = action { return Some(Message::Onboarding(Action::Guide(reply))); }
     }
     match key {
         Key::Named(Named::Enter) => Some(Message::Onboarding(if style || rename { Action::Close } else { Action::Next })),
@@ -610,6 +630,26 @@ mod keyboard_tests {
             app.onboarding.open = true;
             app.screen = Screen::Provider;
             assert_eq!(update(&mut app, Action::Close).units(), 0);
+        });
+    }
+
+    #[cfg(feature = "onboarding-guide")]
+    #[test]
+    fn onboarding_guide_shortcuts_belong_to_the_visible_local_guide() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.onboarding.open = true;
+            app.composer = iced::widget::text_editor::Content::with_text("Draft");
+            let key = |app: &Mercury, c| shortcut(app, Key::Character(c));
+            assert!(matches!(key(&app, "g"), Some(Message::Onboarding(Action::Guide(Reply::Start)))));
+            let root = app.library.as_ref().unwrap().root();
+            app.onboarding.guide = Guide::default().apply(root, Reply::Start).unwrap();
+            for (c, expected) in [("A", Reply::Chat), ("b", Reply::Files), ("s", Reply::Skip)] {
+                assert!(matches!(key(&app, c), Some(Message::Onboarding(Action::Guide(action))) if action == expected));
+            }
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            assert!(key(&app, "a").is_none());
+            assert_eq!(app.composer.text(), "Draft");
         });
     }
 
