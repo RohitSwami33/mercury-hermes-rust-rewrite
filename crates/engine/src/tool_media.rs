@@ -277,6 +277,7 @@ mod tests {
         assert!(!text.contains(&STANDARD.encode(&wav)));
         assert!(!saved.has_image());
         let data = saved.parts(home.path()).unwrap();
+        assert!(crate::provider::messages_have_pdf(&[json!({"role":"tool","tool_media":data})]));
         let chat = chat_messages(vec![
             json!({"role":"tool","tool_call_id":"one","content":text,"tool_media":data}),
             json!({"role":"tool","tool_call_id":"two","content":"another result"}),
@@ -292,6 +293,7 @@ mod tests {
         assert_eq!(messages[1]["source"]["data"], STANDARD.encode(pdf));
         let responses = provider_parts(&data, Protocol::Responses);
         assert_eq!(responses[1]["type"], "input_file");
+        assert_eq!(responses[1]["file_data"], format!("data:application/pdf;base64,{}", STANDARD.encode(pdf)));
         assert_eq!(legacy_parts(&raw.to_string(), home.path()).unwrap(), data);
     }
 
