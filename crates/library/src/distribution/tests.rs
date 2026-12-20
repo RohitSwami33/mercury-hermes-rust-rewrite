@@ -714,6 +714,126 @@ fn more_than_one_planned_source_for_the_cron_store_is_refused() {
 }
 
 #[test]
+fn an_update_keeps_a_skill_installed_inside_a_category_the_ship_owns() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    let mine = "---\nname: mine\n---\nMine.\n";
+    write_files(&home, &[("skills/research/mine/SKILL.md", mine)]);
+    authored_second(&source);
+    write_files(&source, &[("skills/research/SKILL.md", "---\nname: research\n---\nCategory skill.\n")]);
+
+    let report = library.update_distribution("research-agent", false).unwrap();
+    assert_eq!(
+        fs::read_to_string(home.join("skills/research/mine/SKILL.md")).unwrap(),
+        mine,
+        "a skill the operator installed inside the category survives the refresh"
+    );
+    assert!(home.join("skills/research/mine/SKILL.md").is_file(), "and it is still on disk");
+    assert_eq!(
+        fs::read_to_string(home.join("skills/research/SKILL.md")).unwrap(),
+        "---\nname: research\n---\nCategory skill.\n",
+        "the shipped category skill lands"
+    );
+    assert_eq!(fs::read_to_string(home.join("skills/arxiv/SKILL.md")).unwrap(), "---\nname: arxiv\n---\nSearch papers and cite them.\n");
+    assert!(report.kept.iter().any(|path| path == "skills/research/mine"), "{:?}", report.kept);
+}
+
+#[test]
+fn an_update_keeps_a_skill_installed_under_the_skills_root() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    let local = "---\nname: local\n---\nMine.\n";
+    write_files(&home, &[("skills/local/SKILL.md", local)]);
+    authored_second(&source);
+    write_files(&source, &[("skills/SKILL.md", "---\nname: root\n---\nRoot skill.\n")]);
+
+    let report = library.update_distribution("research-agent", false).unwrap();
+    assert_eq!(fs::read_to_string(home.join("skills/local/SKILL.md")).unwrap(), local, "the operator's skill under the root survives");
+    assert!(home.join("skills/SKILL.md").is_file(), "the shipped root skill lands");
+    assert!(report.kept.iter().any(|path| path == "skills/local"), "{:?}", report.kept);
+}
+
+#[test]
+fn a_cron_store_is_checked_at_the_path_the_merge_writes() {
+    let temporary = tempfile::tempdir().unwrap();
+    // A ship whose store sits in a directory spelled `CRON`.
+    let source = directory(temporary.path(), "upper");
+    write_files(&source, &[("distribution.yaml", "name: upper\nversion: 1.0.0\n"), ("SOUL.md", "First.\n")]);
+    fs::create_dir_all(source.join("CRON")).unwrap();
+    fs::write(source.join("CRON").join("jobs.json"), JOB).unwrap();
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    library.install_distribution(&source.to_string_lossy(), Some("upper")).unwrap();
+    let home = library.profile_path("upper").unwrap();
+    assert!(home.join("cron/jobs.json").is_file(), "the merge writes the canonical store");
+    fs::remove_file(home.join("cron/jobs.json")).unwrap();
+    fs::create_dir(home.join("cron/jobs.json")).unwrap();
+
+    let error = format!("{:#}", library.update_distribution("upper", false).unwrap_err());
+    assert!(
+        error.contains("cron/jobs.json is a directory in this profile"),
+        "the check reads the path the merge writes: {error}"
+    );
+    assert!(home.join("cron/jobs.json").is_dir(), "the profile is unchanged");
+    assert_eq!(fs::read_to_string(home.join("SOUL.md")).unwrap(), "First.\n", "nothing was written before the refusal");
+}
+
+#[test]
+fn a_generated_environment_example_is_refused_before_any_write() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    write_files(&home, &[("SOUL.md", "operator soul\n")]);
+    fs::create_dir(home.join(".env.EXAMPLE")).unwrap();
+    authored_second(&source);
+    let mut body = fs::read_to_string(source.join("distribution.yaml")).unwrap();
+    body.push_str("env_requires:\n  - name: OPENAI_API_KEY\n");
+    fs::write(source.join("distribution.yaml"), body).unwrap();
+
+    let error = format!("{:#}", library.update_distribution("research-agent", false).unwrap_err());
+    assert!(
+        error.contains(".env.EXAMPLE is a directory in this profile"),
+        "the generated example is checked with the rest: {error}"
+    );
+    assert_eq!(fs::read_to_string(home.join("SOUL.md")).unwrap(), "operator soul\n", "nothing was written before the refusal");
+    assert!(home.join(".env.EXAMPLE").is_dir(), "the profile is unchanged");
+}
+
+#[test]
+fn a_generated_environment_example_refuses_a_link_before_any_write() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    write_files(&home, &[("SOUL.md", "operator soul\n")]);
+    let outside = directory(temporary.path(), "outside");
+    if !point_at(&outside.join("missing"), &home.join(".env.EXAMPLE")) {
+        eprintln!("skipped: this host cannot make a dangling link");
+        return;
+    }
+    authored_second(&source);
+    let mut body = fs::read_to_string(source.join("distribution.yaml")).unwrap();
+    body.push_str("env_requires:\n  - name: OPENAI_API_KEY\n");
+    fs::write(source.join("distribution.yaml"), body).unwrap();
+
+    let error = format!("{:#}", library.update_distribution("research-agent", false).unwrap_err());
+    assert!(error.contains(".env.EXAMPLE is a link in this profile"), "{error}");
+    assert_eq!(fs::read_to_string(home.join("SOUL.md")).unwrap(), "operator soul\n", "nothing was written before the refusal");
+}
+
+#[test]
 fn two_sources_for_the_cron_store_are_refused() {
     let temporary = tempfile::tempdir().unwrap();
     let source = directory(temporary.path(), "source");

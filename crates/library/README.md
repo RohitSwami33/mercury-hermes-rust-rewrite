@@ -374,7 +374,7 @@ println!("wrote {:?}, kept {:?}", report.written, report.kept);
 | `SOUL.md`, `mcp.json` and every other authored file | Managed | Written | Replaced |
 | `config.yaml` | Overridden | Written | Kept once the profile has one; `force_config` takes the author's copy |
 | `cron/jobs.json` | Managed | Merged by job id; a newly shipped job arrives paused | Same, and each job keeps the installer's enabled or paused state and run record |
-| `skills/<category>/<name>/` | Managed | Written as a whole skill folder | Replaced as a whole folder: a file the author retired disappears, and the installer's own entries inside it are kept |
+| `skills/<category>/<name>/` | Managed | Written as a whole skill folder | Replaced as a whole folder: a file the author retired disappears, while the installer's own entries inside it - and any skill it installed inside a category the ship now owns - are kept |
 | `memories/`, `sessions/`, `logs/`, `workspace/`, `home/`, `backups/`, `uploads/`, `cache/`, `local/`, `plugin-data/`, `state-snapshots/` | Preserved | Never read | Never touched |
 | `.env`, `auth.json`, `accounts-oauth.json`, `.mercury-storage-key*`, `state.db*`, `mercury.db*` at any depth | Preserved | Never read | Never touched |
 | `mercury-profile-identity.json` | Preserved | Never written: the installer mints the profile's id | Never replaced, even when the manifest claims the file |

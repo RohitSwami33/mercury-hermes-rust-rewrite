@@ -306,6 +306,7 @@ fn parts_of(root: &str) -> Result<Vec<String>> {
 }
 
 /// One write the payload will make.
+#[derive(Clone)]
 enum Step {
     /// A shipped file.
     File { src: PathBuf, rel: Vec<String> },
@@ -551,7 +552,17 @@ fn payload(source: &Path, home: &Path, manifest: &Manifest, preserve_config: boo
         ..Default::default()
     };
     let mut steps = destinations(plan(source, &manifest.owned_roots(), &mut report)?, home)?;
-    validate(home, &steps)?;
+    // The environment example is written after the payload, so its destination is checked with the
+    // rest: a link or a directory there would otherwise fail half way through the update.
+    let example = vec![ENV_EXAMPLE_FILE.to_owned()];
+    // Only a file already in place keeps the example out of the plan: a directory or a link there
+    // is the operator's to clear, and it is refused below rather than skipped.
+    let generate_example = !manifest.env_requires.is_empty() && !home.join(ENV_EXAMPLE_FILE).is_file();
+    let mut checked = steps.clone();
+    if generate_example {
+        checked.push(Step::File { src: PathBuf::new(), rel: example.clone() });
+    }
+    validate(home, &checked)?;
     // A root entry the installer owns is reported even when no authored root reaches it: the
     // distribution shipped a credential store or user data, and the operator should read that.
     for entry in sorted(source)? {
@@ -570,7 +581,7 @@ fn payload(source: &Path, home: &Path, manifest: &Manifest, preserve_config: boo
     for step in &steps {
         write(home, step, preserve_config, &mut report)?;
     }
-    if !manifest.env_requires.is_empty() && !home.join(ENV_EXAMPLE_FILE).exists() {
+    if generate_example {
         fs::write(home.join(ENV_EXAMPLE_FILE), env_template(&manifest.env_requires)).context("Could not write .env.EXAMPLE")?;
         report.env_example = true;
     }
@@ -612,7 +623,7 @@ fn replace_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) ->
     copy_tree(src, &fresh, rel, report)?;
     let mut kept = Vec::new();
     if dest.is_dir() {
-        preserved_entries(dest, rel, &mut kept)?;
+        preserved_entries(dest, &fresh, rel, &mut kept)?;
     }
     for (from, child) in kept {
         copy_entry(&from, &joined(&fresh, &child[rel.len()..]))?;
@@ -631,19 +642,21 @@ fn replace_tree(src: &Path, dest: &Path, rel: &[String], report: &mut Report) ->
     Ok(())
 }
 
-/// Collect the installer's own entries from the folder about to be replaced. A managed entry is
-/// not collected: the shipped folder carries it, and the ones its author retired disappear.
-fn preserved_entries(existing: &Path, rel: &[String], found: &mut Vec<(PathBuf, Vec<String>)>) -> Result<()> {
+/// Collect the entries a replacement must carry over: the installer's own data, and a skill folder
+/// it installed inside the one being replaced (`skills/research/mine` when the ship now owns
+/// `skills/research`). A managed file is not collected, so the ones the author retired disappear.
+fn preserved_entries(existing: &Path, fresh: &Path, rel: &[String], found: &mut Vec<(PathBuf, Vec<String>)>) -> Result<()> {
     for entry in sorted(existing)? {
         let mut child = rel.to_vec();
         child.push(entry.file_name().to_string_lossy().into_owned());
         let path = entry.path();
-        if ownership(&child) == Ownership::Preserved {
+        let shipped = fresh.join(entry.file_name());
+        if ownership(&child) == Ownership::Preserved || (!shipped.exists() && path.join(SKILL_FILE).is_file()) {
             found.push((path, child));
             continue;
         }
         if !is_link(&entry)? && entry.file_type()?.is_dir() {
-            preserved_entries(&path, &child, found)?;
+            preserved_entries(&path, &fresh.join(entry.file_name()), &child, found)?;
         }
     }
     Ok(())
@@ -700,6 +713,11 @@ fn destinations(steps: Vec<Step>, home: &Path) -> Result<Vec<Step>> {
             if let Some(held) = held_name(home, &rel[0])? {
                 rel[0] = held;
             }
+        }
+        // The merge writes this one path, so the check has to read it: a ship that spells the
+        // parent `CRON` still lands in `cron/jobs.json`.
+        if is_cron_store(&rel) {
+            rel = vec![CRON_ROOT.to_owned(), CRON_STORE.to_owned()];
         }
         if rel == step.rel() {
             planned.push(step);
