@@ -277,6 +277,23 @@ fn matching_an_unoffered_guide_does_not_accept_other_references() {
 }
 
 #[test]
+fn recovery_before_the_first_rename_keeps_the_live_reference() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = directory(tmp.path(), "home");
+    let source = directory(tmp.path(), "source");
+    let file = "skills/arxiv/references/guide.md";
+    write_files(&source, &[(file, "new")]);
+    write_files(&home, &[(file, "local")]);
+    let steps = plan(&source, &[file.into()], &mut Report::default()).unwrap();
+    let backup = directory(&home, SWAP);
+    write_files(&backup, &[("target", file)]);
+
+    recover_skill(&home, &steps).unwrap();
+    assert_eq!(fs::read_to_string(home.join(file)).unwrap(), "local");
+    assert!(!backup.exists());
+}
+
+#[test]
 fn editing_a_restored_reference_leaves_the_recovery_backup_unchanged() {
     assert_independent_backup(false);
 }
