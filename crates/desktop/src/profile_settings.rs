@@ -928,14 +928,17 @@ mod memory_picker_tests {
     #[test]
     fn provider_saves_follow_their_owner_when_switching_pages() {
         use crate::profiles::{self, Action as Profile, Section};
+        use std::sync::Arc;
         isolated_ui_test(|| {
             let (mut app, _) = Mercury::new();
             let library = app.library.as_ref().unwrap().clone();
             let agent = library.registry().unwrap().create_profile("writer").unwrap();
             app.screen = crate::Screen::Profiles;
             let _ = app.update(Message::Profile(Profile::Select(profiles::current_name())));
+            app.chat.connection = None;
             let _ = app.update(Message::Profile(Profile::Settings(Some(Section::Memory))));
             assert!(app.profile_settings.inventory_request.is_some());
+            let chat = app.chat.connection().expect("the current agent uses the chat gateway");
             let other = library.registry().unwrap().create_profile("reader").unwrap();
             let pick = || Message::ProfileSetting(Action::SetMemoryProviderId("plugin:journal".into()));
             let _ = app.update(pick());
@@ -943,7 +946,10 @@ mod memory_picker_tests {
             let _ = app.update(Message::Profile(Profile::Select(agent.name.clone())));
             let memory = || Message::Profile(Profile::Settings(Some(Section::Memory)));
             let _ = app.update(memory());
+            assert!(profiles::owner_settings(&app).unwrap().inventory_request.is_some());
+            assert!(Arc::ptr_eq(&chat, &app.chat.connection().unwrap()), "listing another agent's providers must keep the chat connection");
             let _ = app.update(pick());
+            assert!(Arc::ptr_eq(&chat, &app.chat.connection().unwrap()), "saving another agent's provider must keep the chat connection");
             let first = profiles::owner_settings(&app).unwrap().memory_save.unwrap().0;
             let _ = app.update(Message::ProfileSetting(Action::MemoryProviderSet(
                 library.root().to_owned(), main, Ok(inventory("available")))));
