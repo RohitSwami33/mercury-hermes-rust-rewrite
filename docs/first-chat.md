@@ -101,6 +101,12 @@ In the child, `/rewind 2` previews keeping the first two turns. Check the number
 
 **Settings → About** lists this app's own build first, then every saved machine once, each with the version that machine reported for itself. A gateway is asked only while Mercury already holds a connection to it (for an SSH machine, only while its own tunnel is the one connected), so a machine that is asleep, offline or not connected reads **Version unknown** instead of being woken up to answer; connect to it, or choose **Check again**, to replace that with its version. A version that was never checked is never shown as up to date. Mercury updates only itself from this page — a gateway is updated on the machine it runs on.
 
+## Follow a remote routine result
+
+With a remote profile connected, open **Routines** to view that profile's Inbox. Select a result to mark it read. **Show run** looks up its run ID. **Open result chat** and **Routine chat** follow the result and source conversations on that gateway. **Load older results** expands the list. Use **Refresh** to pick up reads on another device or retry after reconnecting.
+
+An unavailable or unsupported remote Inbox displays an error. Named profiles on a shared stock gateway cannot open Inbox because its requests lack a profile selector. Switch back to the local profile for local routines.
+
 ## Follow what a tool did
 
 A reply's tool calls fold into one line above it, such as **Read system clock and 2 more steps**. Select the line to see each call and its result. A run with a failed or refused call starts open and says how many failed or did not run; select the line to fold it like any other.

@@ -8,6 +8,62 @@ use super::chat_scroll::Direction;
 use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
     widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
+mod remote_inbox {
+    use super::{Element, Fill, button, column, container, row, scrollable, text, tr};
+    use crate::remote::inbox::{Action, Inbox};
+
+    impl Inbox {
+        pub fn list(&self, current: bool) -> Element<'_, Action> {
+            let mut rows = column![button(tr("Refresh")).on_press(Action::Refresh)].spacing(8);
+            if current {
+                rows = rows.push(text(format!("{} · {}", tr("Inbox"), self.page.unread_count)).size(15));
+                for item in &self.page.items {
+                    let dot = if item.unread { "● " } else { "" };
+                    rows = rows.push(button(column![text(format!("{dot}{}", item.job_name)).size(14), text(&item.preview).size(12)].spacing(4))
+                        .width(Fill).on_press_maybe((!self.busy).then(|| Action::Read(self.request, item.id.clone()))));
+                }
+                if self.page.next_offset.is_some() {
+                    rows = rows.push(button(tr("Load older results")).on_press_maybe((!self.busy).then_some(Action::More(self.request))));
+                }
+            }
+            scrollable(rows).height(Fill).into()
+        }
+
+        pub fn detail(&self, current: bool) -> Element<'_, Action> {
+            let mut body = column![text(tr("Inbox")).size(22)].spacing(10);
+            if !current || self.error.is_some() {
+                body = body.push(text(tr("Remote Inbox unavailable"))).push(button(tr("Refresh")).on_press(Action::Refresh));
+                if current && let Some(reason) = &self.error { body = body.push(text(reason).size(13)); }
+            } else if self.busy {
+                body = body.push(text(tr("Loading Inbox...")));
+            } else if let Some(item) = self.item() {
+                let mut links = column![button(tr("Show run")).on_press(Action::Run(self.request))].spacing(6);
+                for (id, label) in [(&item.session_id, tr("Open result chat")), (&item.routine_session_id, tr("Routine chat"))] {
+                    if let Some(id) = id {
+                        links = links.push(button(label).on_press(Action::Chat(self.request, id.clone())));
+                    }
+                }
+                body = body.push(text(&item.job_name).size(18)).push(text(&item.delivered_at).size(12)).push(links);
+                if let Some(run) = &self.run {
+                    body = body.push(text(format!("{} · {}", item.run_id, run["status"].as_str().unwrap_or_default())))
+                        .push(text(run["finished_at"].as_str().unwrap_or_default()).size(12));
+                }
+                if let Some(error) = &self.run_error {
+                    body = body.push(text(format!("{} · {error}", item.run_id)));
+                }
+                body = body.push(text(&item.output).size(14));
+            } else {
+                body = body.push(text(if self.page.items.is_empty() { tr("No results yet") } else { tr("Select a result") }));
+            }
+            container(scrollable(body).height(Fill)).padding(16).width(Fill).height(Fill).into()
+        }
+
+        pub fn view(&self, current: bool) -> Element<'_, Action> {
+            row![container(self.list(current)).width(260), self.detail(current)].spacing(12).height(Fill).into()
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
     pub background: Color, pub sidebar: Color, pub foreground: Color, pub secondary: Color,
@@ -150,6 +206,35 @@ impl Mercury {
             else if self.hud.window == Some(window) { self.hud_view() } else { self.view() };
         container(page).width(Fill).height(Fill).style(move |_| container::Style { background: Some(p.background.into()), ..Default::default() }).into()
     }
+    pub(super) fn has_local_jobs(&self) -> bool {
+        !self.remote_routines() && !self.scheduled.jobs().is_empty()
+    }
+
+    fn inbox_current(&self) -> bool {
+        self.inbox_connection().is_some_and(|c| self.scheduled.remote.matches(&c))
+    }
+
+    fn routine_list(&self, dark: bool) -> Element<'_, Message> {
+        if self.remote_routines() {
+            let list = self.scheduled.remote.list(self.inbox_current());
+            return self.page_panel_with(tr("Inbox"), None, None, None, list.map(|a| Message::Scheduled(scheduled::Action::Remote(a))));
+        }
+        self.page_panel(tr("Routines"),
+            ("add", tr("New routine"), self.scheduled.can_create().then_some(Message::Scheduled(scheduled::Action::New))),
+            self.scheduled.portal_list(dark).map(Message::Scheduled))
+    }
+
+    fn routine_stage(&self, portal: bool) -> Element<'_, Message> {
+        if self.remote_routines() {
+            let inbox = &self.scheduled.remote;
+            let current = self.inbox_current();
+            let stage = if portal { inbox.detail(current) } else { inbox.view(current) };
+            return stage.map(|a| Message::Scheduled(scheduled::Action::Remote(a)));
+        }
+        let stage = if portal { self.scheduled.portal_stage(self.dark) } else { self.scheduled.view() };
+        stage.map(Message::Scheduled)
+    }
+
     /// In the portal shell Routines and the agents overview are rail destinations: pages, not
     /// cards floating over the chat. The view and the reveal (`floating_surface`) both ask here.
     fn portal_page(&self) -> bool { self.artwork.is_some() && matches!(self.screen, Screen::Cron | Screen::Agents) }
@@ -172,7 +257,7 @@ impl Mercury {
         let portal_list_page = self.artwork.is_some() && matches!(self.screen, Screen::Profiles | Screen::Cron);
         let overlay = !portal_page && matches!(self.screen, Screen::Provider | Screen::Import | Screen::Workspaces | Screen::About | Screen::CommandCenter | Screen::Agents | Screen::Cron);
         let body: Element<'_, _> = match self.screen {
-            Screen::Cron if portal_page => page_stage(self.scheduled.portal_stage(self.dark).map(Message::Scheduled)),
+            Screen::Cron if portal_page => page_stage(self.routine_stage(true)),
             Screen::Agents if portal_page => container(command_center::agents(self)).padding(Padding { top: 24.0, right: 28.0, bottom: 16.0, left: 28.0 }).height(Fill).into(),
             Screen::Tools => self.capabilities(),
             Screen::Messaging | Screen::Webhooks => {
@@ -218,9 +303,7 @@ impl Mercury {
             let stage = if !settings_page { main } else if self.screen == Screen::Import { settings::imports(self) } else { settings::provider(self) };
             // A list→detail page carries its list in the frame's leading panel, as Chats does.
             let page_panel = match self.screen {
-                Screen::Cron => Some(self.page_panel(tr("Routines"),
-                    ("add", tr("New routine"), self.scheduled.can_create().then_some(Message::Scheduled(scheduled::Action::New))),
-                    self.scheduled.portal_list(dark).map(Message::Scheduled))),
+                Screen::Cron => Some(self.routine_list(dark)),
                 Screen::Profiles => Some(self.page_panel(tr("Agents"), ("add", tr("New agent"), Some(Message::Profile(super::profiles::Action::New))), super::profiles::portal_list(self))),
                 Screen::Artifacts => Some(self.page_panel_with(tr("Library"), Some(self.artifacts.portal_summary()),
                     Some(super::artifacts::Artifacts::portal_search(dark).map(Message::Artifacts)), None, self.artifacts.portal_panel(dark).map(Message::Artifacts))),
@@ -250,7 +333,7 @@ impl Mercury {
             let card = match self.screen {
                 Screen::Provider => settings::provider(self), Screen::Import => settings::imports(self),
                 Screen::CommandCenter => command_center::view(self), Screen::Agents => command_center::agents(self),
-                Screen::Cron => self.scheduled.view().map(Message::Scheduled),
+                Screen::Cron => self.routine_stage(false),
                 Screen::Workspaces => self.workspaces(), _ => self.about(),
             };
             let scrim = self.reveal.scrim(0.22);
@@ -486,7 +569,7 @@ impl Mercury {
                 body = body.push(container(menu).padding([3, 10]));
             }
             // Cron jobs sit at the bottom of the list, as in the redesign; hidden while searching.
-            let chats = if self.search.trim().is_empty() && !self.scheduled.jobs().is_empty() { chats.push(self.cron_section()) } else { chats };
+            let chats = if self.search.trim().is_empty() && self.has_local_jobs() { chats.push(self.cron_section()) } else { chats };
             body = body.push(scrollable(container(chats).padding([0, 10])).height(Fill));
         }
         container(body.push(container(rail).padding([2, 12]))).width(SIDEBAR_WIDTH).height(Fill).style(move |_| panel(p.sidebar, 0.0, None)).into()
