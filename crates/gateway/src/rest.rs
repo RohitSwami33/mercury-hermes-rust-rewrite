@@ -242,14 +242,38 @@ fn row(shared: &Shared, candidate: &Candidate) -> Value {
             _ => 0,
         })
         .sum::<usize>();
-    json!({
+    let usage = mercury_engine::usage::summary(&summary.directory).unwrap_or_default();
+    let mut row = json!({
         "id":summary.id,"title":summary.title,"source":source,"profile":shared.profile_name,"unavailable":unavailable,
         "project_id":summary.project_id,"is_default_profile":shared.profile_name=="default",
         "started_at":epoch_time(&summary.created_at),"last_active":epoch_time(summary.recency()),
+        // Stock clients require the billing keys even without a session price.
+        "actual_cost_usd":null,"estimated_cost_usd":null,
+        "billing_provider":null,"billing_base_url":null,"billing_mode":null,
+        "cost_status":null,"cost_source":null,"pricing_version":null,
+        "api_call_count":usage.metered_requests,
+        "input_tokens":usage.total.input,"output_tokens":usage.total.output,
+        "cache_read_tokens":usage.total.cache_read,"cache_write_tokens":usage.total.cache_write,
         "ended_at":null,"message_count":message_count(&history),"tool_call_count":tool_call_count,
         "preview":preview,"last_reply_preview":last_reply,"model":settings.model.clone().unwrap_or_else(|| shared.provider().model),
-        "cwd":cwd,"is_active":running,"archived":summary.archived,"pinned":summary.pinned
-    })
+        "cwd":cwd,"is_active":running,"archived":summary.archived,"pinned":summary.pinned,
+        "profile_name":shared.profile_name,"parent_session_id":summary.parent_id,
+        "hidden":u8::from(summary.hidden),"unread":false,"rewind_count":0,
+        "compression_fallback_streak":0,"compression_ineffective_count":0
+    });
+    // The Mobile decoder distinguishes absent keys from JSON null.
+    for key in [
+        "chat_id", "chat_type", "compression_failure_cooldown_until",
+        "compression_failure_error", "compression_recovery_deadline", "display_name",
+        "end_reason", "expiry_finalized", "git_branch", "git_metadata_generation", "git_repo_root",
+        "handoff_error", "handoff_platform", "handoff_state", "last_activity_at",
+        "last_activity_description", "last_activity_provenance", "last_read_at", "model_config",
+        "origin_json", "reasoning_tokens", "session_key", "system_prompt", "system_prompt_hash",
+        "thread_id", "title_source", "tool_names", "transport_profile", "user_id",
+    ] {
+        row[key] = Value::Null;
+    }
+    row
 }
 
 fn rows<'a>(shared: &Shared, page: impl IntoIterator<Item = &'a Candidate>) -> Vec<Value> {
@@ -517,6 +541,13 @@ pub(super) async fn history(
         // Stock clients require this nullable key. Mercury keeps replay-only
         // context private and has no separate display-safe API sidecar.
         message["api_content"] = Value::Null;
+        for key in ["codex_message_items", "codex_reasoning_items", "reasoning", "reasoning_content",
+            "reasoning_details", "tool_call_id", "tool_calls", "tool_name", "token_count", "finish_reason",
+            "platform_message_id", "display_kind", "display_metadata", "display_identity", "effect_disposition",
+            "absorbed_message_uids", "tool_call_uids", "tool_call_uid"] {
+            message.as_object_mut().expect("transcript row").entry(key).or_insert(Value::Null);
+        }
+        message["observed"] = json!(0);
         if message.get("timestamp").is_none() {
             message["timestamp"] = json!(epoch_time(&summary.created_at));
         }
@@ -596,9 +627,13 @@ mod listing_tests {
         let rows = get(&format!("/api/sessions/{}/messages",good.id)).await;
         assert_eq!(rows["messages"].as_array().unwrap().len(),4);
         for row in rows["messages"].as_array().unwrap() {
+            for key in ["codex_message_items", "codex_reasoning_items", "reasoning_content", "tool_calls"] {
+                assert_eq!(row.get(key), Some(&Value::Null), "{key}");
+            }
             assert_eq!(row.get("api_content"), Some(&Value::Null));
         }
         let single = get(&format!("/api/sessions/{}/messages/1",good.id)).await;
+        assert_eq!(single["message"].get("codex_message_items"), Some(&Value::Null));
         assert_eq!(single["message"].get("api_content"), Some(&Value::Null));
         assert_eq!(rows["messages"].as_array().unwrap().iter().filter(|row|row["compacted"]==1).count(),2);
         let active = format!("/api/sessions/{}/messages?limit=1&order=latest&include_compacted=false", good.id);
@@ -613,10 +648,33 @@ mod listing_tests {
         assert_eq!(db.execute("UPDATE conversations SET summary='{' WHERE id=?1",[key]).unwrap(),1);
         drop(db);
         let page = get("/api/sessions?limit=1").await;
+        for key in [
+            "actual_cost_usd", "estimated_cost_usd", "billing_provider", "billing_base_url",
+            "billing_mode", "cost_status", "cost_source", "pricing_version",
+        ] {
+            assert_eq!(page["sessions"][0].get(key), Some(&Value::Null));
+        }
         assert_eq!(page["total"],2);
         assert_eq!(page["sessions"][0]["id"],later.id);
         assert_eq!(page["sessions"][0]["unavailable"],true);
-        assert_eq!(get("/api/sessions?limit=1&offset=1").await["sessions"][0]["id"],good.id);
+        assert_eq!(page["sessions"][0]["api_call_count"], 0);
+        let sample = json!({"at_ms":1,"turn":0,"model":"fixture","route":"fixture",
+            "input":5,"output":3,"cache_read":0,"cache_write":0});
+        std::fs::write(good.directory.join("usage.jsonl"), format!("{sample}\n{sample}\n")).unwrap();
+        let older = get("/api/sessions?limit=1&offset=1").await;
+        let session = &older["sessions"][0];
+        assert_eq!(session["id"], good.id);
+        assert_eq!(session["api_call_count"], 2);
+        assert_eq!(session["input_tokens"], 10);
+        let sidebar = get("/api/profiles/sessions/sidebar").await;
+        let home_row = sidebar["recents"]["sessions"].as_array().unwrap().iter()
+            .find(|row| row["id"] == good.id).unwrap();
+        assert_eq!(home_row["api_call_count"], 2);
+        for key in ["billing_base_url", "chat_id", "system_prompt", "reasoning_tokens"] {
+            assert_eq!(home_row.get(key), Some(&Value::Null));
+        }
+        assert_eq!(home_row["hidden"], 0);
+        assert_eq!(home_row["compression_fallback_streak"], 0);
         gateway.shutdown().await.unwrap();
     }
 

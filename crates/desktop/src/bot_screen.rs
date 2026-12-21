@@ -104,7 +104,6 @@ impl State {
     pub(super) fn viewer(&self) -> &str { &self.viewer }
     #[cfg(test)]
     pub(super) fn seen(&mut self, home: PathBuf, status: Status, lease: Lease) { self.seen = Some((home, Snapshot { status, lease, thumbnail: None })); }
-    #[cfg(test)]
     pub(super) fn live_open(&self) -> bool { self.live.is_some() }
 }
 

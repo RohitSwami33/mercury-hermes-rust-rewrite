@@ -1,18 +1,15 @@
 //! Which limit a refused request hit.
 //!
-//! A provider that will not take a request reports why in prose, not in a field, and it
-//! reuses the same status for different reasons: a 400 or a 413 stands for a body over a
-//! byte cap, a conversation past the model's context, and a per-minute quota. Compaction
-//! is the recovery for the first two; a quota clears only with time. Reading the wording
-//! back keeps a throttle from spending a compression pass and a byte cap from failing the
-//! turn outright.
+//! Providers report limits in structured codes and prose. HTTP 400 and 413 can both
+//! signal a byte cap, a token limit or a timed quota. Compact a request that exceeds
+//! a size limit and wait for a quota to reset.
 
 use fancy_regex::Regex;
 use std::sync::LazyLock;
 
 /// The limit a refusal reports, in the terms its recovery depends on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Limit {
+enum Limit {
     /// The request body is over a byte cap. Compaction brings it under.
     Bytes,
     /// The request is over a token or context cap. Compaction brings it under.
@@ -77,7 +74,8 @@ static TOKEN_CAP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"\(tpm\)",
         r"|\b(?:\d[\d,]*[km]?\s*tokens?|tokens?\s*(?:per minute|/min|limit)|too many tokens",
-        r"|prompt is too long|(?:maximum )?context (?:length|size)|maximum context)\b",
+        r"|prompt is too long|context[_ ](?:length|window)(?:_exceeded)?|context size|maximum context",
+        r"|input token count)\b",
     ))
     .expect("token cap")
 });
@@ -135,19 +133,34 @@ pub(crate) fn byte_cap(message: &str) -> bool {
             .any(|word| matches!(word, "request" | "requestsize" | "byte" | "bytes"))
 }
 
+/// Structured size codes carry the same limit information as HTTP 413.
+/// Keep the original status on the failure for diagnostics and retry policy.
+pub(super) fn classify(status: Option<u16>, message: &str, size_code: bool) -> Option<super::FailureKind> {
+    use super::FailureKind;
+    let status = if size_code { Some(413) } else { status };
+    refused(status, message).map(|limit| match limit {
+        Limit::Bytes => FailureKind::BodyTooLarge,
+        Limit::Tokens => FailureKind::Overflow,
+        Limit::Throttle => FailureKind::RateLimit,
+    })
+}
+
 /// The limit a refusal reports, or `None` for a message that names no size and no quota.
 ///
 /// A 413 names a size but not which one: bytes stay a byte cap even beside quota words,
 /// context wording compacts, a timed quota waits, and an unnamed cap compacts. A 400 carrying
 /// the same body wording is the same byte cap, which is why a byte-limited gateway cannot
 /// turn a compactable turn into a permanent rejection.
-pub(super) fn refused(status: Option<u16>, message: &str) -> Option<Limit> {
+fn refused(status: Option<u16>, message: &str) -> Option<Limit> {
     let text = message.to_ascii_lowercase();
     match status {
-        Some(413) if named_outright(&text) => Some(Limit::Bytes),
         Some(413) if found(&TOKEN_CAP, &text) && !names_throttle(&text) => Some(Limit::Tokens),
         Some(413) if found(&BYTES, &text) => Some(Limit::Bytes),
+        Some(413) if found(&TIMED_QUOTA, &text) => Some(Limit::Throttle),
+        Some(413) if named_outright(&text) => Some(Limit::Bytes),
         Some(413) if names_throttle(&text) => Some(Limit::Throttle),
+        // "Input is too long" can refer to either unit. A stated byte limit wins.
+        Some(413) if text.contains("input is too long") => Some(Limit::Tokens),
         Some(413) => Some(Limit::Bytes),
         Some(400) if names_payload(&text) && !found(&TOKEN_CAP, &text) && !found(&OTHER_MAX_SIZE, &text) => Some(Limit::Bytes),
         Some(400) if byte_cap(message) => Some(Limit::Bytes),
@@ -172,14 +185,14 @@ mod tests {
             (400, "Response payload too large", FailureKind::Rejection, false, false),
             (400, "Response content length exceeds 1048576 bytes", FailureKind::Rejection, false, false),
             (400, "Response content-length exceeds 1048576 bytes", FailureKind::Rejection, false, false),
-            (400, "Request content length exceeds 1048576 bytes", FailureKind::Overflow, false, true),
+            (400, "Request content length exceeds 1048576 bytes", FailureKind::BodyTooLarge, false, true),
             (413, "This model's maximum context length is 8192 tokens", FailureKind::Overflow, false, false),
             (413, "This model's maximum context length is 8192 tokens (32768 bytes). However, your prompt resulted in 12000 tokens.", FailureKind::Overflow, false, false),
         ] {
             let error = provider_error(&serde_json::json!({"status":status,"error":{"message":message}}));
             assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, expected, "{message}");
             assert_eq!(can_fallback(&error), fallback, "{message}");
-            assert_eq!(is_overflow(&error), Some(expected == FailureKind::Overflow), "{message}");
+            assert_eq!(is_overflow(&error), Some(matches!(expected, FailureKind::Overflow | FailureKind::BodyTooLarge)), "{message}");
             assert_eq!(is_byte_cap(&error), Some(bytes), "{message}");
         }
         let error = provider_error(&serde_json::json!({"status":413,"error":{
@@ -313,16 +326,54 @@ mod tests {
         }
     }
 
-    /// The whole path a person sees: the provider answers 400 with a body cap, and the turn
-    /// has to read it as compactable rather than as a rejected request.
+    #[test]
+    fn size_codes_preserve_byte_token_and_quota_recovery() {
+        use crate::provider::{is_byte_cap, is_overflow, provider_error};
+        for (status, code, message, compact, bytes) in [
+            (Some(400), "request_too_large", "Request too large", true, true),
+            (Some(400), "payload_too_large", "", true, true),
+            (Some(400), "content_too_large", "Bad request", true, true),
+            (None, "REQUEST_TOO_LARGE", "Request too large", true, true),
+            (None, "request_too_large", "Decoded body exceeds 50331648 bytes. Please retry after 10 seconds.", true, true),
+            (Some(400), "request_too_large", "Input is too long (maximum 20 MB)", true, true),
+            (Some(413), "request_too_large", "Input is too long", true, false),
+            (Some(400), "request_too_large", "Limit of 8192 tokens", true, false),
+            (Some(400), "request_too_large", "request_too_large: too many tokens", true, false),
+            (Some(400), "payload_too_large", "Payload too large: maximum context length is 8192 tokens", true, false),
+            (Some(400), "request_too_large", "request_too_large: 6000 tokens/min", false, false),
+            (Some(400), "request_too_large", "Context window exceeded", true, false),
+            (None, "request_too_large", "context_length_exceeded", true, false),
+            (Some(400), "request_too_large", "Quota of 6000 tokens/min", false, false),
+            (Some(413), "payload_too_large", "Maximum context length exceeded", true, false),
+            (Some(429), "payload_too_large", "Request too large", false, false),
+        ] {
+            let error = provider_error(&serde_json::json!({"status":status, "error":{"code":code, "message":message}}));
+            assert_eq!(is_overflow(&error), Some(compact), "{code} {message}");
+            assert_eq!(is_byte_cap(&error), Some(bytes), "{code} {message}");
+        }
+        let quota = provider_error(&serde_json::json!({"status":400, "error":{
+            "code":"request_too_large", "message":"6000 tokens/min", "resets_in_seconds":60
+        }}));
+        assert!(crate::provider::can_fallback(&quota));
+        assert!(crate::provider::retry_until(&quota).is_some_and(|until| until > std::time::Instant::now()));
+    }
+
     #[tokio::test]
     async fn a_400_that_names_bytes_arrives_as_an_overflow() {
+        for error in [
+            serde_json::json!({"message":"Request size exceeds the maximum limit of 1048576 bytes"}),
+            serde_json::json!({"code":"request_too_large","message":"Request too large"}),
+            serde_json::json!({"message":"Request body too large: input is too long (maximum 20 MB)"}),
+        ] {
+            assert_http_body_limit(error).await;
+        }
+    }
+
+    async fn assert_http_body_limit(error: serde_json::Value) {
         let router = axum::Router::new().route(
             "/v1/chat/completions",
-            axum::routing::post(|| async {
-                (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({
-                    "error": {"message": "Request size exceeds the maximum limit of 1048576 bytes"}
-                })))
+            axum::routing::post(move || async move {
+                (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error":error})))
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

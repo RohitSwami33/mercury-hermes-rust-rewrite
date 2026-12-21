@@ -1205,13 +1205,14 @@ impl Mercury {
     pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
+        let picking = self.picking_file();
         let slash_open = !slash::items(self).is_empty();
         let capturing_shortcut = self.shortcuts.is_capturing();
         let lines = self.composer.line_count().clamp(1, 7) as f32;
         let height = (lines * appearance::chat_size(18.0) + 8.0).clamp(26.0, appearance::chat_size(150.0));
         let editor = widget::text_editor(&self.composer).id(COMPOSER_ID).on_action(Message::Edit)
             .placeholder(composer_placeholder(self.current.as_ref().map(|c| c.id.as_str()), self.history.turns.is_empty())).font(appearance::font()).size(appearance::chat_size(13.0)).line_height(1.38).padding([4, 3]).height(height)
-            .key_binding(move |press| composer_binding(press, slash_open, capturing_shortcut, &bindings)).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
+            .key_binding(move |press| composer_binding(press, slash_open, capturing_shortcut, picking, &bindings)).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
         let has_payload = self.composer_has_payload();
         let show_stop = self.running && !has_payload;
         let mut action = button(icon(if show_stop { "primitive-square" } else { "arrow-up" }, 14, p.background)).width(26).height(26).padding(6).style(send_button);
@@ -1607,6 +1608,79 @@ mod composer_focus_tests {
     }
 
     #[test]
+    fn shift_insert_pastes_only_in_an_available_composer() {
+        use iced::advanced::{clipboard, mouse, renderer::Headless, widget::operation::focusable};
+        use iced::keyboard::{self, Key, Modifiers, key::{Code, Named, Physical}};
+        use iced_runtime::{UserInterface, user_interface::Cache};
+
+        struct Draft;
+        impl clipboard::Clipboard for Draft {
+            fn read(&self, _: clipboard::Kind) -> Option<String> { Some("draft".into()) }
+            fn write(&mut self, _: clipboard::Kind, _: String) {}
+        }
+
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let chat = app.library.as_ref().unwrap().create_session(None, Some("Paste")).unwrap();
+            app.open_gateway_chat(chat.clone());
+            let mut renderer = iced::futures::executor::block_on(
+                iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+            ).unwrap();
+            for (picking, modifiers, paste) in [
+                (false, Modifiers::SHIFT, true),
+                (false, Modifiers::empty(), false),
+                (false, Modifiers::SHIFT | Modifiers::CTRL, false),
+                (true, Modifiers::SHIFT, false),
+            ] {
+                app.draft_files.picking = picking.then(|| (chat.id.clone(), app.run_id));
+                let mut ui = UserInterface::build(app.composer_view(), iced::Size::new(900., 180.), Cache::new(), &mut renderer);
+                ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(crate::COMPOSER_ID)));
+                let insert = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Insert), modified_key: Key::Named(Named::Insert),
+                    physical_key: Physical::Code(Code::Insert), location: keyboard::Location::Standard,
+                    modifiers, text: None, repeat: false,
+                });
+                let mut messages = Vec::new();
+                let _ = ui.update(&[insert], mouse::Cursor::Unavailable, &mut renderer, &mut Draft, &mut messages);
+                assert_eq!(messages.iter().any(|m| matches!(m,
+                    Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(text))) if text.as_str() == "draft"
+                )), paste, "picking={picking}, modifiers={modifiers:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn holding_enter_on_attach_cannot_accept_a_composer_suggestion() {
+        use iced::advanced::{clipboard, mouse, renderer::Headless, widget::operation::focusable};
+        use iced::keyboard::{self, Key, key::{Code, Named, Physical}};
+        use iced_runtime::{UserInterface, user_interface::Cache};
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let chat = app.library.as_ref().unwrap().create_session(None, Some("Pending picker")).unwrap();
+            app.open_gateway_chat(chat.clone());
+            app.composer = text_editor::Content::with_text("look at @");
+            assert!(!crate::slash::items(&app).is_empty());
+            let mut renderer = iced::futures::executor::block_on(
+                iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+            ).unwrap();
+            for picking in [true, false] {
+                app.draft_files.picking = picking.then(|| (chat.id.clone(), app.run_id));
+                let mut ui = UserInterface::build(app.composer_view(), iced::Size::new(900., 180.), Cache::new(), &mut renderer);
+                ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(crate::COMPOSER_ID)));
+                let enter = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+                    physical_key: Physical::Code(Code::Enter), location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(), text: None, repeat: true,
+                });
+                let mut messages = Vec::new();
+                let _ = ui.update(&[enter], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+                assert!(!messages.iter().any(|m| matches!(m, Message::Send | Message::Edit(_))));
+                assert_eq!(messages.iter().any(|m| matches!(m, Message::Slash(crate::slash::Action::Accept))), !picking);
+            }
+        });
+    }
+
+    #[test]
     fn only_the_focused_composer_handles_ime_commit_and_enter() {
         crate::interaction_tests::isolated_ui_test(|| {
             use iced::advanced::{clipboard, input_method, mouse, renderer::Headless, widget::operation::focusable};
@@ -1698,10 +1772,11 @@ fn composer_binding(
     press: text_editor::KeyPress,
     slash_open: bool,
     capturing_shortcut: bool,
+    picking: bool,
     bindings: &shortcuts::Bindings,
 ) -> Option<text_editor::Binding<Message>> {
     use keyboard::key::Named;
-    if !matches!(press.status, text_editor::Status::Focused { .. }) { return None; }
+    if picking || !matches!(press.status, text_editor::Status::Focused { .. }) { return None; }
     // While the slash popup is open it owns the arrows, Tab, Enter and Escape.
     if slash_open && !press.modifiers.command() && !press.modifiers.shift() {
         match press.key {
@@ -1760,20 +1835,23 @@ fn a_captured_or_bound_key_never_reaches_the_composer() {
     use keyboard::{Modifiers, key::Named};
     let bindings = shortcuts::Bindings::default();
     let enter = || composer_press(keyboard::Key::Named(Named::Enter), keyboard::key::Code::Enter, Modifiers::empty());
-    let debug = |press: text_editor::KeyPress| format!("{:?}", composer_binding(press, false, false, &bindings));
+    let debug = |press: text_editor::KeyPress| format!("{:?}", composer_binding(press, false, false, false, &bindings));
 
     // Capturing a shortcut owns every key, including the one the composer would send with.
-    assert_eq!(format!("{:?}", composer_binding(enter(), false, true, &bindings)), "None",
+    assert_eq!(format!("{:?}", composer_binding(enter(), false, true, false, &bindings)), "None",
         "a shortcut being captured swallows Enter");
     // A key that already has a binding is the host's, so it never types into the composer.
     let bound = composer_press(keyboard::Key::Character("k".into()), keyboard::key::Code::KeyK, Modifiers::COMMAND);
     assert!(bindings.action_for_key(&bound.key, bound.physical_key, bound.modifiers, true).is_some(),
         "test premise: mod+K is bound, and allowed inside the composer");
-    assert_eq!(format!("{:?}", composer_binding(bound, false, false, &bindings)), "None", "a bound shortcut is the host's");
+    assert_eq!(format!("{:?}", composer_binding(bound, false, false, false, &bindings)), "None", "a bound shortcut is the host's");
+    // A file picker owns the keys while it is open.
+    assert_eq!(format!("{:?}", composer_binding(enter(), false, false, true, &bindings)), "None",
+        "a file picker swallows Enter");
     // Control: with neither capture nor a binding, Enter is the composer's to send.
     assert_eq!(debug(enter()), "Some(Custom(Send))");
     // The slash popup still owns Enter while it is open.
-    assert_eq!(format!("{:?}", composer_binding(enter(), true, false, &bindings)), "Some(Custom(Slash))");
+    assert_eq!(format!("{:?}", composer_binding(enter(), true, false, false, &bindings)), "Some(Custom(Slash))");
 }
 
 #[cfg(test)]
@@ -1784,32 +1862,32 @@ fn the_slash_popup_owns_its_keys_and_insert_pastes_or_copies() {
     let named = |key: Named, code: Code, modifiers: Modifiers| composer_press(Key::Named(key), code, modifiers);
 
     // The open popup owns the arrows, Tab and Escape.
-    assert!(matches!(composer_binding(named(Named::ArrowUp, Code::ArrowUp, Modifiers::empty()), true, false, &bindings),
+    assert!(matches!(composer_binding(named(Named::ArrowUp, Code::ArrowUp, Modifiers::empty()), true, false, false, &bindings),
         Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Up)))));
-    assert!(matches!(composer_binding(named(Named::ArrowDown, Code::ArrowDown, Modifiers::empty()), true, false, &bindings),
+    assert!(matches!(composer_binding(named(Named::ArrowDown, Code::ArrowDown, Modifiers::empty()), true, false, false, &bindings),
         Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Down)))));
-    assert!(matches!(composer_binding(named(Named::Tab, Code::Tab, Modifiers::empty()), true, false, &bindings),
+    assert!(matches!(composer_binding(named(Named::Tab, Code::Tab, Modifiers::empty()), true, false, false, &bindings),
         Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Accept)))));
-    assert!(matches!(composer_binding(named(Named::Escape, Code::Escape, Modifiers::empty()), true, false, &bindings),
+    assert!(matches!(composer_binding(named(Named::Escape, Code::Escape, Modifiers::empty()), true, false, false, &bindings),
         Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Dismiss)))));
     // A Command chord is not the popup's: Enter still queues.
-    assert_eq!(format!("{:?}", composer_binding(named(Named::Enter, Code::Enter, Modifiers::COMMAND), true, false, &bindings)),
+    assert_eq!(format!("{:?}", composer_binding(named(Named::Enter, Code::Enter, Modifiers::COMMAND), true, false, false, &bindings)),
         "Some(Custom(Submit(Queue)))");
 
     // Shift+Enter is the editor's own newline, never a paste: only Insert pastes or copies.
-    assert!(matches!(composer_binding(named(Named::Enter, Code::Enter, Modifiers::SHIFT), false, false, &bindings),
+    assert!(matches!(composer_binding(named(Named::Enter, Code::Enter, Modifiers::SHIFT), false, false, false, &bindings),
         Some(text_editor::Binding::Enter)));
-    assert!(matches!(composer_binding(named(Named::Insert, Code::Insert, Modifiers::SHIFT), false, false, &bindings),
+    assert!(matches!(composer_binding(named(Named::Insert, Code::Insert, Modifiers::SHIFT), false, false, false, &bindings),
         Some(text_editor::Binding::Paste)));
-    assert!(matches!(composer_binding(named(Named::Insert, Code::Insert, Modifiers::CTRL), false, false, &bindings),
+    assert!(matches!(composer_binding(named(Named::Insert, Code::Insert, Modifiers::CTRL), false, false, false, &bindings),
         Some(text_editor::Binding::Copy)));
-    assert!(composer_binding(named(Named::Insert, Code::Insert, Modifiers::empty()), false, false, &bindings).is_none(),
+    assert!(composer_binding(named(Named::Insert, Code::Insert, Modifiers::empty()), false, false, false, &bindings).is_none(),
         "a plain Insert is neither a paste nor a copy");
 
     // Command with an ordinary key stays the editor's own Select All, never a copy. `COMMAND` is
     // Command on macOS and Ctrl elsewhere; the pinned iced_widget 0.14.2 reads a literal Ctrl+A as
     // Home on macOS, so the chord has to be spelled the way the editor spells it.
-    assert!(matches!(composer_binding(composer_press(Key::Character("a".into()), Code::KeyA, Modifiers::COMMAND), false, false, &bindings),
+    assert!(matches!(composer_binding(composer_press(Key::Character("a".into()), Code::KeyA, Modifiers::COMMAND), false, false, false, &bindings),
         Some(text_editor::Binding::SelectAll)));
 }
 
