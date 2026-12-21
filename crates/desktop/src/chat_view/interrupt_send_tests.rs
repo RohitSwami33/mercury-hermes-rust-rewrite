@@ -421,6 +421,15 @@ fn an_idle_alt_enter_retries_an_uncertain_interrupt_with_its_original_target() {
             assert_eq!(pending.params["interrupt_admission_id"], json!("turn-one"), "and its original target");
             assert_eq!(app.draft_files.files.len(), 1, "its attachment stays with it");
             assert!(app.banner.is_none(), "the retry is not refused as a mode switch");
+
+            // While still idle, editing that draft must not carry the old interrupt into a new send.
+            app.chat.submitting = false;
+            app.composer = text_editor::Content::with_text("a different question");
+            let _edited = app.update(Message::Submit(Delivery::Interrupt));
+            let edited = app.chat.pending.as_ref().unwrap();
+            assert_ne!(edited.id, first_id);
+            assert_eq!(edited.params["text"], "a different question");
+            assert!(!edited.interrupts(), "the new send must not target the finished turn");
             conn.close();
             host.shutdown().await.unwrap();
         });
