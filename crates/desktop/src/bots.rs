@@ -936,6 +936,7 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod host_tests {
     use super::*;
+    const PROTOCOL: &str = "hermes-gateway-v1";
 
     fn row(id:&str, name:&str, profile:&str, profile_id:&str)->RemoteGroup {
         RemoteGroup { id:id.into(), name:name.into(), members:vec![], profile:Some(profile.into()), profile_id:Some(profile_id.into()) }
@@ -1230,7 +1231,7 @@ mod host_tests {
                     let calls = calls.clone();
                     let scenario = scenario.clone();
                     async move {
-                        ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| {
+                        ws.protocols([PROTOCOL]).on_upgrade(move |mut socket| {
                             let calls = calls.clone();
                             let scenario = scenario.clone();
                             async move {
@@ -1612,7 +1613,7 @@ mod host_tests {
                     let opened_calls = opened_calls.clone();
                     let scoped = scoped.clone();
                     async move {
-                        ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| {
+                        ws.protocols([PROTOCOL]).on_upgrade(move |mut socket| {
                             let opened_calls = opened_calls.clone();
                             let scoped = scoped.clone();
                             async move {
@@ -1821,6 +1822,21 @@ mod host_tests {
         use std::collections::BTreeMap;
         use std::sync::{Arc, Mutex};
 
+        async fn submit(app: &mut Mercury, action: Action) {
+            use iced::futures::StreamExt;
+            let mut pending = vec![update_remote(app, action)];
+            while let Some(task) = pending.pop() {
+                let Some(mut stream) = iced_runtime::task::into_stream(task) else { continue };
+                while let Some(event) = stream.next().await {
+                    if let iced_runtime::Action::Output(Message::Bot(reply)) = event {
+                        pending.push(update_remote(app, reply));
+                    }
+                }
+            }
+            assert!(!app.bots.remote_busy);
+            assert!(app.bots.error.is_none(), "{:?}", app.bots.error);
+        }
+
         let store = Arc::new(Mutex::new(BTreeMap::from([
             ("default".to_owned(), BTreeMap::from([("same-id".to_owned(), "Team".to_owned())])),
             ("worker".to_owned(), BTreeMap::from([("same-id".to_owned(), "Team".to_owned())])),
@@ -1832,7 +1848,7 @@ mod host_tests {
                 move |ws: WebSocketUpgrade| {
                     let store = store.clone();
                     async move {
-                        ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| {
+                        ws.protocols([PROTOCOL]).on_upgrade(move |mut socket| {
                             let store = store.clone();
                             async move {
                                 while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
@@ -1841,11 +1857,14 @@ mod host_tests {
                                     let params = &request["params"];
                                     let target = params["profile"].as_str().unwrap_or("default").to_owned();
                                     let reply = match method {
+                                        "bots.list" => json!({"jsonrpc":"2.0","id":request["id"],"result":{"bots":[]}}),
                                         "groups.list_all" => json!({"jsonrpc":"2.0","id":request["id"],
                                             "error":{"code":4403,"message":"refused","data":{"reason":"permission_denied"}}}),
                                         "groups.list" => {
                                             let groups: Vec<Value> = store.lock().unwrap().get(&target).into_iter().flatten()
-                                                .map(|(id, name)| json!({"id": id, "name": name})).collect();
+                                                .map(|(id, name)| json!({"id":id,"name":name,"members":[
+                                                    {"id":"a","display_name":"A"},{"id":"b","display_name":"B"}
+                                                ]})).collect();
                                             json!({"jsonrpc":"2.0","id":request["id"],"result":{"groups": groups}})
                                         }
                                         "groups.open" => {
@@ -1936,15 +1955,15 @@ mod host_tests {
         // 3. Edit worker's `same-id` over the actual socket; default's `same-id` stays untouched.
         let _ = update_remote(&mut app, Action::EditGroup("same-id".into(), Some("worker".into())));
         let _ = update_remote(&mut app, Action::GroupName("Worker Renamed".into()));
-        let update_reply = worker_conn.request("groups.update", json!({"group_id": "same-id", "name": "Worker Renamed", "members": []})).await;
-        assert!(update_reply.is_ok(), "{update_reply:?}");
+        submit(&mut app, Action::SaveGroup).await;
+        assert_eq!(app.bots.remote_groups[0].name, "Worker Renamed");
         assert_eq!(store.lock().unwrap()["worker"]["same-id"], "Worker Renamed");
         assert_eq!(store.lock().unwrap()["default"]["same-id"], "Team", "default group must stay unchanged after worker edit");
 
         // 4. Delete worker's `same-id` over the actual socket; default's `same-id` stays untouched.
         let _ = update_remote(&mut app, Action::DeleteGroup("same-id".into(), Some("worker".into())));
-        let delete_reply = worker_conn.request("groups.delete", json!({"group_id": "same-id"})).await;
-        assert!(delete_reply.is_ok(), "{delete_reply:?}");
+        submit(&mut app, Action::ConfirmDelete).await;
+        assert!(app.bots.remote_groups.is_empty());
         assert!(!store.lock().unwrap()["worker"].contains_key("same-id"));
         assert_eq!(store.lock().unwrap()["default"]["same-id"], "Team", "default group must stay unchanged after worker delete");
 
