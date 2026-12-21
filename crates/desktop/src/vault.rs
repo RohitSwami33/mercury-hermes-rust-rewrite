@@ -1579,6 +1579,23 @@ mod upgrade_tests {
     use super::*;
     use std::cell::Cell;
 
+    #[test]
+    fn opening_another_agents_browser_refreshes_its_vault_index() {
+        use crate::profiles::{Action, Section};
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let agent = library.registry().unwrap().create_profile("writer").unwrap();
+            app.screen = crate::Screen::Profiles;
+            let _ = app.update(AppMessage::Profile(Action::Select(agent.name)));
+            let refresh = app.update(AppMessage::Profile(Action::Settings(Some(Section::Browser))));
+            assert!(iced_runtime::task::into_stream(refresh).is_some());
+            assert_eq!(app.vault.root.as_ref(), Some(&agent.path));
+            assert!(app.vault.pending == Some(Pending::Load));
+            assert_eq!(app.library.as_ref().unwrap().root(), library.root());
+        });
+    }
+
     #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     #[test]
     fn native_credential_is_scoped_to_one_service_and_account() {

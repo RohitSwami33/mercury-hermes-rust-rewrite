@@ -452,6 +452,7 @@ impl Library {
         let existing = catalog
             .projects
             .iter()
+            .filter(|project| expected_project_id.is_none_or(|id| project.id == id))
             .find(|project| project.folder_list().iter().any(|folder| folder.path == cwd))
             .map(|project| project.id.clone());
         if let Some(expected) = expected_project_id {

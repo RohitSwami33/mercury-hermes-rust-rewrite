@@ -624,12 +624,14 @@ async fn every_profile_bound_call_names_its_profile() {
         token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
     }, Config::default());
     for method in ["session.list", "session.create", "session.resume", "prompt.submit",
-        "approval.respond", "session.interrupt", "session.title", "file.attach", "session.history"] {
+        "approval.respond", "session.interrupt", "session.title", "file.attach", "session.history",
+        "groups.list", "groups.open", "groups.create", "groups.update", "groups.delete",
+        "bots.list", "bots.open"] {
         let mut params = json!({"session_id":"s"});
         conn.address_profile(method, &mut params);
         assert_eq!(params["profile"], "worker", "{method} must name its profile");
     }
-    for method in ["session.mutate", "session.context.refresh"] {
+    for method in ["session.mutate", "session.context.refresh", "groups.list_all"] {
         let mut params = json!({"session_id":"s"});
         conn.address_profile(method, &mut params);
         assert!(params.get("profile").is_none(), "{method} does not declare profile");

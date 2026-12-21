@@ -2,6 +2,14 @@
 
 [Mercury documentation](INDEX.md) · [简体中文](first-chat.zh-CN.md) · [繁體中文](first-chat.zh-TW.md)
 
+## Try the optional guide
+
+Choose **Start guide** on the Welcome screen to walk through asking a question or attaching a file. Send a real prompt at any point. Guide replies stay in their own panel and never become chat messages. **Skip guide** hides the panel and saves your place. Open Welcome from the command palette and choose **Resume guide** to continue, or **Replay guide** after finishing.
+
+Keyboard users can open Welcome from the command palette. Press **G** to start or resume. Reopen Welcome during the guide to choose **A** or **B** for a displayed reply, or **S** to skip. These keys work only inside Welcome.
+
+The Desktop `onboarding-guide` feature includes the stock plugin. It starts off for each profile. The plugin stores the current step in `plugin-data/onboarding/progress.json`. Builds without this feature retain normal setup and chat creation.
+
 ## Choose your language
 
 Choose **简体中文**, **繁體中文** or **English** on the welcome screen or under **Settings → Appearance → Interface language**. Changes take effect immediately. The choice stays in the current library’s `appearance-preferences.json`. **System default** follows `MERCURY_LANGUAGE` at startup, then the operating system. Use `zh-Hans` for Simplified Chinese, `zh-Hant` for Traditional Chinese or `en` for English. A saved explicit choice takes priority. Without a script, Chinese locales in Taiwan, Hong Kong and Macao select Traditional Chinese. Other Chinese locales select Simplified Chinese. Other languages fall back to English.
@@ -82,6 +90,12 @@ The sidebar keeps pinned chats in their own **Pinned** section above your agents
 When a remote machine is connected, choose **All connected machines** in the sidebar. This shows active chats on this device and up to 1,000 recent chats per connected gateway. Search by title, machine or profile. Each row shows its machine and profile, even if both machines call their profile `default`. Select a row to switch to its machine and open the chat.
 
 **Refresh** updates the combined list. If a machine is unavailable, use **Retry** beside it while the other chats remain usable. **Stop** appears beside the running chat on its own machine. Choose **Back to this machine** to leave the combined view.
+
+## Branch into a different project
+
+In an idle local chat, send `/branch Other project` with the destination project's name or ID. Use `/branch` without a name to inherit the current workspace. The original chat keeps its transcript and folder.
+
+In the child, `/rewind 2` previews keeping the first two turns. Check the number of turns that will be removed before sending `/rewind confirm`. A changed chat needs a fresh preview. After reopening Desktop, select the saved terminal tab to reconnect in the branch workspace. If that terminal has expired, choose **New terminal** to replace its bookmark and start a new shell.
 
 ## Check which build a machine runs
 

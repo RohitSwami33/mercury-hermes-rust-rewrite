@@ -960,6 +960,9 @@ impl Mercury {
         let mut content = column![].height(Fill);
         if let Some(banner) = &self.banner { content = content.push(self.banner_view(banner)); }
         content = content.extend(self.workspace_repair_bar());
+        #[cfg(feature = "onboarding-guide")]
+        // Keep the editor at the same child index when a delayed guide reply arrives.
+        { content = content.push(column![].extend(onboarding::guide_panel(self))); }
         let portal = self.artwork.is_some();
         // The redesign's new chat is the composer alone, centred on the artwork.
         let fresh = self.history.turns.is_empty() && !self.running;
@@ -1813,6 +1816,26 @@ mod composer_focus_tests {
                 assert_eq!(messages.iter().any(|m| matches!(m,
                     Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(value))) if value.as_str() == "中文"
                 )), focused);
+            }
+        });
+    }
+
+    #[cfg(feature = "onboarding-guide")]
+    #[test]
+    fn onboarding_guide_appearing_and_skipping_preserve_editor_focus() {
+        use mercury_onboarding_plugin::Action as Reply;
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            app.onboarding.open = false;
+            app.composer = iced::widget::text_editor::Content::with_text("First prompt");
+            let mut tree = Tree::new(app.chat().as_widget());
+            editor_state(&mut tree).unwrap().focus();
+            for action in [Reply::Start, Reply::Skip] {
+                app.onboarding.guide = app.onboarding.guide.apply(app.library.as_ref().unwrap().root(), action).unwrap();
+                assert_eq!(onboarding::guide_panel(&app).is_some(), action == Reply::Start);
+                tree.diff(app.chat().as_widget());
+                assert!(editor_state(&mut tree).unwrap().is_focused());
+                assert_eq!(app.composer.text(), "First prompt");
             }
         });
     }

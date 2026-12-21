@@ -5601,9 +5601,11 @@ dependencies = [
  "image",
  "mercury-cliproxyapi-plugin",
  "mercury-desktop",
+ "mercury-document-plugin",
  "mercury-engine",
  "mercury-gateway",
  "mercury-library",
+ "mercury-onboarding-plugin",
  "mercury-reliquary-plugin",
  "mercury-telegram",
  "mercury-video-plugin",
@@ -5671,6 +5673,15 @@ dependencies = [
  "tokio-util",
  "unicode-segmentation",
  "uuid",
+]
+
+[[package]]
+name = "mercury-document-plugin"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -5862,6 +5873,15 @@ dependencies = [
  "rustfft",
  "serde_json",
  "tokenizers",
+]
+
+[[package]]
+name = "mercury-onboarding-plugin"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

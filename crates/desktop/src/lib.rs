@@ -1059,6 +1059,10 @@ impl Mercury {
         self.send_prompt(prompt, true)
     }
     fn send_prompt(&mut self, prompt: String, from_composer: bool) -> Task<Message> {
+        if self.slash.history_busy == Some(self.run_id) {
+            self.note(tr("Wait for the chat history update to finish."));
+            return Task::none();
+        }
         if let Some(task) = slash::run_with_origin(self, &prompt, from_composer) { return task; }
         let no_files = !from_composer || self.draft_files.files.is_empty();
         if no_files && starter::hold(self, &prompt, from_composer) { return Task::none(); }
@@ -2416,7 +2420,7 @@ impl Mercury {
                 if let Err(e) = shell_art::choose(&root, shell_art::Choice { classic: Some(classic), ..Default::default() }) { self.error(crate::tr_format!("Could not save the layout: {e}", "无法保存布局：{e}", "無法儲存版面配置：{e}")); }
                 self.artwork = shell_art::shell_artwork(&root, &shell_art::load_choices(&root));
             }
-            Message::ProfileSetting(action)=>return profiles::with_owner(self, |app| profile_settings::update(app,action)),
+            Message::ProfileSetting(action)=>return profiles::settings_action(self, action),
             Message::Checkpoint(action)=>return checkpoint_ui::update(self,action),
             Message::SettingsView(view) if self.hud.on => {
                 // Settings pages belong in the app window, just like other full-page destinations.
