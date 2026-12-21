@@ -107,7 +107,7 @@ fn read_token(path: &Path) -> Result<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.custom_flags(std::ops::BitOr::bitor(libc::O_NONBLOCK, libc::O_NOFOLLOW));
     }
     #[cfg(windows)]
     {
@@ -300,6 +300,7 @@ mod tests {
             "http://192.0.2.1",
             "file:///tmp",
             "https://user@peer",
+            "https://pe\ter/profile",
             "https://peer/a/../b",
             "https://peer/%2e%2e",
             "https://peer//worker",
@@ -309,6 +310,7 @@ mod tests {
         ] {
             assert!(remote(url).validate().is_err(), "{url}");
         }
+        remote("http://127.0.0.1:9000/p.a_b-c/").validate().unwrap();
         let mut peer = remote("http://[::1]:9000");
         peer.validate().unwrap();
         for name in ["", ".", "..", "../file", "/file", "a/b", "a\\b", "C:secret"] {
@@ -343,6 +345,15 @@ mod tests {
             "url":"https://peer/mercury/profile/worker/a2a", "protocolVersion":"1.0", "protocolBinding":"JSONRPC"
         }]});
         check_card(&card, &endpoint).unwrap();
+        for (key, value) in [
+            ("protocolBinding", "HTTP+JSON"),
+            ("protocolVersion", "0.3"),
+            ("tenant", "other"),
+        ] {
+            let mut wrong = card.clone();
+            wrong["supportedInterfaces"][0][key] = json!(value);
+            assert!(check_card(&wrong, &endpoint).is_err(), "{key}");
+        }
         for url in [
             "https://peer/a2a",
             "https://other/mercury/profile/worker/a2a",
@@ -354,10 +365,83 @@ mod tests {
     }
 
     #[test]
+    fn token_limit_counts_the_whole_file_before_trimming_line_endings() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("peer.token");
+        let full = "a".repeat(4096);
+        std::fs::write(&path, &full).unwrap();
+        assert_eq!(read_token(&path).unwrap(), full);
+        std::fs::write(&path, "aB0-._~+/=\r\n").unwrap();
+        assert_eq!(read_token(&path).unwrap(), "aB0-._~+/=");
+        for invalid in [
+            format!("{full}b"),
+            format!("{full}\n"),
+            "\r\n".into(),
+            "a\nb".into(),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert_eq!(
+                read_token(&path).unwrap_err().to_string(),
+                "invalid A2A credential"
+            );
+        }
+    }
+
+    #[test]
+    fn send_and_get_accept_nonnegative_history_but_no_push_callback() {
+        let message = json!({"messageId":"m", "role":"ROLE_USER", "parts":[{"text":"hello"}]});
+        for length in [0, 1] {
+            for (method, params) in [
+                (
+                    "SendMessage",
+                    json!({"message":message, "configuration":{"historyLength":length}}),
+                ),
+                ("GetTask", json!({"id":"t", "historyLength":length})),
+            ] {
+                let rpc = request(method, params.clone()).unwrap().unwrap();
+                assert_eq!(rpc.method, method);
+                assert_eq!(rpc.params, Some(params));
+            }
+        }
+        assert!(request("GetTask", json!({"id":"t", "historyLength":-1})).is_err());
+        for config in [
+            json!({"historyLength":-1}),
+            json!({"historyLength":0, "taskPushNotificationConfig":{"url":"https://example.invalid/callback"}}),
+        ] {
+            let params = json!({"message":message, "configuration":config});
+            assert!(request("SendMessage", params).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_unknown_fields_and_ambiguous_parts_before_sending() {
+        assert!(request("Discover", Value::Null).unwrap().is_none());
+        assert!(request("Discover", json!({})).unwrap().is_none());
+        assert!(request("Discover", json!({"id":"t"})).is_err());
         assert!(request("ListTasks", json!({})).is_err());
-        assert!(request("GetTask", json!({"id":"task", "url":"https://other"})).is_err());
-        assert!(request("CancelTask", json!({"id":" "})).is_err());
+        for method in ["GetTask", "CancelTask"] {
+            assert!(request(method, json!({"id":"t", "tenant":"other"})).is_err());
+            assert!(request(method, json!({"id":" "})).is_err());
+            assert!(request(method, json!({"id":"t", "extra":true})).is_err());
+        }
+        let params = json!({"message":{
+            "messageId":"m", "role":"ROLE_USER", "parts":[{"text":"x"}]
+        }});
+        for (path, value) in [
+            ("/message/messageId", json!(" ")),
+            ("/message/role", json!("ROLE_AGENT")),
+            ("/message/parts", json!([])),
+            ("/message/parts", json!([{"text":"ok"}, {"text":" "}])),
+        ] {
+            let mut invalid = params.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(request("SendMessage", invalid).is_err(), "{path}");
+        }
+        for field in ["tenant", "extra"] {
+            let mut invalid = params.clone();
+            invalid[field] = json!("other");
+            assert!(request("SendMessage", invalid).is_err(), "{field}");
+        }
         assert!(request("SendMessage", json!({"message":{
             "messageId":"m", "role":"ROLE_USER", "parts":[{"text":"x", "url":"https://other"}]
         }})).is_err());
@@ -377,6 +461,8 @@ mod tests {
         let task = json!({"id":"t","contextId":"ctx","status":{"state":"TASK_STATE_WORKING"}});
         let message = json!({"messageId":"reply","role":"ROLE_AGENT","parts":[{"text":"hi"}]});
         assert!(answer(&req, json!({"message":message})).is_err());
+        assert!(answer(&fresh, json!({"task":task, "message":message})).is_err());
+        assert!(answer(&fresh, json!({})).is_err());
         for mut reply in [json!({"task":task}), json!({"message":message})] {
             let key = if reply.get("task").is_some() {
                 "task"
@@ -409,6 +495,25 @@ mod tests {
         let task =
             json!({"id":"other", "contextId":"ctx", "status":{"state":"TASK_STATE_WORKING"}});
         assert!(result(&req, JsonRpcResponse::success(req.id.clone(), task)).is_err());
+        let valid = json!({"id":"t", "contextId":"ctx", "status":{"state":"TASK_STATE_WORKING"}});
+        let mut old = JsonRpcResponse::success(req.id.clone(), valid.clone());
+        old.jsonrpc = "1.0".into();
+        assert!(result(&req, old).is_err());
+        assert!(
+            result(
+                &req,
+                JsonRpcResponse::success("other".into(), valid.clone())
+            )
+            .is_err()
+        );
+        assert_eq!(
+            result(
+                &req,
+                JsonRpcResponse::success(req.id.clone(), valid.clone())
+            )
+            .unwrap(),
+            valid
+        );
         let error = JsonRpcResponse::error(
             req.id.clone(),
             a2a::JsonRpcError {
@@ -418,7 +523,65 @@ mod tests {
             },
         );
         assert!(!format!("{:#}", result(&req, error).unwrap_err()).contains("private detail"));
-        assert!(public_value(json!({"metadata":[{"key":"Bearer private"}]}), "private").is_err());
+    }
+
+    #[test]
+    fn public_values_preserve_clean_json_and_reject_reflections_in_keys_and_values() {
+        let token = "fixture-only";
+        let clean = json!({"metadata":[null, 2, false, {"key":"fixture"}], "messages":["ok"]});
+        assert_eq!(public_value(clean.clone(), token).unwrap(), clean);
+        for reflected in [
+            json!({"metadata":[{"key":"ok"}, {"key":"Bearer fixture-only"}]}),
+            json!({"data":{"prefix-fixture-only-suffix":null}}),
+            serde_json::from_str(r#"{"parts":["fixture\u002donly"]}"#).unwrap(),
+        ] {
+            let err = public_value(reflected, token).unwrap_err();
+            assert_eq!(err.to_string(), "A2A response contains credentials");
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_and_task_lookup_use_the_configured_profile_mount() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = remote(&format!("http://{}/worker", listener.local_addr().unwrap()));
+        let card = json!(crate::card(&peer.url, None).unwrap());
+        let advertised = card.clone();
+        let task = json!({"id":"t", "contextId":"ctx", "status":{"state":"TASK_STATE_WORKING"}});
+        let saved = task.clone();
+        let router = Router::new()
+            .route(
+                "/worker/.well-known/agent-card.json",
+                get(move || async { Json(advertised) }),
+            )
+            .route(
+                "/worker/a2a",
+                post(move |Json(rpc): Json<JsonRpcRequest>| async move {
+                    assert_eq!(rpc.method, "GetTask");
+                    assert_eq!(rpc.params, Some(json!({"id":"t"})));
+                    Json(JsonRpcResponse::success(rpc.id, saved))
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("peer.token"), "fixture-only\n").unwrap();
+        assert_eq!(
+            peer.forward(home.path(), "Discover", Value::Null)
+                .await
+                .unwrap(),
+            card
+        );
+        assert_eq!(
+            peer.forward(home.path(), "GetTask", json!({"id":"t"}))
+                .await
+                .unwrap(),
+            task
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -428,19 +591,21 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = remote(&format!("http://{}", listener.local_addr().unwrap()));
-        let oversized = || async {
-            let chunks = futures_util::stream::iter([
-                Ok::<_, Infallible>(" ".repeat(MAX_RESPONSE)),
+        // Keep the wire limit independent of the implementation constant.
+        const ONE_MIB: usize = 1 << 20;
+        fn padded_json(bytes: usize) -> Body {
+            Body::from_stream(futures_util::stream::iter([
+                Ok::<_, Infallible>(" ".repeat(bytes - 2)),
                 Ok("{}".to_owned()),
-            ]);
-            Body::from_stream(chunks)
-        };
+            ]))
+        }
         let router = Router::new()
             .route(
                 "/.well-known/agent-card.json",
                 get(|| async { Redirect::temporary("/large") }),
             )
-            .route("/large", get(oversized));
+            .route("/limit", get(|| async { padded_json(ONE_MIB) }))
+            .route("/large", get(|| async { padded_json(ONE_MIB + 1) }));
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("peer.token"), "private-test-credential\n").unwrap();
@@ -449,12 +614,15 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "A2A request refused");
-        let request = Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap()
-            .get(format!("{}/large", peer.url));
-        let error = fetch::<Value>(request, "test").await.unwrap_err();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let get_page = |path: &str| client.get(format!("{}{path}", peer.url));
+        assert_eq!(
+            fetch::<Value>(get_page("/limit"), "test").await.unwrap(),
+            json!({})
+        );
+        let error = fetch::<Value>(get_page("/large"), "test")
+            .await
+            .unwrap_err();
         assert_eq!(error.to_string(), "A2A response too large");
         server.abort();
     }
