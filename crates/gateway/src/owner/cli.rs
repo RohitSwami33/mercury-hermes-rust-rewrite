@@ -406,23 +406,43 @@ fn install_host_plugins(config: &mut GatewayConfig, plugins: &GatewayConfig) {
     config.stock_adapters.clone_from(&plugins.stock_adapters);
     config.teams_plugin = plugins.teams_plugin.clone();
     config.optimization_plugin = plugins.optimization_plugin;
+    config.document_plugin = plugins.document_plugin;
 }
 
 #[test]
-fn hosted_profiles_inherit_only_the_configured_optimization_plugin() {
+fn hosted_profiles_inherit_only_the_configured_stock_plugins() {
+    fn available() -> bool {
+        true
+    }
+    fn render(
+        _pdf: &std::path::Path,
+        _dir: &std::path::Path,
+        _first: u32,
+        _last: u32,
+        _timeout: std::time::Duration,
+    ) -> Result<Vec<crate::stock_plugins::RenderedPage>, crate::stock_plugins::DocumentRenderError> {
+        Ok(Vec::new())
+    }
     let mut plugins = GatewayConfig::new("first", Config::default());
     plugins.optimization_plugin = Some(crate::OptimizationPlugin {
         refresh: |_, _, _, _| (0.0, 0.0, "fixture"),
         prepare_summary: |_, _| false,
     });
+    plugins.document_plugin = Some(crate::stock_plugins::DocumentPlugin {
+        available,
+        render,
+    });
     for home in ["first", "second"] {
         let mut profile = GatewayConfig::new(home, Config::default());
         assert!(profile.optimization_plugin.is_none());
+        assert!(profile.document_plugin.is_none());
         install_host_plugins(&mut profile, &plugins);
         assert_eq!((profile.optimization_plugin.unwrap().refresh)([0; 2], [0.0; 4], 0, 0).2, "fixture");
+        assert!(profile.document_plugin.is_some_and(|plugin| (plugin.available)()));
         let bare = GatewayConfig::new(home, Config::default());
         install_host_plugins(&mut profile, &bare);
         assert!(profile.optimization_plugin.is_none());
+        assert!(profile.document_plugin.is_none());
     }
 }
 

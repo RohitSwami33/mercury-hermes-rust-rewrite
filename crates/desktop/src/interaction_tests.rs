@@ -19,17 +19,15 @@ pub(crate) struct Window {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Window {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (app, boot) = Mercury::new();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut window = Self {
-            app,
-            tx,
-            rx,
-            tasks: vec![],
-        };
+        let mut window = Self::from_app(app);
         window.schedule(boot);
         window
+    }
+    pub(crate) fn from_app(app: Mercury) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self { app, tx, rx, tasks: vec![] }
     }
     pub(crate) fn schedule(&mut self, task: Task<Message>) {
         if let Some(mut stream) = iced_runtime::task::into_stream(task) {
@@ -65,7 +63,7 @@ impl Window {
             )
         });
     }
-    fn send(&mut self, text: &str) {
+    pub(crate) fn send(&mut self, text: &str) {
         self.app.composer = text_editor::Content::with_text(text);
         self.dispatch(Message::Send);
     }
@@ -119,10 +117,12 @@ async fn an_archive_notice_restores_the_native_chat_without_replacing_the_new_dr
 }
 
 #[path = "../../engine/test_support/terminal_host.rs"]
-mod fixture_host;
+pub(crate) mod fixture_host;
 #[cfg(test)]
 #[path = "interaction_tests/archive_restore_tests.rs"]
 mod archive_restore;
+#[path = "interaction_tests/remote_inbox_tests.rs"]
+mod remote_inbox;
 
 fn test_root() -> PathBuf {
     let path = PathBuf::from(
@@ -508,6 +508,8 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
 }
 
 mod profile_environment;
+#[cfg(feature = "onboarding-guide")]
+mod onboarding_guide_tests;
 #[path = "interaction_tests/isolation_tests.rs"]
 mod isolation;
 pub(crate) use isolation::{in_isolated_profile, in_profile_with, isolated_ui_test};

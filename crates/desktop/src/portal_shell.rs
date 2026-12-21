@@ -824,7 +824,7 @@ impl Mercury {
         if visible.is_empty() {
             chats = chats.push(container(text(if self.search.is_empty() { tr("No chats yet") } else { tr("No chats match this search") }).size(13).color(quiet)).padding([10, 14]));
         }
-        if self.search.trim().is_empty() && !self.scheduled.jobs().is_empty() { chats = chats.push(self.cron_section()); }
+        if self.search.trim().is_empty() && self.has_local_jobs() { chats = chats.push(self.cron_section()); }
 
         let mut machine = column![machine_head].spacing(6);
         let current_chats = self.sessions.iter().filter(|s| !s.archived).count();

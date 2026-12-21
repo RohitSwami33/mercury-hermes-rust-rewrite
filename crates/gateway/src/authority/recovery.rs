@@ -54,11 +54,7 @@ fn needs_recovery(directory: &Path, hosted_rooms: bool) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let Some(head) = authority
-        .receipts
-        .iter()
-        .find(|receipt| receipt.status != "terminal")
-    else {
+    let Some(head) = authority.next_receipt() else {
         return Ok(false);
     };
     if authority
@@ -156,15 +152,18 @@ impl Shared {
                 .ok_or_else(|| RpcError::new(4001, "untrusted_submitter", "A member submission needs a verified sign-in"))?
                 .identity()
                 .clone();
-            (
-                format!("teams:{}:{submission_id}", actor.member()),
-                Some(Submitter { member: actor.member().to_string(), identity }),
-            )
+            let input_id = format!("teams:{}:{submission_id}", actor.member());
+            if input_id.len() > 256 {
+                return Err(RpcError::invalid("Invalid background submission"));
+            }
+            (input_id, Some(Submitter { member: actor.member().to_string(), identity }))
         } else {
             (submission_id.clone(), None)
         };
         let receipt = self
-            .submit_background(session, text, input_id, false, None, submitter)
+            .admit(session, text, Vec::new(), Some(input_id), true, &Default::default(), AdmissionOrigin::Background {
+                unattended: false, scheduled_route: None, submitter, client: Some(peer),
+            }, None)
             .await?;
         let mut result = if peer.canonical {
             receipt
@@ -179,7 +178,7 @@ impl Shared {
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES || submission_id.is_empty() || submission_id.len() > 256 {
             return Err(RpcError::invalid("Invalid background submission"));
         }
-        let origin = AdmissionOrigin::Background { unattended, scheduled_route, submitter };
+        let origin = AdmissionOrigin::Background { unattended, scheduled_route, submitter, client: None };
         self.admit(session, text, Vec::new(), Some(submission_id), true, &Default::default(), origin, None).await
     }
 

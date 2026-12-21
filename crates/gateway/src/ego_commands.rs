@@ -192,9 +192,10 @@ mod tests {
         // A client that answers "the pending approval" answers the tool, not a draft that sorts first.
         review(&session, &peer, "0-draft", Arc::new(AtomicBool::new(false)));
         let (answer, decided) = async_channel::bounded(1);
+        let identity = crate::socket_tests::prompt_identity(&gateway.shared, &session);
         lock(&session.view).approvals.insert("1-tool".into(), Approval {
             payload: json!({"prompt_id":"1-tool"}), tool: Some("terminal".into()),
-            expires_ms: chrono::Utc::now().timestamp_millis() + 300_000, timeout: CancellationToken::new(), identity: None,
+            expires_ms: chrono::Utc::now().timestamp_millis() + 300_000, timeout: CancellationToken::new(), identity: Some(identity),
             action: ApprovalAction::Tool(answer),
         });
         let legacy = Peer { id: "legacy".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: false, local_native: false, provider_admin: false, verified_identity: None, member: None, principal: None, allow_unattached: false };
@@ -205,6 +206,7 @@ mod tests {
         assert_eq!(reply["resolved"], 1);
         assert_eq!(decided.try_recv(), Ok(true));
         assert!(lock(&session.view).approvals.contains_key("0-draft"));
+        lock(&session.view).running = false;
         gateway.shutdown().await.unwrap();
         server.abort();
     }

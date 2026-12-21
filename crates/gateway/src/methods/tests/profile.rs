@@ -880,7 +880,10 @@ async fn streamed_snapshot_and_replay_cover_every_delta_once() {
     let client = peer(true);
     let mut stream = TurnStream {
         first_tool_feedback: None, unattended: false, silence_eligible: false, hold: crate::reply_hold::ReplyHold::for_turn(false), approval_context: None, id: "turn".into(),
-        actor: EffectActor::operator(None), workspace: None,
+        identity: EffectIdentity {
+            profile: shared.profile_id.clone(), session: id.clone(), workspace: None,
+            actor: EffectActor::operator(None), execution_generation: 0, route_generation: Some(1),
+        },
         segment: 0, offset: 0, sealed: Default::default(), tools: Default::default(), results: Default::default(),
     };
     let cancel = CancellationToken::new();

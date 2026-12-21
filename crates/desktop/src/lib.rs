@@ -1083,6 +1083,10 @@ impl Mercury {
         self.submit_gateway(prompt)
     }
     fn send_prompt(&mut self, prompt: String, from_composer: bool) -> Task<Message> {
+        if self.slash.history_busy == Some(self.run_id) {
+            self.note(tr("Wait for the chat history update to finish."));
+            return Task::none();
+        }
         if let Some(task) = slash::run_with_origin(self, &prompt, from_composer) { return task; }
         let no_files = !from_composer || self.draft_files.files.is_empty();
         if no_files && starter::hold(self, &prompt, from_composer) { return Task::none(); }
@@ -1422,6 +1426,85 @@ impl Mercury {
         let queued = std::mem::take(&mut self.chat.tasks);
         Task::batch([alert, work, settings, held, Task::batch(queued)])
     }
+    fn remote_routines(&self) -> bool {
+        self.connections.config.mode != connections::Mode::Local || self.chat.is_remote()
+    }
+
+    fn inbox_connection(&self) -> Option<Arc<remote::Connection>> {
+        let root = self.library.as_ref()?.root();
+        let route = remote::Route::selected(root, &self.connections).ok()?;
+        self.chat.connection().filter(|c| c.route.view_key().is_some() && c.matches(root, &route))
+    }
+
+    fn open_routines(&mut self) -> Task<Message> {
+        if self.remote_routines() {
+            return self.inbox_action(scheduled::RemoteAction::Refresh);
+        }
+        let profile = self.library.as_ref().map(|library| library.root().to_path_buf());
+        Task::batch([self.scheduled.reset(profile, self.workspace()).map(Message::Scheduled),
+            self.scheduled.update(scheduled::Action::Refresh, self.config.clone()).map(Message::Scheduled)])
+    }
+
+    fn remote_schedule(&mut self, action: scheduled::Action) -> Task<Message> {
+        use scheduled::Action::*;
+        match action {
+            Remote(action) => return self.inbox_action(action),
+            Triggered(job, request, result) => { let _ = self.scheduled.acknowledge_trigger(&job, &request, result); }
+            Tick | Redraw | Opened(..) | Loaded(..) | Saved(..) | Changed(..) =>
+                return self.scheduled.update(action, self.config.clone()).map(Message::Scheduled),
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn open_local_result(&mut self, id: &str) {
+        if self.remote_routines() { return; }
+        if self.running { self.note(tr("Stop the current response before opening another session.")); }
+        else if let Some(library) = &self.library && let Ok(summary) = library.session(id) { self.open_chat(summary); }
+    }
+
+    fn cron_action(&mut self, action: CronUi) -> Task<Message> {
+        let ui = &mut self.cron_ui;
+        let scheduled = match action {
+            CronUi::Toggle => { ui.open = !ui.open; None }
+            CronUi::More => { ui.visible += 10; None }
+            CronUi::Hover(id) => { ui.hover = id; None }
+            CronUi::Peek(id) => { ui.menu = None; ui.peek = if ui.peek.as_ref() == Some(&id) { None } else { Some(id) }; None }
+            CronUi::Menu(id) => { ui.menu = if ui.menu.as_ref() == Some(&id) { None } else { Some(id) }; None }
+            CronUi::Trigger(id) => { ui.menu = None; Some(scheduled::Action::Trigger(id)) }
+            CronUi::Pause(id, pause) => { ui.menu = None; Some(if pause { scheduled::Action::Pause(id) } else { scheduled::Action::Resume(id) }) }
+            CronUi::Manage(id) => { ui.menu = None; self.screen = Screen::Cron; Some(scheduled::Action::Select(id)) }
+            CronUi::Delete(id) => { ui.menu = None; self.screen = Screen::Cron; Some(scheduled::Action::Delete(id)) }
+        };
+        scheduled.map_or_else(Task::none, |action| self.update(Message::Scheduled(action)))
+    }
+
+    fn inbox_action(&mut self, action: scheduled::RemoteAction) -> Task<Message> {
+        if !self.remote_routines() { return Task::none(); }
+        let connection = self.inbox_connection();
+        use scheduled::RemoteAction::{Chat, Located};
+        let (token, id, found) = match action {
+            Chat(token, id) => (token, id, None),
+            Located(token, epoch, id, result) if epoch == self.run_id => (token, id, Some(result)),
+            _ => return self.scheduled.remote.update(connection, action).map(|a| Message::Scheduled(scheduled::Action::Remote(a))),
+        };
+        let Some(conn) = connection.filter(|c| self.scheduled.remote.matches(c)) else { return Task::none() };
+        if self.screen != Screen::Cron || !self.scheduled.remote.chat(token, &id) { return Task::none(); }
+        if self.running { self.note(tr("Stop the current response before opening another session.")); return Task::none(); }
+        if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before opening another chat.")); return Task::none(); }
+        let epoch = self.run_id;
+        match found {
+            None => {
+                let request = self.scheduled.remote.start_lookup();
+                return Task::perform(remote::inbox::locate(conn, id.clone()), move |result|
+                    Message::Scheduled(scheduled::Action::Remote(Located(request, epoch, id.clone(), result))));
+            }
+            Some(Err(error)) => self.error(error),
+            Some(Ok(page)) => self.open_inbox_chat(&conn, &id, &page),
+        }
+        Task::none()
+    }
+
     fn chat_mounted(&self) -> bool {
         matches!(
             self.screen,
@@ -1810,9 +1893,7 @@ impl Mercury {
                 if screen==Screen::Tools{return capabilities::open(self);}
                 if screen == Screen::Messaging { return self.messaging.load(self.library.clone()).map(Message::Messaging); }
                 if screen == Screen::Cron {
-                    let profile = self.library.as_ref().map(|library| library.root().to_path_buf());
-                    let workspace = self.workspace();
-                    return Task::batch([self.scheduled.reset(profile, workspace).map(Message::Scheduled), self.scheduled.update(scheduled::Action::Refresh, self.config.clone()).map(Message::Scheduled)]);
+                    return self.open_routines();
                 }
                 if matches!(screen, Screen::CommandCenter | Screen::Agents) { self.refresh_command_center(); }
                 if screen == Screen::Artifacts {
@@ -2071,6 +2152,8 @@ impl Mercury {
                 return Task::batch([task.map(Message::Artifacts), effect, pictures]);
             }
             Message::Git(git::GitMessage::Close) => self.right_pane = None,
+            Message::Cron(_) | Message::OpenRoutineChat(_) if self.remote_routines() => {}
+            Message::Scheduled(action) if self.remote_routines() => return self.remote_schedule(action),
             Message::Scheduled(scheduled::Action::Close) => self.screen = Screen::Chat,
             Message::OpenRoutineChat(job) => {
                 let Some(root) = self.library.as_ref().map(|library| library.root().to_owned()) else { return Task::none(); };
@@ -2080,21 +2163,7 @@ impl Mercury {
                     reply["session_id"].as_str().map(str::to_owned).ok_or_else(|| tr("Routine chat unavailable").to_owned())
                 }, |result| Message::Scheduled(scheduled::Action::OpenedRoutine(result)));
             }
-            Message::Cron(action) => {
-                let ui = &mut self.cron_ui;
-                let scheduled = match action {
-                    CronUi::Toggle => { ui.open = !ui.open; None }
-                    CronUi::More => { ui.visible += 10; None }
-                    CronUi::Hover(id) => { ui.hover = id; None }
-                    CronUi::Peek(id) => { ui.menu = None; ui.peek = if ui.peek.as_ref() == Some(&id) { None } else { Some(id) }; None }
-                    CronUi::Menu(id) => { ui.menu = if ui.menu.as_ref() == Some(&id) { None } else { Some(id) }; None }
-                    CronUi::Trigger(id) => { ui.menu = None; Some(scheduled::Action::Trigger(id)) }
-                    CronUi::Pause(id, pause) => { ui.menu = None; Some(if pause { scheduled::Action::Pause(id) } else { scheduled::Action::Resume(id) }) }
-                    CronUi::Manage(id) => { ui.menu = None; self.screen = Screen::Cron; Some(scheduled::Action::Select(id)) }
-                    CronUi::Delete(id) => { ui.menu = None; self.screen = Screen::Cron; Some(scheduled::Action::Delete(id)) }
-                };
-                if let Some(action) = scheduled { return self.update(Message::Scheduled(action)); }
-            }
+            Message::Cron(action) => return self.cron_action(action),
             Message::Scheduled(scheduled::Action::Trigger(id)) => {
                 let Some(root) = self.library.as_ref().map(|library| library.root().to_owned()) else { return Task::none(); };
                 let connection = remote::Connection::new(root, remote::Route::Local, self.config.clone());
@@ -2124,10 +2193,8 @@ impl Mercury {
                 }
                 return self.scheduled.update(scheduled::Action::Refresh, self.config.clone()).map(Message::Scheduled);
             }
-            Message::Scheduled(scheduled::Action::OpenRunChat(id)) => {
-                if self.running { self.note(tr("Stop the current response before opening another session.")); }
-                else if let Some(library) = &self.library && let Ok(summary) = library.session(&id) { self.open_chat(summary); self.screen = Screen::Chat; }
-            }
+            Message::Scheduled(scheduled::Action::Remote(_)) => {}
+            Message::Scheduled(scheduled::Action::OpenRunChat(id)) => self.open_local_result(&id),
             Message::Scheduled(action) => {
                 return self.scheduled.update(action, self.config.clone()).map(Message::Scheduled);
             }
@@ -2377,7 +2444,7 @@ impl Mercury {
                 if let Err(e) = shell_art::choose(&root, shell_art::Choice { classic: Some(classic), ..Default::default() }) { self.error(crate::tr_format!("Could not save the layout: {e}", "无法保存布局：{e}", "無法儲存版面配置：{e}")); }
                 self.artwork = shell_art::shell_artwork(&root, &shell_art::load_choices(&root));
             }
-            Message::ProfileSetting(action)=>return profiles::with_owner(self, |app| profile_settings::update(app,action)),
+            Message::ProfileSetting(action)=>return profiles::settings_action(self, action),
             Message::Checkpoint(action)=>return checkpoint_ui::update(self,action),
             Message::SettingsView(view) if self.hud.on => {
                 // Settings pages belong in the app window, just like other full-page destinations.

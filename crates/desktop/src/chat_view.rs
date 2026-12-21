@@ -420,6 +420,7 @@ impl Mercury {
             if self.connections.config.mode != connections::Mode::Local {
                 self.chat.scope = summary.project_id.clone();
                 self.chat.scopes_available = self.chat.scope.is_some();
+                self.chat.roster_audience = summary.roster_audience.clone();
             }
             self.open_gateway_chat(summary);
         } else {
@@ -536,6 +537,24 @@ impl Mercury {
         if let Some(request_id)=pending.request_id.as_deref(){self.slash.attach_skill_request(request_id,session_id);}
         dispatch_plugin_command(pending.connection,session_id.to_owned(),pending.epoch,pending.name,pending.args,pending.request_id)
     }
+    pub(super) fn open_inbox_chat(&mut self, conn: &remote::Connection, id: &str, page: &Value) {
+        let (Some(library), Some(key)) = (&self.library, conn.route.view_key()) else { return };
+        let (audience, scopes) = scope_flags(page);
+        let Some(row) = page["sessions"].as_array().into_iter().flatten()
+            .find(|row| remote::listed_session_id(row) == Some(id))
+            .filter(|row| !audience || remote::in_project_scope(row, row["project_id"].as_str()))
+        else { self.error(tr("Routine chat unavailable")); return };
+        let Some(chat) = remote::remote_summary(library.root(), &key, row) else { return };
+        self.chat.audience_available = audience;
+        self.chat.scopes_available = scopes;
+        if scopes && let Some(id) = &chat.project_id
+            && !self.chat.remote_projects.iter().any(|(known, _)| known == id) {
+            self.chat.remote_projects.push((id.clone(), crate::tr_format!("Project {}", "项目 {}", "專案 {}", id.chars().take(8).collect::<String>())));
+        }
+        let _ = self.select_gateway_scope(chat.project_id.clone());
+        self.open_gateway_chat(chat);
+    }
+
     pub fn find_chat(&self, id: &str) -> Option<SessionSummary> {
         if let Some(remote::Route::Remote { .. }) = self.chat.connection.as_ref().map(|conn| &conn.route) {
             return self.sessions.iter().find(|summary| summary.id == id).cloned().or_else(|| {
@@ -704,6 +723,18 @@ impl Mercury {
         self.composer = text_editor::Content::new(); self.draft_files = attachments::DraftFiles::default();
         self.approvals.clear(); self.subagents.clear(); self.rebuild_markdown(); self.terminal.clear_context(); self.slash.invalidate();
         self.open_gateway_chat(summary);
+    }
+    pub(super) fn open_remote_roster_on_profile(&mut self, profile: &str, summary: SessionSummary) {
+        if self.running || self.draft_files.pending > 0 {
+            self.note(tr("Wait for the current work before switching chats."));
+            return;
+        }
+        if !self.connections.stock_profiles.iter().any(|candidate| candidate.name == profile) {
+            return;
+        }
+        if let Err(error) = self.save_draft() { self.error(error); return; }
+        self.connections.select_agent(profile);
+        self.route_to_chat(Some(summary));
     }
     pub(super) fn close_deleted_roster(&mut self) {
         let directory=self.current.as_ref().map(|current|current.directory.clone());
@@ -930,6 +961,9 @@ impl Mercury {
     /// draft; a transcript resend hands over the old turn's own references.
     pub(super) fn submit_gateway_message(&mut self, prompt: String, files: Vec<mercury_engine::Attachment>, origin: Origin, interrupt: Option<String>) -> Task<Message> {
         if self.chat.submitting {
+            return Task::none();
+        }
+        if self.slash.history_busy == Some(self.run_id) {
             return Task::none();
         }
         if !self.chat.ready && !self.chat.pause.active() {

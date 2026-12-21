@@ -347,16 +347,13 @@ async fn shared_host_keeps_profile_routes_data_and_lifecycle_scoped() {
     );
 
     // Submit is permitted only for its named session, and does not attach the send-only client.
+    let sender = "alpha-sender";
     let submitter = GatewayClient::new(ClientOptions::default());
     let mut submit_events = submitter.subscribe();
     alpha
         .connect_scoped(
             &submitter,
-            grant(
-                "alpha-sender",
-                &[&alpha_session],
-                &[SessionOperation::Submit],
-            ),
+            grant(sender, &[&alpha_session], &[SessionOperation::Submit]),
         )
         .await
         .unwrap();
@@ -399,18 +396,16 @@ async fn shared_host_keeps_profile_routes_data_and_lifecycle_scoped() {
         }
     }
 
-    // Control is separately granted and can interrupt the active execution generation while
-    // the hermetic fake model is holding its response open.
+    // Control is granted separately, but stays bound to the actor that submitted the turn.
+    let control = |actor: &str| grant(actor, &[&alpha_session], &[SessionOperation::Control]);
+    let other_controller = GatewayClient::new(ClientOptions::default());
+    alpha
+        .connect_scoped(&other_controller, control("alpha-controller"))
+        .await
+        .unwrap();
     let controller = GatewayClient::new(ClientOptions::default());
     alpha
-        .connect_scoped(
-            &controller,
-            grant(
-                "alpha-controller",
-                &[&alpha_session],
-                &[SessionOperation::Control],
-            ),
-        )
+        .connect_scoped(&controller, control(sender))
         .await
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -428,14 +423,33 @@ async fn shared_host_keeps_profile_routes_data_and_lifecycle_scoped() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let interrupt = json!({
+        "session_id": alpha_session,
+        "execution_generation": admission["execution_generation"]
+    });
+    for denied in [&submitter, &other_controller] {
+        let error = denied
+            .request("session.interrupt", interrupt.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason(), Some("permission_denied"), "{error}");
+    }
+    assert_eq!(
+        reader
+            .request("session.status", json!({"session_id":alpha_session}))
+            .await
+            .unwrap()["output"],
+        "Running"
+    );
     let interrupted = controller
-        .request(
-            "session.interrupt",
-            json!({"session_id":alpha_session,"execution_generation":admission["execution_generation"]}),
-        )
+        .request("session.interrupt", interrupt)
         .await
         .unwrap();
     assert_eq!(interrupted["ref"]["session_id"], alpha_session);
+    assert_eq!(
+        interrupted["execution_generation"],
+        admission["execution_generation"]
+    );
 
     // A third profile's startup error releases its lock and leaves both ready profiles usable.
     let mut invalid = config(&failure_home, &model);
@@ -535,6 +549,7 @@ async fn shared_host_keeps_profile_routes_data_and_lifecycle_scoped() {
         reader,
         ticket_client,
         submitter,
+        other_controller,
         controller,
         beta_reader,
         reopened_client,

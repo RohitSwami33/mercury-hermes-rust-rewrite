@@ -27,6 +27,7 @@ const EDITOR_ID: &str = "mercury-terminal-surface";
 #[derive(Clone)]
 pub enum Action {
     New,
+    Recover(u64),
     AttachExisting(String),
     AddToChat(String),
     Select(u64),
@@ -37,7 +38,7 @@ pub enum Action {
     Display(text_editor::Action),
     Attached(u64, u64, String, String),
     Output(u64, u64, Arc<[u8]>),
-    Disconnected(u64, u64, Option<String>),
+    Disconnected(u64, u64, Option<String>, bool),
     Closed(u64, u64, Result<(), String>),
     Resize(Size),
 }
@@ -85,6 +86,7 @@ struct Tab {
     parser: vt100::Parser,
     editor: text_editor::Content,
     notice: Option<String>,
+    expired: bool,
 }
 // A connected shell supplies its own name. Translate only Mercury's initial titles.
 fn tab_label(name: &str) -> &str {
@@ -95,6 +97,9 @@ fn tab_label(name: &str) -> &str {
 }
 
 impl Tab {
+    fn expired(&self) -> bool {
+        self.commands.is_none() && self.expired
+    }
     fn refresh(&mut self) {
         let (r, c) = self.parser.screen().cursor_position();
         let mut contents = self.parser.screen().contents();
@@ -260,6 +265,7 @@ impl TerminalPane {
                     closing: false,
                     parser: vt100::Parser::new(self.rows, self.cols, 1000),
                     editor: text_editor::Content::new(),
+                    expired: false,
                     notice: Some(tr("Select to reattach").into()),
                 },
             );
@@ -327,6 +333,7 @@ impl TerminalPane {
                 closing: false,
                 parser: vt100::Parser::new(self.rows, self.cols, 1000),
                 editor: text_editor::Content::new(),
+                expired: false,
                 notice: None,
             },
         );
@@ -367,6 +374,7 @@ impl TerminalPane {
             closing: false,
             parser: vt100::Parser::new(self.rows, self.cols, 1000),
             editor: text_editor::Content::new(),
+            expired: false,
             notice: Some(tr("Connecting…").into()),
         };
         self.tabs.insert(id, tab);
@@ -408,6 +416,7 @@ impl TerminalPane {
         }
         tab.commands = Some(commands);
         tab.parser = vt100::Parser::new(self.rows, self.cols, 1000);
+        tab.expired = false;
         tab.notice = Some(tr("Connecting…").into());
         Task::batch([
             Task::run(
@@ -454,9 +463,45 @@ impl TerminalPane {
         Task::none()
     }
 
+    fn display_action(&mut self, action: text_editor::Action) -> Task<Action> {
+        match action {
+            text_editor::Action::Edit(text_editor::Edit::Paste(data)) => {
+                // IME commits use editor pastes; clipboard input uses Action::Pasted.
+                return self.update(Action::Input(data.as_bytes().to_vec()));
+            }
+            text_editor::Action::Scroll { lines } => {
+                if let Some(tab) = self.current_mut() {
+                    let offset = tab
+                        .parser
+                        .screen()
+                        .scrollback()
+                        .saturating_add_signed(-(lines as isize));
+                    tab.parser.screen_mut().set_scrollback(offset);
+                    tab.refresh();
+                }
+            }
+            action => {
+                if let Some(tab) = self.current_mut() {
+                    if !matches!(action, text_editor::Action::Edit(_)) {
+                        let selected = tab.editor.cursor().selection.is_some();
+                        tab.editor.perform(action);
+                        if selected && tab.editor.cursor().selection.is_none() { tab.refresh(); }
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
     pub fn update(&mut self, action: Action) -> Task<Action> {
         match action {
             Action::New => return self.new_shell(None),
+            Action::Recover(id) => {
+                if self.current == Some(id) && self.tabs.get(&id).is_some_and(Tab::expired) {
+                    self.forget(id);
+                    return self.new_shell(None);
+                }
+            }
             Action::AttachExisting(terminal_id) => return self.attach_existing(terminal_id),
             Action::Select(id) if self.tabs.contains_key(&id) => {
                 self.current = Some(id);
@@ -474,6 +519,7 @@ impl TerminalPane {
                         tab.name = shell;
                     }
                     tab.terminal_id = Some(terminal_id);
+                    tab.expired = false;
                     tab.notice = None;
                 }
             }
@@ -487,7 +533,7 @@ impl TerminalPane {
                     tab.refresh();
                 }
             }
-            Action::Disconnected(id, generation, reason) => {
+            Action::Disconnected(id, generation, reason, expired) => {
                 if let Some(tab) = self
                     .tabs
                     .get_mut(&id)
@@ -495,6 +541,7 @@ impl TerminalPane {
                 {
                     tab.commands = None;
                     tab.closing = false;
+                    tab.expired = expired;
                     tab.notice = reason;
                 }
             }
@@ -512,30 +559,7 @@ impl TerminalPane {
                 }
             }
             Action::AddToChat(_) => {}
-            Action::Display(text_editor::Action::Edit(text_editor::Edit::Paste(data))) => {
-                // IME commits use editor pastes; clipboard input uses Action::Pasted.
-                return self.update(Action::Input(data.as_bytes().to_vec()));
-            }
-            Action::Display(text_editor::Action::Scroll { lines }) => {
-                if let Some(tab) = self.current_mut() {
-                    let offset = tab
-                        .parser
-                        .screen()
-                        .scrollback()
-                        .saturating_add_signed(-(lines as isize));
-                    tab.parser.screen_mut().set_scrollback(offset);
-                    tab.refresh();
-                }
-            }
-            Action::Display(action) => {
-                if let Some(tab) = self.current_mut() {
-                    if !matches!(action, text_editor::Action::Edit(_)) {
-                        let selected = tab.editor.cursor().selection.is_some();
-                        tab.editor.perform(action);
-                        if selected && tab.editor.cursor().selection.is_none() { tab.refresh(); }
-                    }
-                }
-            }
+            Action::Display(action) => return self.display_action(action),
             Action::Input(bytes) => {
                 if bytes.len() > 1_048_576 {
                     self.error = Some(tr("Terminal input exceeds 1 MiB").into());
@@ -663,6 +687,9 @@ impl TerminalPane {
             );
             if let Some(end) = &tab.notice {
                 body = body.push(text(end).size(11));
+                if tab.expired() && let Some(id) = self.current {
+                    body = body.push(button(tr("New terminal")).on_press(Action::Recover(id)));
+                }
             }
         } else {
             body = body.push(container(button(tr("New terminal")).on_press(Action::New)).center(Fill));
@@ -751,6 +778,9 @@ fn navigation_key(key: Named, modifiers: iced::keyboard::Modifiers, application_
 }
 
 #[cfg(test)]
+mod branch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -771,7 +801,7 @@ mod tests {
     fn process_output_keeps_selected_text_available_to_copy() {
         let mut tab = Tab { name: "fixture".into(), bookmark: PathBuf::new(), terminal_id:None,
             generation:0, commands:None, closing:false, parser:vt100::Parser::new(4,30,0),
-            editor:text_editor::Content::new(), notice:None };
+            editor:text_editor::Content::new(), notice:None, expired:false };
         tab.parser.process(b"select me");
         tab.refresh();
         tab.editor.move_to(text_editor::Cursor { position:text_editor::Position { line:0, column:6 },
