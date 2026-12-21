@@ -48,6 +48,8 @@ mod tests {
             group: None,
             actor: Some(EffectActor::operator(None)),
             workspace: None,
+            session_workspace: false,
+            internal_background: false,
             submitter: None,
         }
     }
@@ -98,7 +100,7 @@ mod tests {
 
     fn claim(authority: &mut Authority) -> Claim {
         authority
-            .claim(0, 7, false, true, || true, &|_| true)
+            .claim(0, 7, false, &Settings::default(), true, || true, &|_| true).unwrap()
             .expect("head claimed")
     }
 
@@ -130,7 +132,7 @@ mod tests {
     #[test]
     fn a_connector_claim_takes_one_receipt() {
         let mut authority = queue(vec![receipt("a", "first"), receipt("b", "second")]);
-        let claim = authority.claim(0, 7, false, false, || true, &|_| true).expect("head claimed");
+        let claim = authority.claim(0, 7, false, &Settings::default(), false, || true, &|_| true).unwrap().expect("head claimed");
         assert_eq!(ids(&claim), ["a"]);
         assert_eq!(authority.receipts[1].status, "queued");
     }
@@ -192,8 +194,8 @@ mod tests {
         let mut head = receipt("a", "");
         head.loop_occurrence = Some(LoopOccurrence { loop_id: "loop".into(), ordinal: 1 });
         let mut authority = queue(vec![head, receipt("b", "second")]);
-        assert!(authority.claim(0, 7, false, true, || false, &|_| true).is_none(), "a due loop still waits");
-        let claim = authority.claim(0, 7, false, true, || true, &|_| true).expect("loop claimed");
+        assert!(authority.claim(0, 7, false, &Settings::default(), true, || false, &|_| true).unwrap().is_none(), "a due loop still waits");
+        let claim = authority.claim(0, 7, false, &Settings::default(), true, || true, &|_| true).unwrap().expect("loop claimed");
         assert_eq!(ids(&claim), ["a"]);
     }
 
@@ -256,11 +258,11 @@ third");
     fn a_non_native_route_does_not_mix_results_with_prompts() {
         let mut authority = queue(vec![receipt("a", "first"), producer("b", "background done")]);
         authority.route.hosted_room = Some(HostedRoomLease { expires_at_ms: i64::MAX });
-        let claim = authority.claim(0, 7, true, true, || true, &|_| true).expect("head claimed");
+        let claim = authority.claim(0, 7, true, &Settings::default(), true, || true, &|_| true).unwrap().expect("head claimed");
         assert_eq!(ids(&claim), ["a"], "a hosted route delivers its own reply envelope");
         let mut authority = queue(vec![producer("a", "note"), receipt("b", "second")]);
         authority.route.hosted_room = Some(HostedRoomLease { expires_at_ms: i64::MAX });
-        let claim = authority.claim(0, 7, true, true, || true, &|_| true).expect("head claimed");
+        let claim = authority.claim(0, 7, true, &Settings::default(), true, || true, &|_| true).unwrap().expect("head claimed");
         assert_eq!(ids(&claim), ["a"], "a prompt joins a result only on the native route");
     }
 
@@ -401,6 +403,18 @@ third");
     }
 
     #[test]
+    fn a_background_rpc_keeps_its_label_and_the_callers_identity() {
+        let mut note = receipt("note", "done");
+        note.model_route_pinned = Some(false);
+        let prompt = receipt("user", "next");
+        let mixed = claim(&mut queue(vec![prompt.clone(), note.clone()]));
+        assert_eq!(mixed.head.text, "[User message]\nnext\n\n[Internal notification, not user input]\ndone");
+        note.actor = Some(EffectActor::Scoped { actor: "other".into() });
+        assert_eq!(ids(&claim(&mut queue(vec![prompt.clone(), note.clone()]))), ["user"]);
+        assert_eq!(ids(&claim(&mut queue(vec![note, prompt]))), ["note"]);
+    }
+
+    #[test]
     fn a_delegated_member_result_keeps_its_own_turn() {
         let mut delegated = producer("a", "member report");
         delegated.submitter = Some(submitter("member-a"));
@@ -469,16 +483,16 @@ third");
         row.submitter = Some(submitter("member-a"));
         let mut authority = queue(vec![row]);
         assert!(
-            authority.claim(0, 7, false, true, || true, &|_| false).is_none(),
+            authority.claim(0, 7, false, &Settings::default(), true, || true, &|_| false).unwrap().is_none(),
             "the running claim rechecks the head's submitter"
         );
         assert_eq!(authority.receipts[0].status, "queued", "a refused claim starts nothing");
         assert!(
-            authority.claim(0, 7, false, true, || true, &|receipt| receipt.submitter.is_none()).is_none(),
+            authority.claim(0, 7, false, &Settings::default(), true, || true, &|receipt| receipt.submitter.is_none()).unwrap().is_none(),
             "another sender's admission is not this one's permission"
         );
         assert!(
-            authority.claim(0, 7, false, true, || true, &|receipt| receipt.submitter.is_some()).is_some(),
+            authority.claim(0, 7, false, &Settings::default(), true, || true, &|receipt| receipt.submitter.is_some()).unwrap().is_some(),
             "an admitted submitter still claims"
         );
     }

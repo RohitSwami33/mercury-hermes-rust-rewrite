@@ -58,8 +58,15 @@ impl EffectActor {
         format!("{}/{}", identity.issuer, identity.subject)
     }
 
-    fn is_operator(&self) -> bool {
-        matches!(self, Self::Operator { .. })
+    /// A peer or producer never controls work, not even its own. A profile
+    /// operator supervises delegated work, but not another operator's account.
+    pub(crate) fn admit_controller(&self, controller: &Self) -> Result<(), Refusal> {
+        match controller {
+            Self::Peer { .. } | Self::Producer { .. } => Err(Refusal::ReadOnly),
+            Self::Operator { .. } if !matches!(self, Self::Operator { .. }) => Ok(()),
+            _ if self == controller => Ok(()),
+            _ => Err(Refusal::OtherActor),
+        }
     }
 }
 
@@ -82,6 +89,7 @@ pub(crate) struct EffectIdentity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Refusal {
     StaleGeneration,
+    StaleWorkspace,
     OtherActor,
     OtherProfile,
     ReadOnly,
@@ -91,6 +99,7 @@ impl Refusal {
     pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::StaleGeneration => "stale_generation",
+            Self::StaleWorkspace => "stale_workspace",
             Self::OtherActor => "approval_owned_by_another_actor",
             Self::OtherProfile => "unsupported_profile",
             Self::ReadOnly => "permission_denied",
@@ -100,6 +109,7 @@ impl Refusal {
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::StaleGeneration => "This approval belongs to an older turn",
+            Self::StaleWorkspace => "This request belongs to a different workspace",
             Self::OtherActor => "This approval was requested by another actor",
             Self::OtherProfile => "This approval belongs to another profile or session",
             Self::ReadOnly => "This client cannot settle an approval",
@@ -128,21 +138,7 @@ impl EffectIdentity {
         if self.execution_generation != execution_generation {
             return Err(Refusal::StaleGeneration);
         }
-        let allowed = match (&self.actor, settler) {
-            (EffectActor::Operator { account: asked }, EffectActor::Operator { account: settling }) => {
-                asked == settling
-            }
-            (EffectActor::Member { account: asked }, EffectActor::Member { account: settling }) => {
-                asked == settling
-            }
-            (EffectActor::Scoped { actor: asked }, EffectActor::Scoped { actor: settling }) => asked == settling,
-            (
-                EffectActor::Member { .. } | EffectActor::Peer { .. } | EffectActor::Scoped { .. } | EffectActor::Producer { .. },
-                settler,
-            ) if settler.is_operator() => true,
-            _ => false,
-        };
-        if allowed { Ok(()) } else { Err(Refusal::OtherActor) }
+        self.actor.admit_controller(settler)
     }
 }
 
@@ -219,7 +215,7 @@ mod identity_tests {
         assert_eq!(peer.admit_settlement(&EffectActor::Member { account: "issuer/member-a".into() }, "profile-a", "session-a", 2), Err(Refusal::OtherActor));
         let scheduled = identity(EffectActor::producer("scheduled"), 5);
         assert_eq!(scheduled.admit_settlement(&operator(None), "profile-a", "session-a", 5), Ok(()));
-        assert_eq!(scheduled.admit_settlement(&EffectActor::producer("scheduled"), "profile-a", "session-a", 5), Err(Refusal::OtherActor));
+        assert_eq!(scheduled.admit_settlement(&EffectActor::producer("scheduled"), "profile-a", "session-a", 5), Err(Refusal::ReadOnly));
         let scoped = identity(EffectActor::Scoped { actor: "limited".into() }, 6);
         assert_eq!(scoped.admit_settlement(&EffectActor::Scoped { actor: "limited".into() }, "profile-a", "session-a", 6), Ok(()));
         assert_eq!(scoped.admit_settlement(&EffectActor::Scoped { actor: "other".into() }, "profile-a", "session-a", 6), Err(Refusal::OtherActor));

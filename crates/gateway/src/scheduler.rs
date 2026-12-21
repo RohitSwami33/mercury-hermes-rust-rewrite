@@ -1150,7 +1150,10 @@ mod tests {
         let mut stream = TurnStream {
             first_tool_feedback: None, unattended: false, silence_eligible: true,
             hold: ReplyHold::for_turn(true), approval_context: None, id: "turn".into(),
-            actor: EffectActor::operator(None), workspace: None,
+            identity: EffectIdentity {
+                profile: gateway.shared.profile_id.clone(), session: id.clone(), workspace: None,
+                actor: EffectActor::operator(None), execution_generation: 0, route_generation: Some(1),
+            },
             segment: 0, offset: 0, sealed: Default::default(), tools: Default::default(), results: Default::default(),
         };
         assert_eq!(stream.hold.chunk("A streamed reply."), None, "the reply is held first");
@@ -1260,8 +1263,9 @@ mod tests {
                 assert_eq!(hold.boundary(), None);
                 let stream = TurnStream {
                     first_tool_feedback: None, unattended: false, silence_eligible: true,
-                    hold, approval_context: None, id: "turn".into(), actor: EffectActor::operator(None),
-                    workspace: None, segment: 0, offset: 0, sealed: Default::default(),
+                    hold, approval_context: None, id: "turn".into(),
+                    identity: receipt.effect_identity(&gateway.shared.profile_id, &chat),
+                    segment: 0, offset: 0, sealed: Default::default(),
                     tools: Default::default(), results: Default::default(),
                 };
                 let turn = view.history.turns.last().unwrap().clone();

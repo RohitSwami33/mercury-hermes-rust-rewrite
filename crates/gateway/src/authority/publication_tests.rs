@@ -35,38 +35,115 @@ fn legacy_receipt_retry_identity_survives_edits() {
         "model":"model", "options":GenerationOptions::default(), "sequence":1, "generation":0,
         "status":"queued", "outcome":null, "result":null, "turn_index":null, "admitted_ns":1});
     let mut receipt: Receipt = serde_json::from_value(legacy).unwrap();
-    let original = receipt.clone();
-    assert!(receipt.matches_submission(&original));
+    let mut original = receipt.clone();
+    let origin = AdmissionOrigin::Chat { actor: EffectActor::operator(None), login: None, expected_route_generation: None, local_native: true, client_turn: None };
+    original.actor = Some(origin.actor());
+    assert!(receipt.matches_submission(&original, &origin));
     let mut changed = original.clone();
     changed.text = "other".into();
-    assert!(!receipt.matches_submission(&changed));
+    assert!(!receipt.matches_submission(&changed, &origin));
     changed = original.clone();
     changed.unattended = true;
-    assert!(!receipt.matches_submission(&changed));
+    assert!(!receipt.matches_submission(&changed, &origin));
     changed = original.clone();
     changed.attachments.push(serde_json::from_value(json!({"name":"a", "digest":"abc", "media_type":"text/plain", "bytes":1})).unwrap());
-    assert!(!receipt.matches_submission(&changed));
+    assert!(!receipt.matches_submission(&changed, &origin));
     receipt.replace_queued_text("first edit");
     receipt.replace_queued_text("second edit");
     let persisted = serde_json::to_value(&receipt).unwrap();
     let recovered: Receipt = serde_json::from_value(persisted).unwrap();
-    assert!(recovered.matches_submission(&original));
+    assert!(recovered.matches_submission(&original, &origin));
     changed = original.clone();
     changed.text = "second edit".into();
-    assert!(!recovered.matches_submission(&changed));
+    assert!(!recovered.matches_submission(&changed, &origin));
     changed = original.clone();
     changed.unattended = true;
-    assert!(!recovered.matches_submission(&changed));
+    assert!(!recovered.matches_submission(&changed, &origin));
     changed = original.clone();
     changed.attachments.push(serde_json::from_value(json!({"name":"a", "digest":"abc", "media_type":"text/plain", "bytes":1})).unwrap());
-    assert!(!recovered.matches_submission(&changed));
+    assert!(!recovered.matches_submission(&changed, &origin));
     let mut rewound = recovered;
     rewound.attachments = changed.attachments.clone();
     rewound.redact_rewound_payload().unwrap();
     assert!(rewound.text.is_empty() && rewound.attachments.is_empty());
     let rewound: Receipt = serde_json::from_value(serde_json::to_value(rewound).unwrap()).unwrap();
-    assert!(rewound.matches_submission(&changed));
-    assert!(!rewound.matches_submission(&original));
+    assert!(rewound.matches_submission(&changed, &origin));
+    assert!(!rewound.matches_submission(&original, &origin));
+}
+
+#[tokio::test]
+async fn legacy_background_retry_after_restart_is_local_owner_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = || Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config())).await.unwrap();
+    let chat = gateway.shared.library.create_session(None, None).unwrap();
+    let session = gateway.shared.session(&chat.id).await.unwrap();
+    // The pre-upgrade RPC used submit_background(..., false, None), with no
+    // record of which transport submitted it. Simulate a lost ack at restart.
+    let legacy = json!({
+        "id":"original", "input_id":"once", "text":"run this", "attachments":[],
+        "model":"fixture", "options":GenerationOptions::default(), "sequence":1, "generation":1,
+        "status":"started", "outcome":null, "result":null, "turn_index":null, "admitted_ns":1,
+        "actor":{"kind":"producer","class":"delegated"}, "unattended":false, "model_route_pinned":false
+    });
+    let mut receipts = vec![legacy.clone()];
+    for input in ["cron:manual", "webhook:deploy:1", "teams:member:once", "pinned", "unattended"] {
+        let mut other = legacy.clone();
+        other["id"] = json!(format!("other-{}", receipts.len()));
+        other["sequence"] = json!(receipts.len() + 1);
+        other["input_id"] = json!(input);
+        other["status"] = json!("queued");
+        other["generation"] = json!(0);
+        other["model_route_pinned"] = json!(input == "pinned");
+        other["unattended"] = json!(input == "unattended");
+        receipts.push(other);
+    }
+    session.writer.commit(None, &json!({"version":1, "generation":1, "receipts":receipts})).unwrap();
+    drop(session);
+    gateway.shutdown().await.unwrap();
+
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config())).await.unwrap();
+    let session = gateway.shared.session(&chat.id).await.unwrap();
+    let owner = Peer { id: "owner".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None, principal: None, allow_unattached: false };
+    owner.subscribe(&session, &chat.id);
+    let params = json!({"session_id":chat.id, "submission_id":"once", "text":"run this"});
+    let retry = gateway.shared.submit_background_rpc(&params, &owner).await.unwrap();
+    assert_eq!(retry["admission_id"], "original");
+    assert_eq!(retry["status"], "unknown");
+    assert_eq!(retry["task_id"], "once");
+    let mut changed = params.clone();
+    changed["text"] = json!("different");
+    let error = gateway.shared.submit_background_rpc(&changed, &owner).await.unwrap_err();
+    assert_eq!(error.data["reason"], "admission_conflict");
+    let error = gateway.shared.submit(&params, &owner).await.unwrap_err();
+    assert_eq!(error.data["reason"], "admission_conflict");
+
+    let mut client = Peer { id: "client".into(), events: Arc::default(), local_native: false, provider_admin: false, ..owner.clone() };
+    client.subscribe(&session, &chat.id);
+    let error = gateway.shared.submit_background_rpc(&params, &client).await.unwrap_err();
+    assert_eq!(error.data["reason"], "admission_conflict");
+    client.principal = Some(Principal::scoped(gateway.shared.profile_id.clone(), SessionGrant {
+        actor: "other".into(), sessions: [chat.id.clone()].into(), operations: [SessionOperation::Submit].into(),
+    }));
+    let error = gateway.shared.submit_background_rpc(&params, &client).await.unwrap_err();
+    assert_eq!(error.data["reason"], "admission_conflict");
+
+    // A new producer need not rely on a reserved prefix to protect its key.
+    gateway.shared.submit_background(session.clone(), "run this".into(), "internal".into(), false, None, None).await.unwrap();
+    for input in receipts.iter().skip(1).map(|r| r["input_id"].as_str().unwrap()).chain(["internal"]) {
+        let mut conflict = params.clone();
+        conflict["submission_id"] = json!(input);
+        let error = gateway.shared.submit_background_rpc(&conflict, &owner).await.unwrap_err();
+        assert_eq!(error.data["reason"], "admission_conflict", "{input}");
+    }
+    {
+        let view = lock(&session.view);
+        assert_eq!(view.authority.receipts.len(), receipts.len() + 1);
+        assert_eq!(view.authority.receipts[0].actor, Some(EffectActor::producer("delegated")));
+        assert!(!view.running);
+    }
+    drop(session);
+    gateway.shutdown().await.unwrap();
 }
 #[tokio::test]
 async fn selected_model_admission_is_fenced_and_retryable() {
@@ -521,11 +598,7 @@ fn member_peer(shared: &Shared, identity: &auth::mercury::VerifiedIdentity, live
     peer
 }
 
-/// A Teams-enabled gateway with one empty session and one enrolled member.
-#[cfg(test)]
-async fn teams_gateway(
-    home: &tempfile::TempDir,
-) -> (RunningGateway, Arc<LiveSession>, MemberFixture) {
+fn teams_config(home: &tempfile::TempDir) -> GatewayConfig {
     let mut config = GatewayConfig::new(home.path(), Config {
         base_url: "http://127.0.0.1:1/v1".into(),
         model: "fixture".into(),
@@ -533,11 +606,50 @@ async fn teams_gateway(
         ..Default::default()
     });
     config.teams_plugin = Some(stock_plugins::TEST_TEAMS);
-    let gateway = Gateway::start(config).await.unwrap();
+    config
+}
+
+/// A Teams-enabled gateway with one empty session and one enrolled member.
+async fn teams_gateway(
+    home: &tempfile::TempDir,
+) -> (RunningGateway, Arc<LiveSession>, MemberFixture) {
+    let gateway = Gateway::start(teams_config(home)).await.unwrap();
     let chat = gateway.shared.library.create_session(None, None).unwrap();
     let live = gateway.shared.session(&chat.id).await.unwrap();
     let member = enroll_members(&gateway.shared, &["ada"]).pop().unwrap();
     (gateway, live, member)
+}
+
+#[tokio::test]
+async fn restart_parks_legacy_background_work_without_a_member_grant() {
+    let home = tempfile::tempdir().unwrap();
+    let (gateway, live, member) = teams_gateway(&home).await;
+    let sid = lock(&live.summary).id.clone();
+    let peer = member_peer(&gateway.shared, &member.identity, &live, &sid);
+    let input = format!("teams:{}:old", peer.member.unwrap().member());
+    let receipt = json!({
+        "id":"old", "input_id":input, "text":"old work", "attachments":[],
+        "model":"fixture", "options":GenerationOptions::default(), "sequence":1, "generation":0,
+        "status":"queued", "outcome":null, "result":null, "turn_index":null, "admitted_ns":1,
+        "actor":{"kind":"producer","class":"delegated"}, "unattended":false, "model_route_pinned":false
+    });
+    live.writer.commit(None, &json!({"version":1, "generation":0, "receipts":[receipt]})).unwrap();
+    withdraw_assignment(&gateway.shared, member.assignment);
+    drop(live);
+    gateway.shutdown().await.unwrap();
+
+    let gateway = Gateway::start(teams_config(&home)).await.unwrap();
+    let live = gateway.shared.session(&sid).await.unwrap();
+    let owner = operator_peer(&live, &sid);
+    let params = json!({"session_id":sid,"admission_id":"old"});
+    assert!(gateway.shared.resume_queue(&params, &owner).await.is_err());
+    assert!(gateway.shared.resume_parked(&params, &owner).await.is_err());
+    let durable = live.writer.authority().unwrap();
+    assert_eq!(durable["receipts"][0]["status"], "parked");
+    assert_eq!(durable["receipts"][0]["generation"], 0);
+    assert!(!lock(&live.view).running);
+    drop(live);
+    gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -586,6 +698,8 @@ async fn two_members_background_results_keep_their_own_execution() {
     };
     let queued = follower(second["admission_id"].as_str().unwrap());
     assert_eq!(queued.status, "queued", "the other member waits for its own claim");
+    assert!(claim.head.member_turn.is_some() && queued.member_turn.is_some());
+    assert_eq!(claim.head.actor, Some(ada.effect_actor()));
     let recorded = claim.head.submitter.clone().expect("the claim records the trusted submitter");
     let other = queued.submitter.clone().expect("the queued receipt records its own submitter");
     assert_ne!(recorded.member, other.member, "each receipt keeps the member that submitted it");
