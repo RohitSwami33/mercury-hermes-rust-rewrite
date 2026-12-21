@@ -2330,6 +2330,54 @@ async fn a_create_retry_names_changed_fields_and_keeps_equivalent_retries_idempo
 }
 
 #[tokio::test]
+async fn a_legacy_peer_cannot_admit_an_interrupt() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut native = Client::native(&gateway).await;
+    let sid = native
+        .ok("session.create", json!({"title":"Legacy interrupt"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let head = native
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"legacy-interrupt-head","text":"slow"}))
+        .await;
+    native.event("message.delta").await;
+
+    // A legacy connection is not offered native queueing, and may not stop a turn either.
+    let mut legacy = Client::legacy(&gateway).await;
+    let refused = legacy
+        .call(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"legacy-interrupt","text":"replace it",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(refused["error"]["data"]["reason"], "unsupported_control", "{refused}");
+    let state = native.ok("session.resume", json!({"session_id":sid})).await;
+    assert_eq!(state["running"], true, "the running turn was not stopped: {state}");
+    let pending = state["pending"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "no replacement receipt was created: {state}");
+    assert_eq!(pending[0]["submission_id"], "legacy-interrupt-head", "{state}");
+    assert_eq!(pending[0]["status"], "started", "{state}");
+
+    // The same request from the native protocol is admitted beside the running turn.
+    let admitted = native
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"native-interrupt","text":"replace it",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(admitted["status"], "queued", "{admitted}");
+    legacy.socket.close(None).await.unwrap();
+    native.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn legacy_stream_offsets_busy_and_native_interrupt_are_real_transport_operations() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();

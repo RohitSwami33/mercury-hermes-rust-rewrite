@@ -852,7 +852,7 @@ pub(super) struct Interrupting {
 
 impl Interrupting {
     /// `interrupt_admission_id` as the contract reads it: one named turn, never beside `queued`.
-    pub(super) fn parse(params: &Value, queued: bool) -> Result<Self, RpcError> {
+    pub(super) fn parse(params: &Value, queued: bool, canonical: bool) -> Result<Self, RpcError> {
         let target = optional_string(params, "interrupt_admission_id")?.map(str::to_owned);
         let refused = target.as_deref().is_some_and(|named| {
             queued || named.is_empty() || named.len() > 256 || named.chars().any(char::is_control)
@@ -860,6 +860,12 @@ impl Interrupting {
         if refused {
             return Err(RpcError::invalid(
                 "An interrupting send cannot also be queued, and must name one admission",
+            ));
+        }
+        // Only the native protocol has interrupting admissions; a legacy peer may not stop a turn.
+        if target.is_some() && !canonical {
+            return Err(RpcError::unsupported(
+                "Interrupting a running turn requires the native gateway protocol",
             ));
         }
         Ok(Self { target })

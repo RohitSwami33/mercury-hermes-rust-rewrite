@@ -912,8 +912,8 @@ impl Shared {
         let queue = params["queued"].as_bool().unwrap_or(false);
         // An interrupting send names the running admission it replaces: it is admitted beside
         // that turn and is never one more member of the waiting batch.
-        let interrupt = super::turn_control::Interrupting::parse(params, queue)?;
         let canonical = peer.is_none_or(|peer| peer.canonical);
+        let interrupt = super::turn_control::Interrupting::parse(params, queue, canonical)?;
         if queue && !canonical {
             return Err(RpcError::unsupported(
                 "Queueing requires the native gateway protocol",

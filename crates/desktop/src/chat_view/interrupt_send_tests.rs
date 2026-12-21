@@ -357,18 +357,37 @@ fn a_lost_connection_keeps_every_uncertain_submission() {
                 params: json!({"text":"replace this","interrupt_admission_id":"turn-one"}),
                 origin: Origin::Composer,
             });
+            app.chat.submitting = true;
             let _ = app.gateway_update(remote::Update::Offline("connection lost".into()));
             assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some("interrupt"),
                 "the retry after a reconnect has to keep the interrupted send's identity");
+            assert!(!app.chat.submitting, "an ordinary disconnect clears the in-flight marker so the retry can go out");
 
             app.chat.pending = Some(PendingSubmission {
                 id: "ordinary".into(),
                 params: json!({"text":"ordinary"}),
                 origin: Origin::Composer,
             });
+            app.chat.submitting = true;
             let _ = app.gateway_update(remote::Update::Offline("connection lost".into()));
             assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some("ordinary"),
                 "a queued admission keeps its identity too: replaying it is what avoids a second turn");
+            assert!(!app.chat.submitting, "and the in-flight marker is cleared for it as well");
+
+            // A pause is a gateway restart with a hidden continuation still to come, so the
+            // in-flight state stays as it was.
+            app.chat.pending = Some(PendingSubmission {
+                id: "paused".into(),
+                params: json!({"text":"waiting"}),
+                origin: Origin::Composer,
+            });
+            app.chat.pause.completed(true, Some(1));
+            assert!(app.chat.pause.active(), "the fixture stands in an active pause");
+            app.chat.submitting = true;
+            let _ = app.gateway_update(remote::Update::Offline("restarting".into()));
+            assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some("paused"),
+                "a paused restart keeps the admission it is holding");
+            assert!(app.chat.submitting, "and keeps its in-flight state across the restart");
             conn.close();
             host.shutdown().await.unwrap();
         });
