@@ -1107,7 +1107,13 @@ async fn a_failed_channel_receipt_write_keeps_the_original_reply_claimed() {
     driver.push(dm("first", "one", "approval")).await;
     let card = driver.sent().await;
     let action = prompt_id(&card.attempt).to_owned();
+    let delivery_id = card.attempt.delivery_id.clone();
+    let part = card.attempt.part;
     card.finish(confirmed("card"));
+    // The forced write failure restarts the adapter. Let it record the card first.
+    status(&gateway, |state| {
+        delivery(state, &delivery_id, part).is_some_and(|row| row["part_state"] == "sent")
+    }).await;
     ingress.store.write(|tx| {
         tx.execute_batch("CREATE TRIGGER reject_reuse BEFORE INSERT ON messaging_tool_approvals
             BEGIN SELECT RAISE(ABORT, 'fixture rejected final write'); END;")?;
