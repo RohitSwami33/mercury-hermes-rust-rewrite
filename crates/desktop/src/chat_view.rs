@@ -912,6 +912,9 @@ impl Mercury {
         if self.chat.submitting {
             return Task::none();
         }
+        if self.slash.history_busy == Some(self.run_id) {
+            return Task::none();
+        }
         if !self.chat.ready && !self.chat.pause.active() {
             self.error(tr("Wait for the chat to connect before sending."));
             return Task::none();

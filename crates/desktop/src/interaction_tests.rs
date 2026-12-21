@@ -19,7 +19,7 @@ pub(crate) struct Window {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Window {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (app, boot) = Mercury::new();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut window = Self {
@@ -65,7 +65,7 @@ impl Window {
             )
         });
     }
-    fn send(&mut self, text: &str) {
+    pub(crate) fn send(&mut self, text: &str) {
         self.app.composer = text_editor::Content::with_text(text);
         self.dispatch(Message::Send);
     }
@@ -119,7 +119,7 @@ async fn an_archive_notice_restores_the_native_chat_without_replacing_the_new_dr
 }
 
 #[path = "../../engine/test_support/terminal_host.rs"]
-mod fixture_host;
+pub(crate) mod fixture_host;
 #[cfg(test)]
 #[path = "interaction_tests/archive_restore_tests.rs"]
 mod archive_restore;

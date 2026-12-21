@@ -1059,6 +1059,10 @@ impl Mercury {
         self.send_prompt(prompt, true)
     }
     fn send_prompt(&mut self, prompt: String, from_composer: bool) -> Task<Message> {
+        if self.slash.history_busy == Some(self.run_id) {
+            self.note(tr("Wait for the chat history update to finish."));
+            return Task::none();
+        }
         if let Some(task) = slash::run_with_origin(self, &prompt, from_composer) { return task; }
         let no_files = !from_composer || self.draft_files.files.is_empty();
         if no_files && starter::hold(self, &prompt, from_composer) { return Task::none(); }
