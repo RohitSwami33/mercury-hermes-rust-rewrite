@@ -62,34 +62,37 @@ class AIAgent:
         self._has_tool_policy = enabled_toolsets is not None or disabled_toolsets is not None
 
     def _resolve_permitted_tools(self) -> set[str]:
-        """Validate and resolve tool/toolset restrictions against the gateway catalog."""
-        if self._permitted_tools is not None:
+        """Revalidate and resolve tool/toolset restrictions against the gateway catalog."""
+        if not self._has_tool_policy:
+            self._permitted_tools = set()
+            self._denied_tools = set()
             return self._permitted_tools
 
-        if self._has_tool_policy:
-            try:
-                capabilities = self.client.get_capabilities()
-            except Exception as exc:
-                raise ValueError(
-                    "Cannot verify that this gateway enforces tool restrictions; refusing to start a run"
-                ) from exc
-            enforceable = isinstance(capabilities, dict) and (
-                capabilities.get("tool_policy_enforceable") is True
-                or capabilities.get("approval_mode") == "manual"
+        # Never reuse a prior turn's decision: approval mode or catalog membership may have changed.
+        self._permitted_tools = None
+        self._denied_tools = set()
+
+        try:
+            capabilities = self.client.get_capabilities()
+        except Exception as exc:
+            raise ValueError(
+                "Cannot verify that this gateway enforces tool restrictions; refusing to start a run"
+            ) from exc
+        enforceable = isinstance(capabilities, dict) and (
+            capabilities.get("tool_policy_enforceable") is True
+            or capabilities.get("approval_mode") == "manual"
+        )
+        if not enforceable:
+            mode = capabilities.get("approval_mode") if isinstance(capabilities, dict) else None
+            raise ValueError(
+                "Tool restrictions require a gateway profile in manual approval mode; "
+                f"this gateway reports approval_mode={mode!r} and cannot enforce per-run restrictions"
             )
-            if not enforceable:
-                mode = capabilities.get("approval_mode") if isinstance(capabilities, dict) else None
-                raise ValueError(
-                    "Tool restrictions require a gateway profile in manual approval mode; "
-                    f"this gateway reports approval_mode={mode!r} and cannot enforce per-run restrictions"
-                )
 
         try:
             rows = self.client.get_toolsets()
         except Exception as exc:
-            if self._has_tool_policy:
-                raise ValueError("Cannot verify tool restrictions because the gateway toolsets could not be loaded") from exc
-            rows = []
+            raise ValueError("Cannot verify tool restrictions because the gateway toolsets could not be loaded") from exc
 
         groups: dict[str, dict[str, Any]] = {}
         all_tools: set[str] = set()

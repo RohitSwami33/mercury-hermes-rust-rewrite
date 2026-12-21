@@ -123,7 +123,7 @@ print(response)
 ```
 
 > The public run API uses the target profile's configured model. Passing a non-empty `model` override to `AIAgent` or `BatchRunner` is rejected; trajectory metadata records the model actually reported by the gateway.
-> Tool restrictions (`enabled_toolsets` / `disabled_toolsets`) require the target profile to be in `manual` approval mode so every tool call reaches the approval boundary; `AIAgent` rejects policies before starting a run when the gateway reports they cannot be enforced.
+> Tool restrictions (`enabled_toolsets` / `disabled_toolsets`) require the target profile to be in `manual` approval mode so every tool call reaches the approval boundary; `AIAgent` revalidates approval mode and toolset catalog membership before every restricted turn and rejects policies when the gateway reports they cannot be enforced.
 
 ---
 

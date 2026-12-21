@@ -286,6 +286,67 @@ class TestAIAgent(unittest.TestCase):
         agent.client.run_conversation.assert_not_called()
 
 
+    def test_restricted_agent_revalidates_approval_mode_on_every_turn(self):
+        manual_caps = {"approval_mode": "manual", "tool_policy_enforceable": True}
+        smart_caps = {"approval_mode": "smart", "tool_policy_enforceable": False}
+        agent = AIAgent(disabled_toolsets=["file"], auto_approve=True)
+        agent.client.get_capabilities = MagicMock(side_effect=[manual_caps, smart_caps])
+        agent.client.get_toolsets = MagicMock(return_value=self._make_real_toolsets())
+        agent.client.create_session = MagicMock(return_value={"id": "s-1"})
+        agent.client.run_conversation = MagicMock(return_value={
+            "final_response": "done",
+            "session_id": "s-1",
+            "run_id": "r-1",
+            "status": "completed",
+            "events": [],
+        })
+
+        agent.run_conversation("first turn")
+        self.assertEqual(agent.client.run_conversation.call_count, 1)
+        with self.assertRaises(ValueError) as cm:
+            agent.run_conversation("second turn")
+        self.assertIn("manual", str(cm.exception).lower())
+        self.assertEqual(agent.client.get_capabilities.call_count, 2)
+        self.assertEqual(agent.client.run_conversation.call_count, 1)
+        self.assertEqual(agent.client.create_session.call_count, 1)
+
+    def test_restricted_agent_refreshes_catalog_membership_between_turns(self):
+        manual_caps = {"approval_mode": "manual", "tool_policy_enforceable": True}
+        first_catalog = [{
+            "name": "file",
+            "enabled": True,
+            "tools": ["read_file"],
+        }]
+        second_catalog = [{
+            "name": "file",
+            "enabled": True,
+            "tools": ["read_file", "write_file"],
+        }]
+        agent = AIAgent(enabled_toolsets=["file"], auto_approve=True)
+        agent.client.get_capabilities = MagicMock(return_value=manual_caps)
+        agent.client.get_toolsets = MagicMock(side_effect=[first_catalog, second_catalog])
+        agent.client.create_session = MagicMock(return_value={"id": "s-1"})
+        choices = []
+
+        def fake_run_conversation(prompt, session_id=None, auto_approve=False, on_approval=None, **kwargs):
+            tool_name = "read_file" if prompt == "first turn" else "write_file"
+            choices.append(on_approval("p-1", 1, ["once", "deny"], tool_name))
+            return {
+                "final_response": "done",
+                "session_id": "s-1",
+                "run_id": "r-1",
+                "status": "completed",
+                "events": [],
+            }
+
+        agent.client.run_conversation = MagicMock(side_effect=fake_run_conversation)
+        agent.run_conversation("first turn")
+        agent.run_conversation("second turn")
+        self.assertEqual(choices, ["once", "once"])
+        self.assertEqual(agent.client.get_capabilities.call_count, 2)
+        self.assertEqual(agent.client.get_toolsets.call_count, 2)
+
+
 
 if __name__ == "__main__":
     unittest.main()
