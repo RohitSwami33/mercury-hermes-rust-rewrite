@@ -1135,14 +1135,33 @@ impl Settings {
     }
     fn read_for_open(dir: &Path, id: &str) -> Result<Self> {
         let mut settings = Self::read(dir)?;
+        settings.relocate_workspace(dir, id);
+        Ok(settings)
+    }
+    fn relocate_workspace(&mut self, dir: &Path, id: &str) -> Option<PathBuf> {
         // A chat's own workspace moves with its profile folder (a profile rename moves the whole
         // folder), so a saved absolute path to it is rebased onto where the chat is now.
-        if settings.cwd.as_ref().is_some_and(|cwd| {
-            cwd.is_absolute() && !cwd.exists() && cwd.ends_with(Path::new("sessions").join(id).join("workspace"))
-        }) {
-            settings.cwd = Some(dir.join("workspace"));
+        let cwd = self.cwd.as_ref().or_else(|| self.shell_policy.as_ref().map(|policy| &policy.cwd))?;
+        if self.source == "scheduled" || !cwd.is_absolute() || cwd.exists()
+            || !cwd.ends_with(Path::new("sessions").join(id).join("workspace"))
+        {
+            return None;
         }
-        Ok(settings)
+        let destination = dir.join("workspace");
+        // A pinned path needs evidence that the chat directory itself moved.
+        if self.cwd_explicit && (!destination.is_dir() || cwd.parent().is_some_and(Path::exists)) {
+            return None;
+        }
+        if cwd == &destination {
+            return None;
+        }
+        // The shell policy is evidence for old receipts only. Preserve a default
+        // cwd so the engine creates the chat directory on first open.
+        let previous = cwd.clone();
+        if self.cwd.is_some() {
+            self.cwd = Some(destination);
+        }
+        Some(previous)
     }
 
     /// Use the same precedence before and after acquiring the session writer.
@@ -1347,10 +1366,15 @@ impl View {
     }
 
     fn queued_claim_failure(&self) -> Option<&Value> {
+        self.failed_queue_head()?;
+        self.queued_claim_failure.as_ref()
+    }
+
+    fn failed_queue_head(&self) -> Option<&Receipt> {
         let failure = self.queued_claim_failure.as_ref()?;
         let head = self.authority.receipts.iter().find(|receipt| receipt.status != "terminal")?;
         (!self.running && self.authority.route.is_native() && self.authority.route.matches_receipt(head)
-            && head.status == "queued" && failure["admission_id"] == head.id.as_str()).then_some(failure)
+            && head.status == "queued" && failure["admission_id"] == head.id.as_str()).then_some(head)
     }
 
     fn clear_claim_failure_for(&mut self, admission: &str) {
@@ -1705,7 +1729,8 @@ impl Shared {
             }
             RpcError::internal(error)
         })?;
-        let mut settings = Settings::read_for_open(&dir, id).map_err(RpcError::internal)?;
+        let mut settings = Settings::read(&dir).map_err(RpcError::internal)?;
+        let relocated_from = settings.relocate_workspace(&dir, id);
         let changed = || provider_catalog::changed_provider(settings.model.clone().unwrap_or_default());
         let mut config = match &settings.model_endpoint {
             Some(selection) => selection.load(self.library.root(), &self.provider())
@@ -1782,7 +1807,7 @@ impl Shared {
         }
         let history = engine.history().clone();
         let writer = engine.writer();
-        let authority = Authority::recover(&writer, &dir, &settings, history.turns.len(), self.hosted_rooms).map_err(RpcError::internal)?;
+        let authority = Authority::recover(&writer, &dir, &settings, relocated_from.as_deref(), history.turns.len(), self.hosted_rooms).map_err(RpcError::internal)?;
         let process_epoch = authority.source_rewinds.iter().rev().find_map(|rewind| rewind.process_epoch()).unwrap_or(0);
         engine.set_process_rewind_epoch(process_epoch);
         let generation = authority.generation.max(history.turns.len() as u64).max(settings.execution_generation);
@@ -3484,7 +3509,7 @@ impl Shared {
                 drop(view);
                 self.scheduler_notify.notify_one();
                 self.emit(&session,"session.info",self.info(&session));
-                if let Err(error) = self.start_next(session.clone()) {
+                if let Err(error) = self.start_next_for(session.clone(), Some(peer)) {
                     self.emit(&session,"error",json!({"message":error.to_string()}));
                 }
                 return Ok(result);
@@ -4418,20 +4443,7 @@ impl Shared {
             let questions: Vec<_> = std::mem::take(&mut view.clarifications).into_keys().collect();
             self.messaging.close_requests(&id, &questions);
             view.corrections = None;
-            // The turn's tool approvals end with it. A draft review outlives it until answered or expired.
-            let (reviews, approvals): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut view.approvals)
-                .into_iter()
-                .partition(|(_, approval)| matches!(approval.action, ApprovalAction::Identity { .. }));
-            view.approvals = reviews;
-            for approval in approvals.values() {
-                approval.timeout.cancel();
-                approval.decline();
-            }
-            let cancelled: Vec<_> = approvals.into_keys().collect();
-            if !cancelled.is_empty() {
-                self.emit_locked(&session, &id, &mut view, "approval.cancelled",
-                    json!({"session_id":id,"stored_session_id":id,"reason":payload["status"],"cancelled_count":cancelled.len(),"request_ids":cancelled}));
-            }
+            self.end_tool_approvals(&session, &id, &mut view, &payload["status"]);
             self.skill_curator.note_activity();
             view.running = false;
             view.cancel = None;
@@ -4632,7 +4644,7 @@ impl Shared {
                 self.settle_snapshot(session, stream, history.turns.last());
                 lock(&session.view).history = history;
             }
-            Event::Approval { call, answer } => {
+            Event::Approval { call, answer, expires_ms } => {
                 if stream.unattended { let _ = answer.try_send(false); return; }
                 let tool = messaging::tool_key(&call.name, &call.arguments).ok();
                 if let (Some(context), Some(tool)) = (&stream.approval_context, &tool)
@@ -4649,7 +4661,8 @@ impl Shared {
                     let _ = answer.try_send(allowed);
                     return;
                 }
-                let expires_ms = chrono::Utc::now().timestamp_millis() + 300_000;
+                let remaining = (expires_ms - chrono::Utc::now().timestamp_millis()).max(0) as u64;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
                 let id = new_id();
                 let timeout = CancellationToken::new();
                 let mut command = format!("{}({})", call.name, call.arguments);
@@ -4662,7 +4675,7 @@ impl Shared {
                     let mut view = lock(&session.view);
                     let payload = json!({"kind":"approval","prompt_id":id,"request_id":id,"execution_generation":view.generation,
                         "choices":["once","deny"],"allow_session":false,"allow_permanent":false,"tool_name":call.name,"tool_id":call.id,
-                        "command":command,"description":"Approve this Rust tool call once?","timeout_s":300});
+                        "command":command,"description":"Approve this Rust tool call once?","timeout_s":remaining.div_ceil(1000)});
                     view.approvals.insert(
                         id.clone(),
                         Approval {
@@ -4685,23 +4698,14 @@ impl Shared {
                     tokio::select! {
                         _=timeout.cancelled()=>return,
                         _=cancel.cancelled()=>return,
-                        _=tokio::time::sleep(Duration::from_secs(300))=>{},
+                        _=tokio::time::sleep_until(deadline)=>{},
                     }
-                    let mut view = lock(&session.view);
-                    if let Some(approval) = view.approvals.remove(&id) {
-                        approval.decline();
-                        shared.emit_locked(
-                            &session,
-                            &session_id,
-                            &mut view,
-                            "approval.settled",
-                            json!({"prompt_id":id,"request_id":id,"status":"expired"}),
-                        );
-                    }
+                    shared.expire_tool_approval(&session, &session_id, &mut lock(&session.view), &id);
                 });
             }
         }
     }
+
 }
 
 enum HostedTurnUncertainty {

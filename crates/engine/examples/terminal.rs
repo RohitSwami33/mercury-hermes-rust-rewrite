@@ -17,7 +17,7 @@ async fn main() -> Result<()> {
         match event {
             Event::Text(text) => { print!("{text}"); io::stdout().flush()?; }
             Event::Warning(message) => eprintln!("{message}"),
-            Event::Approval { call, answer } => {
+            Event::Approval { call, answer, .. } => {
                 eprintln!("\nAllow {} {}? [y/N]", call.name, call.arguments);
                 let mut line = String::new();
                 io::stdin().read_line(&mut line)?;

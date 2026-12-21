@@ -355,7 +355,7 @@ async fn native_write_rechecks_profile_before_running() {
         &cancel,
     );
     let revoke = async {
-        let Event::Approval { call, answer } = receiver.recv().await.unwrap() else {
+        let Event::Approval { call, answer, .. } = receiver.recv().await.unwrap() else {
             panic!("expected a Warlock approval");
         };
         assert_eq!(
