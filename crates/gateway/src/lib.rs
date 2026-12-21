@@ -1386,7 +1386,7 @@ impl View {
 
     fn failed_queue_head(&self) -> Option<&Receipt> {
         let failure = self.queued_claim_failure.as_ref()?;
-        let head = self.authority.receipts.iter().find(|receipt| receipt.status != "terminal")?;
+        let head = self.authority.next_receipt()?;
         (!self.running && self.authority.route.is_native() && self.authority.route.matches_receipt(head)
             && head.status == "queued" && failure["admission_id"] == head.id.as_str()).then_some(head)
     }

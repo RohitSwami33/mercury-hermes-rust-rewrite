@@ -114,11 +114,7 @@ fn needs_recovery(directory: &Path, hosted_rooms: bool) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let Some(head) = authority
-        .receipts
-        .iter()
-        .find(|receipt| receipt.status != "terminal")
-    else {
+    let Some(head) = authority.next_receipt() else {
         return Ok(false);
     };
     if authority
@@ -225,7 +221,7 @@ impl Shared {
             (submission_id.clone(), None)
         };
         let receipt = self
-            .admit(session, text, Vec::new(), Some(input_id), true, AdmissionOrigin::Background {
+            .admit(session, text, Vec::new(), Some(input_id), true, &Default::default(), AdmissionOrigin::Background {
                 unattended: false, scheduled_route: None, submitter, client: Some(peer),
             }, None)
             .await?;
@@ -243,7 +239,7 @@ impl Shared {
             return Err(RpcError::invalid("Invalid background submission"));
         }
         let origin = AdmissionOrigin::Background { unattended, scheduled_route, submitter, client: None };
-        self.admit(session, text, Vec::new(), Some(submission_id), true, origin, None).await
+        self.admit(session, text, Vec::new(), Some(submission_id), true, &Default::default(), origin, None).await
     }
 
     /// Whether a submission's trusted submitter still holds this conversation.

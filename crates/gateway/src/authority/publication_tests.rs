@@ -72,6 +72,63 @@ fn legacy_receipt_retry_identity_survives_edits() {
 }
 
 #[tokio::test]
+async fn a_priority_replacement_keeps_its_controller_at_claim_and_interrupt() {
+    let home = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(home.path(), Config {
+        base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default()
+    })).await.unwrap();
+    let shared = &gateway.shared;
+    let sid = shared.library.create_session(None, None).unwrap().id;
+    let live = shared.session(&sid).await.unwrap();
+    let owner = operator_peer(&live, &sid);
+    let other = Peer {
+        id: new_id(), events: Arc::default(), local_native: false, provider_admin: false,
+        principal: Some(Principal::scoped(shared.profile_id.clone(), SessionGrant {
+            actor: "other".into(), sessions: [sid.clone()].into(),
+            operations: [SessionOperation::Submit, SessionOperation::Control].into(),
+        })), ..owner.clone()
+    };
+    other.subscribe(&live, &sid);
+    lock(&live.view).running = true;
+    shared.submit(&json!({"session_id":sid,"text":"earlier","queued":true}), &other).await.unwrap();
+    let replacement = json!({
+        "session_id":sid,"text":"replace","submission_id":"replacement","interrupt_admission_id":"already-finished"
+    });
+    let priority = shared.submit(&replacement, &owner).await.unwrap();
+    let id = priority["admission_id"].as_str().unwrap();
+    let workspace = {
+        let mut view = lock(&live.view);
+        view.running = false;
+        view.authority.receipts[1].workspace.replace("different".into())
+    };
+    assert!(shared.claim_pending_locked(&live, None, QueueClaimSource::Worker).unwrap().is_none());
+    assert_eq!(lock(&live.view).queued_claim_failure().unwrap()["admission_id"], id);
+    let retry = json!({"session_id":sid});
+    let denied = shared.resume_queue(&retry, &other).await.unwrap_err();
+    assert_eq!(denied.data["reason"], "permission_denied");
+    assert_eq!(shared.resume_queue(&retry, &owner).await.unwrap_err().data["reason"], "stale_workspace");
+
+    lock(&live.view).authority.receipts[1].workspace = workspace;
+    // Replaying an accepted replacement returns the original receipt without retrying it.
+    assert_eq!(shared.submit(&replacement, &owner).await.unwrap()["admission_id"], id);
+    // Restoring the workspace does not authorize an automatic retry.
+    for source in [QueueClaimSource::Worker, QueueClaimSource::NativeWake(None), QueueClaimSource::NativeWake(Some(&other))] {
+        assert!(shared.claim_pending_locked(&live, None, source).unwrap().is_none());
+    }
+    assert_eq!(lock(&live.view).queued_claim_failure().unwrap()["admission_id"], id);
+    let claim = shared.claim_pending_locked(&live, None, QueueClaimSource::NativeWake(Some(&owner))).unwrap().unwrap();
+    assert_eq!(claim.head.id, id);
+    assert_eq!(claim.members.len(), 1);
+    let denied = shared.submit(&json!({
+        "session_id":sid,"text":"other replacement","interrupt_admission_id":id
+    }), &other).await.unwrap_err();
+    assert_eq!(denied.data["reason"], "permission_denied");
+    assert_eq!(lock(&live.view).authority.receipts.len(), 2);
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn legacy_background_retry_after_restart_is_local_owner_only() {
     let dir = tempfile::tempdir().unwrap();
     let config = || Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
@@ -873,6 +930,87 @@ async fn two_members_background_results_keep_their_own_execution() {
     );
     drop(live);
     gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupting_send_requires_both_submit_and_control() {
+    use SessionOperation::{Control, Submit};
+    let home = tempfile::tempdir().unwrap();
+    let (gateway, live, _) = teams_gateway(&home).await;
+    let shared = &gateway.shared;
+    let sid = lock(&live.summary).id.clone();
+    let mut peer = operator_peer(&live, &sid);
+    peer.local_native = false;
+    peer.provider_admin = false;
+    let grant = |operations| Some(Principal::scoped(shared.profile_id.clone(), SessionGrant {
+        actor: "worker".into(), sessions: [sid.clone()].into(), operations,
+    }));
+    peer.principal = grant([Submit].into());
+    let (replace, cancel) = active_turn_for_replacement(shared, &live, &peer, &sid).await;
+    for operations in [[Submit].into(), [Control].into()] {
+        peer.principal = grant(operations);
+        let denied = shared.dispatch("prompt.submit", &replace, &peer).await.unwrap_err();
+        assert_eq!(denied.data["reason"], "permission_denied");
+        assert!(!cancel.is_cancelled());
+        assert_eq!(lock(&live.view).authority.receipts.len(), 1);
+    }
+    peer.principal = grant([Submit, Control].into());
+    let admitted = shared.dispatch("prompt.submit", &replace, &peer).await.unwrap();
+    assert_eq!(admitted["status"], "queued");
+    assert!(cancel.is_cancelled());
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupting_send_requires_the_teams_interrupt_action_on_the_session() {
+    use reliquary_governance::{Permission, PolicyChange, PolicyMutation, RequestId, RoleDefinition};
+    let home = tempfile::tempdir().unwrap();
+    let (gateway, live, member) = teams_gateway(&home).await;
+    let shared = &gateway.shared;
+    let sid = lock(&live.summary).id.clone();
+    let peer = member_peer(shared, &member.identity, &live, &sid);
+    let (replace, cancel) = active_turn_for_replacement(shared, &live, &peer, &sid).await;
+    let denied = shared.dispatch("prompt.submit", &replace, &peer).await.unwrap_err();
+    assert_eq!(denied.data["reason"], "permission_denied");
+    assert!(!cancel.is_cancelled());
+    assert_eq!(lock(&live.view).authority.receipts.len(), 1);
+
+    let catalog = shared.auth.teams.catalog().unwrap();
+    let recovery = catalog.trusted_recovery_actor().unwrap();
+    catalog.apply(&recovery, &PolicyMutation {
+        request_id: RequestId::new(),
+        expected_revision: catalog.revision().unwrap(),
+        changes: vec![PolicyChange::EditRole {
+            role: member.assignment.role,
+            definition: RoleDefinition {
+                name: "participant".into(), tier: 0,
+                permissions: [Permission::Access, teams::permission("interrupt_turn").unwrap()].into(),
+                scopes: [member.assignment.scope].into(),
+            },
+        }],
+    }).unwrap();
+    let peer = member_peer(shared, &member.identity, &live, &sid);
+    let admitted = shared.dispatch("prompt.submit", &replace, &peer).await.unwrap();
+    assert_eq!(admitted["status"], "queued");
+    assert!(cancel.is_cancelled());
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+// Claim an ordinary submission without starting a model worker.
+async fn active_turn_for_replacement(
+    shared: &Arc<Shared>, live: &Arc<LiveSession>, peer: &Peer, sid: &str,
+) -> (Value, CancellationToken) {
+    lock(&live.view).running = true;
+    let first = shared.dispatch("prompt.submit", &json!({
+        "session_id":sid, "text":"ordinary", "queued":true
+    }), peer).await.unwrap();
+    assert_eq!(first["status"], "queued");
+    lock(&live.view).running = false;
+    let claim = shared.claim_pending_locked(live, None, QueueClaimSource::Worker).unwrap().unwrap();
+    let cancel = lock(&live.view).cancel.clone().unwrap();
+    (json!({"session_id":sid, "text":"replacement", "interrupt_admission_id":claim.head.id}), cancel)
 }
 
 #[tokio::test]

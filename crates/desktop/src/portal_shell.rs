@@ -1123,11 +1123,25 @@ impl Mercury {
         let send_label = if show_stop { tr("Stop") } else if self.running { tr("Queue") } else { tr("Send") };
         let send = button(row![text(send_label).size(13).color(send_ink), icon(if show_stop { "primitive-square" } else { "newline" }, 13, send_ink)].spacing(6).align_y(Alignment::Center))
             .padding([3, 6]).style(quiet_button)
-            .on_press_maybe(if show_stop { Some(Message::Stop) } else if has_payload { Some(if self.running { Message::QueueCurrent } else { Message::Send }) } else { None });
-        let foot = row![
+            .on_press_maybe(if show_stop { Some(Message::Stop) } else if has_payload { Some(if self.running { Message::Submit(chat_view::Delivery::Queue) } else { Message::Send }) } else { None });
+        // An explicit interrupt: this message and its files run ahead of the waiting queue,
+        // and the reply above keeps streaming until the gateway has stored it.
+        let send_now = tooltip(
+            button(row![text(crate::tr_format!("Send now", "立即发送", "立即傳送")).size(13).color(p.foreground), icon("newline", 13, muted)].spacing(6).align_y(Alignment::Center))
+                .padding([3, 6]).style(quiet_button).on_press(Message::Submit(chat_view::Delivery::Interrupt)),
+            text(crate::tr_format!("Send now · {}: the reply stops once this send is stored",
+                "立即发送 · {}：发送保存后结束当前回复", "立即傳送 · {}：傳送儲存後結束目前回覆",
+                shortcuts::format_combo("alt+enter"))).size(11),
+            tooltip::Position::Top,
+        );
+        let mut foot = row![
             button(icon("add", 16, muted)).padding(4).style(quiet_button).on_press(Message::ToggleAttach),
-            microphone, Space::new().width(Fill), send,
-        ].spacing(8).align_y(Alignment::Center);
+            microphone, Space::new().width(Fill),
+        ];
+        if self.can_interrupt() && has_payload {
+            foot = foot.push(send_now);
+        }
+        let foot = foot.push(send).spacing(8).align_y(Alignment::Center);
         let card = container(column![top, editor, foot].spacing(8)).padding(Padding { top: 12.0, right: 14.0, bottom: 10.0, left: 14.0 }).width(Fill)
             .style(move |_| container::Style { background: Some(roles::composer(dark).into()), border: Border { color: roles::ink(dark, 0.06), width: 1.0, radius: 4.0.into() }, ..Default::default() });
         let edge = container(Space::new().height(2).width(Fill)).width(Fill).style(|_| container::Style {

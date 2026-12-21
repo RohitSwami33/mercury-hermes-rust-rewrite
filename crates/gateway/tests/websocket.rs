@@ -2395,6 +2395,54 @@ async fn a_create_retry_names_changed_fields_and_keeps_equivalent_retries_idempo
 }
 
 #[tokio::test]
+async fn a_legacy_peer_cannot_admit_an_interrupt() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut native = Client::native(&gateway).await;
+    let sid = native
+        .ok("session.create", json!({"title":"Legacy interrupt"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let head = native
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"legacy-interrupt-head","text":"slow"}))
+        .await;
+    native.event("message.delta").await;
+
+    // A legacy connection is not offered native queueing, and may not stop a turn either.
+    let mut legacy = Client::legacy(&gateway).await;
+    let refused = legacy
+        .call(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"legacy-interrupt","text":"replace it",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(refused["error"]["data"]["reason"], "unsupported_control", "{refused}");
+    let state = native.ok("session.resume", json!({"session_id":sid})).await;
+    assert_eq!(state["running"], true, "the running turn was not stopped: {state}");
+    let pending = state["pending"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "no replacement receipt was created: {state}");
+    assert_eq!(pending[0]["submission_id"], "legacy-interrupt-head", "{state}");
+    assert_eq!(pending[0]["status"], "started", "{state}");
+
+    // The same request from the native protocol is admitted beside the running turn.
+    let admitted = native
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"native-interrupt","text":"replace it",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(admitted["status"], "queued", "{admitted}");
+    legacy.socket.close(None).await.unwrap();
+    native.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn legacy_stream_offsets_busy_and_native_interrupt_are_real_transport_operations() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
@@ -3397,6 +3445,420 @@ async fn prompt_steer_queued_transfers_queued_text_into_running_turn() {
     assert_eq!(turns.len(), 1, "the steered admission never runs as its own turn");
     assert_eq!(turns[0]["prompt"], "slow");
     assert!(finished["pending"].as_array().unwrap().is_empty());
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_interrupting_send_runs_before_existing_queued_work_and_alone() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Interrupting send"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = json!({"session_id":sid});
+
+    let head = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"interrupt-head","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    let first = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"interrupt-one","text":"first waiting","queued":true}))
+        .await;
+    let second = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"interrupt-two","text":"second waiting","queued":true}))
+        .await;
+    assert_eq!(first["status"], "queued");
+    assert_eq!(second["status"], "queued");
+
+    // An interrupting send is a replacement, not one more member of the batch: it cannot be
+    // queued and it must name the turn it replaces.
+    let both = client
+        .call(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"interrupt-both","text":"both",
+                "queued":true,"interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(both["error"]["data"]["reason"], "invalid_params", "{both}");
+    let nameless = client
+        .call(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"interrupt-nameless","text":"nameless",
+                "interrupt_admission_id":""}),
+        )
+        .await;
+    assert_eq!(nameless["error"]["data"]["reason"], "invalid_params", "{nameless}");
+
+    // The replacement carries its own files.
+    let attached = client
+        .ok("file.attach", json!({"session_id":sid,"name":"layout.txt","data_url":"data:text/plain;base64,aGVsbG8="}))
+        .await;
+    let correction = json!({"session_id":sid,"submission_id":"interrupt-correction",
+        "text":"use this layout","attachments":[attached["attachment"]],
+        "interrupt_admission_id":head["admission_id"]});
+    let admitted = client.ok("prompt.submit", correction.clone()).await;
+    assert_eq!(admitted["status"], "queued");
+    // A message admitted after the replacement never rides its execution: the replacement
+    // runs alone, on the slot the interrupted turn left.
+    let later = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"interrupt-later","text":"after the correction","queued":true}))
+        .await;
+    assert_eq!(later["status"], "queued");
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            client.event("message.complete").await["payload"]["status"],
+            "complete"
+        );
+    }
+
+    // The replacement ran ahead of both messages that were already waiting; those then kept
+    // the order they were admitted in, and the later message ran on its own afterwards.
+    let settled = client.ok("session.resume", session.clone()).await;
+    let turns = settled["native_history"]["turns"].as_array().unwrap();
+    let prompts: Vec<&str> = turns.iter().map(|turn| turn["prompt"].as_str().unwrap()).collect();
+    assert_eq!(prompts.len(), 4, "{prompts:?}");
+    assert_eq!(prompts[0], "slow");
+    assert_eq!(prompts[1], "use this layout");
+    assert_eq!(prompts[2], "first waiting\n\nsecond waiting");
+    assert_eq!(prompts[3], "after the correction");
+
+    // Retrying the interruption replays its admission: no second turn and no second stop.
+    let replayed = client.ok("prompt.submit", correction).await;
+    assert_eq!(replayed["admission_id"], admitted["admission_id"]);
+    assert_eq!(replayed["status"], "terminal");
+    let after = client.ok("session.resume", session).await;
+    assert_eq!(after["native_history"]["turns"].as_array().unwrap().len(), 4);
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn replaying_a_queued_submission_as_an_interrupt_is_refused() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Replay delivery"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let head = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"delivery-head","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    let queued = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"delivery-queued","text":"behind","queued":true}))
+        .await;
+    assert_eq!(queued["status"], "queued");
+
+    // The same identity coming back as a replacement is a different delivery, not a replay.
+    let refused = client
+        .call(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"delivery-queued","text":"behind",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["reason"],
+        "admission_conflict",
+        "{refused}"
+    );
+
+    // While the stored delivery is still honoured on its own identity.
+    let replayed = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"delivery-queued","text":"behind","queued":true}))
+        .await;
+    assert_eq!(replayed["admission_id"], queued["admission_id"]);
+    assert_eq!(replayed["status"], "queued");
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_interrupting_send_waits_behind_prompts_the_user_parked() {
+    let provider = Provider::start_observing_requests().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Parked interrupt"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let head = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"parked-head","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    let waiting = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"parked-waiting","text":"waiting","queued":true}))
+        .await;
+    assert_eq!(waiting["status"], "queued");
+    // Stopping the turn parks what was waiting; a new send does not jump over it.
+    client
+        .ok(
+            "session.interrupt",
+            json!({"session_id":sid,"execution_generation":head["execution_generation"]}),
+        )
+        .await;
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+    let replacement = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"parked-replacement","text":"replace that",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(replacement["status"], "queued");
+    let settled = client.ok("session.resume", json!({"session_id":sid})).await;
+    let pending: Vec<(&str, &str)> = settled["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["admission_id"].as_str().unwrap(), row["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        pending,
+        vec![
+            (waiting["admission_id"].as_str().unwrap(), "parked"),
+            (replacement["admission_id"].as_str().unwrap(), "queued")
+        ]
+    );
+
+    // Resuming the queue restores admission order: the prompt that was parked runs first and
+    // completes on its own, before the replacement that was admitted while it was parked.
+    client.ok("prompt.resume_queue", json!({"session_id":sid})).await;
+    let first_done = client.event_with_timeout("message.complete", 20).await;
+    assert_eq!(first_done["payload"]["status"], "complete", "{first_done}");
+    let second_done = client.event_with_timeout("message.complete", 20).await;
+    assert_eq!(second_done["payload"]["status"], "complete", "{second_done}");
+    let prompts: Vec<String> = {
+        let requests = provider.observed_requests.as_ref().unwrap().lock().unwrap();
+        requests
+            .iter()
+            .filter_map(|request| {
+                request["messages"]
+                    .as_array()?
+                    .iter()
+                    .filter(|message| message["role"] == "user")
+                    .filter_map(|message| message["content"].as_str())
+                    .last()
+                    .map(str::to_owned)
+            })
+            .collect()
+    };
+    assert_eq!(prompts.len(), 3, "each prompt is its own turn: {prompts:?}");
+    assert!(prompts[1].contains("waiting"), "the parked prompt runs first: {prompts:?}");
+    assert!(prompts[2].contains("replace that"), "the replacement runs after it: {prompts:?}");
+    let requests_before = provider.observed_requests.as_ref().unwrap().lock().unwrap().len();
+
+    // Resuming the queue took the replacement's claimed slot, not its identity: replaying that
+    // submission with the interrupt it named returns the stored receipt instead of a conflict,
+    // and starts nothing new.
+    let replayed = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"parked-replacement","text":"replace that",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(replayed["admission_id"], replacement["admission_id"], "{replayed}");
+    assert_eq!(replayed["status"], "terminal", "{replayed}");
+    assert_eq!(
+        provider.observed_requests.as_ref().unwrap().lock().unwrap().len(),
+        requests_before,
+        "the replay starts no new turn"
+    );
+    let settled = client.ok("session.resume", json!({"session_id":sid})).await;
+    assert!(settled["pending"].as_array().unwrap().is_empty(), "nothing is left pending: {settled}");
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_replayed_interruption_never_stops_the_replacement_it_named() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Replayed interrupt"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = json!({"session_id":sid});
+
+    let first = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"replay-first","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    let replacement = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"replay-second","text":"slow",
+                "interrupt_admission_id":first["admission_id"]}),
+        )
+        .await;
+    assert_eq!(replacement["status"], "queued");
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+
+    // The replacement owns the session now.
+    client.event("message.delta").await;
+    let running = client
+        .ok("prompt.receipt", json!({"session_id":sid,"admission_id":replacement["admission_id"]}))
+        .await;
+    assert_eq!(running["status"], "started");
+
+    // A lost acknowledgement retried with the now-current admission as the target: the replay
+    // answers with the receipt it already knew and stops nothing.
+    let replay = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"replay-second","text":"slow",
+                "interrupt_admission_id":replacement["admission_id"]}),
+        )
+        .await;
+    assert_eq!(replay["admission_id"], replacement["admission_id"]);
+    assert_eq!(replay["status"], "started");
+    let still = client
+        .ok("prompt.receipt", json!({"session_id":sid,"admission_id":replacement["admission_id"]}))
+        .await;
+    assert_eq!(still["status"], "started", "the replay interrupted its own replacement");
+    assert_eq!(still["execution_generation"], running["execution_generation"]);
+    let pending = client.ok("session.resume", session).await;
+    assert_eq!(pending["pending"].as_array().unwrap().len(), 1, "no second replacement was admitted");
+
+    client
+        .ok("prompt.cancel", json!({"session_id":sid,"admission_id":replacement["admission_id"]}))
+        .await;
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_attachment_only_interrupt_still_replaces_the_running_turn() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Attachment interrupt"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = json!({"session_id":sid});
+
+    let head = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"layout-head","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    let attached = client
+        .ok("file.attach", json!({"session_id":sid,"name":"layout.txt","data_url":"data:text/plain;base64,aGVsbG8="}))
+        .await;
+    let correction = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"layout-only","text":"",
+                "attachments":[attached["attachment"]],"interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(correction["status"], "queued");
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+
+    // Its own turn kept the captionless attachment; the text is the one the file line carries.
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "complete"
+    );
+    let settled = client.ok("session.resume", session).await;
+    let turns = settled["native_history"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "{turns:?}");
+    assert_eq!(turns[0]["prompt"], "slow");
+    assert_eq!(turns[1]["attachments"].as_array().unwrap().len(), 1);
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_interrupting_send_leaves_a_turn_it_does_not_name_running() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Stale interrupt"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = json!({"session_id":sid});
+
+    let head = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"stale-head","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    // A replacement that names another turn is admitted for the next slot but stops nothing:
+    // the turn it does not own keeps running.
+    let queued = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"stale-correction","text":"later",
+                "interrupt_admission_id":"another-turn"}),
+        )
+        .await;
+    assert_eq!(queued["status"], "queued");
+    let running = client
+        .ok("prompt.receipt", json!({"session_id":sid,"admission_id":head["admission_id"]}))
+        .await;
+    assert_eq!(running["status"], "started");
+
+    client
+        .ok("prompt.cancel", json!({"session_id":sid,"admission_id":head["admission_id"]}))
+        .await;
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "complete"
+    );
+    let settled = client.ok("session.resume", session).await;
+    let prompts: Vec<&str> = settled["native_history"]["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|turn| turn["prompt"].as_str().unwrap())
+        .collect();
+    assert_eq!(prompts, vec!["slow", "later"]);
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
