@@ -468,3 +468,6 @@ pub(super) fn validate_completion_options(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
