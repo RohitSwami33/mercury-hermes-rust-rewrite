@@ -11,6 +11,7 @@ path = "src/main.rs"
 [features]
 warlock = ["mercury-gateway/warlock", "mercury-engine/warlock"]
 default = ["reliquary"]
+pdf-pages = ["dep:mercury-document-plugin"]
 reliquary = ["mercury-gateway/reliquary", "dep:mercury-reliquary-plugin"]
 embedded-herdr = ["mercury-engine/embedded-herdr"]
 ui-test = []
@@ -20,6 +21,7 @@ video-frames = ["dep:mercury-video-plugin"]
 global-hotkey = "0.10"
 anyhow.workspace = true
 mercury-engine = { path = "../engine" }
+mercury-document-plugin = { path = "../plugins/document", optional = true }
 mercury-library = { path = "../library" }
 mercury-telegram = { path = "../telegram" }
 mercury-video-plugin = { path = "../plugins/video", optional = true }
@@ -62,7 +64,7 @@ raw-window-handle = "0.6"
 # call, so a mutant of it cannot be told apart from the real thing in CI.
 mutants = "0.0.3"
 # Exercise optional integrations in tests and mutation checks.
-mercury-desktop = { path = ".", features = ["warlock", "video-frames"] }
+mercury-desktop = { path = ".", default-features = false, features = ["warlock", "video-frames", "pdf-pages"] }
 mercury-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }
 iced_core = "0.14"
 iced_runtime = "0.14"

@@ -13,6 +13,8 @@ section { flex:1; min-width:0; padding-inline:1rem }
 h1,h2 { font-size:1.18rem; margin:1rem 0 }
 button { color:inherit; background:Canvas; border:1px solid var(--line); border-radius:.5rem; padding:.55rem .85rem; font:inherit; cursor:pointer }
 button:hover, [aria-current=true] { background:var(--active) }
+textarea { display:block; box-sizing:border-box; width:100%; padding:.75rem; font:inherit; margin:.45rem 0; border:1px solid var(--line); border-radius:.5rem; resize:vertical }
+#live { white-space:pre-wrap; overflow-wrap:anywhere }
 button:disabled { opacity:.6; cursor:wait }
 #chats button { display:block; text-align:left; width:100%; margin-bottom:.35rem; border-color:transparent }
 button,h2,article { overflow-wrap:anywhere }
@@ -24,6 +26,7 @@ article p { white-space:pre-wrap; margin:.35rem 0 }
 <main>
 <nav aria-label="Conversation history">
 <h1>Conversations</h1>
+<button id="new" hidden>New conversation</button>
 <button id="refresh">Refresh</button>
 <p id="notice" role="status"></p>
 <div id="chats"></div>
@@ -34,6 +37,13 @@ article p { white-space:pre-wrap; margin:.35rem 0 }
 <p id="status" role="status"></p>
 <button id="earlier" hidden>Earlier messages</button>
 <div id="messages"></div>
+<p id="live"></p>
+<p id="receipt" role="status"></p>
+<form id="compose" hidden>
+<label for="prompt">Message</label>
+<textarea id="prompt" rows="3" required></textarea>
+<button id="send" disabled>Send</button>
+</form>
 </section>
 </main>
 <script nonce="__NONCE__">
@@ -42,10 +52,19 @@ const el = id => document.getElementById(id);
 const base = location.pathname.replace(/\/?$/, '/');
 el('logout').action = base + 'auth/logout';
 let revision = 0, offset = 0, selected, cursor;
-const known = new Set();
+const known = new Map();
 function reset() {
+  creation = null;
+  canSend = false;
+  el('new').hidden = true;
+  for (const chat of drafts.values()) chat.run?.stream?.close();
+  drafts.clear();
+  resetList();
+}
+function resetList() {
   ++revision;
   selected = cursor = null;
+  display();
   offset = 0;
   known.clear();
   el('more').hidden = el('earlier').hidden = true;
@@ -54,14 +73,221 @@ function reset() {
   el('title').textContent = 'Select a conversation';
   el('status').textContent = '';
 }
-async function read(path, current) {
-  const response = await fetch(base + 'api/sessions' + path, {cache:'no-store', mode:'same-origin'});
-  if (current() && (response.status === 401 || response.status === 403)) {
+const drafts = new Map();
+let creation, canSend = false;
+async function loadIdentity() {
+  const generation = revision;
+  try {
+    const response = await fetch(base + 'api/auth/me', {mode:'same-origin', cache:'no-store'});
+    if (!response.ok) return;
+    const identity = await response.json();
+    if (generation !== revision) return;
+    canSend = !!identity.user_id && identity.member_id == null;
+    el('new').hidden = !canSend;
+    display();
+  } catch { /* History is still available when identity lookup fails. */ }
+}
+function display() {
+  const chat = selected?.state;
+  el('compose').hidden = !chat || !canSend;
+  el('live').textContent = chat?.preview || '';
+  el('receipt').textContent = chat?.notice || '';
+  if (!chat) { el('prompt').value = ''; return; }
+  if (el('prompt').value !== chat.text) el('prompt').value = chat.text;
+  el('prompt').readOnly = !!chat.sending;
+  el('send').disabled = !!chat.sending || !!chat.run || !chat.text.trim();
+  el('send').textContent = chat.retry?.text === chat.text ? 'Retry' : 'Send';
+}
+function post(body, headers = {}) {
+  return {method:'POST', headers:{'Content-Type':'application/json', ...headers},
+    body:JSON.stringify(body), signal:AbortSignal.timeout(30000)};
+}
+el('new').onclick = async () => {
+  if (!canSend || el('new').disabled) return;
+  const previous = selected;
+  creation ??= crypto.randomUUID();
+  const key = creation;
+  el('new').disabled = true;
+  try {
+    const chat = await read('', () => key === creation,
+      post({title:'New conversation'}, {'Idempotency-Key':key}));
+    if (key !== creation) return;
+    if (!chat.id) throw Error();
+    creation = null;
+    el('notice').textContent = '';
+    const button = addChat(chat, true);
+    if (previous === selected) { button.click(); el('prompt').focus(); }
+  } catch {
+    if (key === creation) el('notice').textContent = 'Could not create conversation. Retry New conversation.';
+  } finally {
+    el('new').disabled = false;
+  }
+};
+el('prompt').oninput = event => {
+  selected.state.text = event.target.value;
+  display();
+};
+el('compose').onsubmit = async event => {
+  event.preventDefault();
+  const chat = selected?.state;
+  if (!canSend || !chat || chat.sending || chat.run || !chat.text.trim()) return;
+  if (chat.retry?.text !== chat.text) chat.retry = {text:chat.text, submission_id:crypto.randomUUID()};
+  const current = () => drafts.get(chat.id) === chat;
+  chat.sending = true;
+  chat.notice = 'Sending…';
+  display();
+  try {
+    const path = '/' + encodeURIComponent(chat.id) + '/runs';
+    const receipt = await read(path, current, post(chat.retry));
+    if (!current()) return;
+    if (!receipt.admission_id || receipt.ref?.session_id !== chat.id) throw Error();
+    chat.uncertain = false;
+    chat.preview = chat.text;
+    chat.run = {id:receipt.admission_id, path:path + '/' + encodeURIComponent(receipt.admission_id),
+      parts:[{role:'user', text:chat.text}]};
+    chat.retry = null;
+    chat.text = '';
+    if (['terminal','unknown','parked'].includes(receipt.status)) finish(chat, receipt, receipt.outcome || receipt.status);
+    else watch(chat);
+  } catch (error) {
+    if (current()) chat.notice = error.status === 403 ? 'Sending unavailable for this conversation. Your draft is saved on this page.'
+      : 'Send unconfirmed. Retry unchanged text to check the same submission.';
+  } finally {
+    chat.sending = false;
+    display();
+  }
+};
+function finish(chat, receipt, status) {
+  const run = chat.run;
+  run.stream?.close();
+  chat.run = null;
+  chat.uncertain = receipt.status === 'unknown' || receipt.status === 'missing';
+  chat.notice = 'Run ' + run.id + ' · ' + (receipt.status === 'unknown' ?
+    'Outcome unknown. Delivery unconfirmed. Check saved messages before sending again.' : status);
+  chat.preview = receipt.result?.text || receipt.result?.error || chat.preview;
+  if (chat.uncertain) chat.preview = 'Unconfirmed copy\n' + run.parts.map(part => part.text).join('\n\n');
+  if (selected?.state === chat) {
+    selected = {id:chat.id, button:selected.button, state:chat, replace:true};
+    cursor = null;
+    el('earlier').hidden = true;
+    display();
+    historyPage();
+  }
+}
+function watch(chat) {
+  const run = chat.run;
+  const current = () => drafts.get(chat.id) === chat && chat.run === run;
+  function preview() {
+    chat.preview = run.parts.map(part => (part.role === 'user' ? 'You · ' : '') + part.text).join('\n\n');
+    if (selected?.state === chat) display();
+  }
+  chat.notice = 'Waiting for Mercury…';
+  preview();
+  const url = base + 'api/sessions' + run.path + '/events';
+  const stream = run.stream = new EventSource(url + (run.cursor ? '?cursor=' + encodeURIComponent(run.cursor) : ''));
+  const receive = event => {
+    if (!current() || run.stream !== stream) return;
+    const data = JSON.parse(event.data);
+    run.cursor = event.lastEventId;
+    run.delay = 0;
+    chat.notice = 'Working…';
+    switch (event.type) {
+      case 'message.delta':
+        if (run.parts.at(-1)?.role !== 'assistant') run.parts.push({role:'assistant', text:''});
+        run.parts.at(-1).text += data.delta;
+        break;
+      case 'message.correction': run.parts.push({role:'user', text:data.payload.text}); break;
+      case 'tool.started':
+      case 'tool.completed': {
+        const tool = run.parts.find(part => part.role === 'tool' && part.id === data.tool_id);
+        const text = data.tool + ' · ' + (event.type === 'tool.started' ? 'running' : data.preview);
+        if (tool) tool.text = text;
+        else run.parts.push({role:'tool', id:data.tool_id, text});
+        break;
+      }
+      case 'run.snapshot':
+        if (data.messages?.length) {
+          run.parts = data.messages.filter(m => ['user','assistant','tool'].includes(m.role))
+            .map(m => ({role:m.role, id:m.tool_call_id, text:m.text ?? m.content}));
+        }
+        if (data.pending_controls?.length) chat.notice = 'Waiting for input in Desktop.';
+        break;
+      case 'approval.request':
+      case 'clarify.request': chat.notice = 'Waiting for input in Desktop.'; break;
+      default: return finish(chat, data.receipt, data.status);
+    }
+    preview();
+  };
+  for (const type of ['message.delta','message.correction','tool.started','tool.completed','run.snapshot',
+      'approval.request','clarify.request','run.completed','run.failed','run.interrupted','run.cancelled','run.parked']) {
+    stream.addEventListener(type, receive);
+  }
+  function reconnect() {
+    stream.close();
+    if (!current() || run.stream !== stream) return;
+    run.stream = null;
+    chat.notice = 'Connection lost. Reconnecting to the same run…';
+    display();
+    run.delay = Math.min(15000, (run.delay || 500) * 2);
+    setTimeout(async () => {
+      if (!current()) return;
+      try {
+        const data = await read(run.path, current, {signal:AbortSignal.timeout(15000)});
+        if (!current()) return;
+        const receipt = data.receipt;
+        if (['terminal','parked','unknown'].includes(receipt.status)) {
+          finish(chat, receipt, receipt.outcome || receipt.status);
+          return;
+        }
+      } catch (error) {
+        if (!current()) return;
+        if (error.status === 403) {
+          finish(chat, {status:'unknown'}, 'unavailable');
+          loadIdentity();
+          return;
+        }
+        if (error.status === 404) {
+          finish(chat, {status:'missing'}, 'Receipt unavailable. Check saved messages before sending again.');
+          return;
+        }
+      }
+      watch(chat);
+    }, run.delay);
+  }
+  stream.onerror = reconnect;
+  stream.addEventListener('run.unavailable', reconnect);
+}
+
+async function read(path, current, options = {}) {
+  const response = await fetch(base + 'api/sessions' + path, {cache:'no-store', mode:'same-origin', ...options});
+  if (current() && response.status === 401) {
     reset();
     el('notice').textContent = 'Access unavailable. Reload to sign in again.';
   }
-  if (!response.ok) throw Error();
+  if (!response.ok) throw Object.assign(Error(), {status:response.status});
   return response.json();
+}
+function select(button, id) {
+  if (selected) selected.button.removeAttribute('aria-current');
+  selected = {button, id};
+  button.setAttribute('aria-current', 'true');
+  cursor = null;
+  el('earlier').hidden = true;
+  el('earlier').removeAttribute('aria-disabled');
+  el('messages').replaceChildren();
+  el('title').textContent = button.textContent;
+  el('title').focus();
+  historyPage();
+}
+function addChat(chat, first = false) {
+  if (known.has(chat.id)) return known.get(chat.id);
+  const button = document.createElement('button');
+  button.textContent = chat.title || 'Untitled conversation';
+  button.onclick = () => select(button, chat.id);
+  known.set(chat.id, button);
+  if (first) el('chats').prepend(button);
+  else el('chats').append(button);
+  return button;
 }
 async function list() {
   const generation = revision;
@@ -70,24 +296,7 @@ async function list() {
   try {
     const data = await read('?order=recent&limit=25&offset=' + offset, () => revision === generation);
     if (revision !== generation) return;
-    for (const chat of data.sessions) {
-      if (known.has(chat.id)) continue;
-      known.add(chat.id);
-      const button = document.createElement('button');
-      button.textContent = chat.title || 'Untitled conversation';
-      button.onclick = () => {
-        if (selected) selected.button.removeAttribute('aria-current');
-        selected = {button, id:chat.id};
-        button.setAttribute('aria-current', 'true');
-        cursor = null;
-        el('earlier').hidden = true;
-        el('messages').replaceChildren();
-        el('title').textContent = button.textContent;
-        el('title').focus();
-        historyPage();
-      };
-      el('chats').append(button);
-    }
+    for (const chat of data.sessions) addChat(chat);
     offset += data.sessions.length;
     el('more').hidden = !data.sessions.length || offset >= data.total;
     el('notice').textContent = known.size ? '' : 'No conversations yet.';
@@ -100,6 +309,11 @@ async function list() {
 async function historyPage() {
   const owner = selected;
   if (!owner || owner.loading) return;
+  if (!owner.state) {
+    if (!drafts.has(owner.id)) drafts.set(owner.id, {id:owner.id, text:''});
+    owner.state = drafts.get(owner.id);
+    display();
+  }
   owner.loading = true;
   const query = new URLSearchParams({limit:50, order:'latest', include_compacted:true, tool_preview_chars:800});
   if (cursor) query.set('before_cursor', cursor);
@@ -111,7 +325,7 @@ async function historyPage() {
     if (data.session_id !== owner.id) throw Error();
     const page = document.createDocumentFragment();
     for (const row of data.messages) {
-      if (row.display_kind === 'hidden') continue;
+      if (row.display_kind === 'hidden' || (row.turn_id && row.turn_id === owner.state.run?.id)) continue;
       const article = document.createElement('article');
       const author = document.createElement('strong');
       author.textContent = row.role === 'user' ? 'You' : row.role === 'assistant' ? 'Mercury' : row.role;
@@ -123,7 +337,14 @@ async function historyPage() {
       article.append(author, body);
       page.append(article);
     }
-    el('messages').prepend(page);
+    if (owner.replace) {
+      el('messages').replaceChildren(page);
+      owner.replace = false;
+    } else el('messages').prepend(page);
+    if (!cursor && !owner.state.run && !owner.state.uncertain) {
+      owner.state.preview = '';
+      display();
+    }
     cursor = data.pagination.has_more ? data.pagination.next_cursor : null;
     if (!cursor && document.activeElement === el('earlier')) el('title').focus();
     el('earlier').hidden = !cursor;
@@ -139,10 +360,11 @@ async function historyPage() {
   }
 }
 el('more').onclick = list;
-el('refresh').onclick = () => { reset(); list(); };
+el('refresh').onclick = () => { resetList(); loadIdentity(); list(); };
 el('earlier').onclick = historyPage;
 window.addEventListener('pagehide', reset);
-window.addEventListener('pageshow', event => { if (event.persisted) list(); });
+window.addEventListener('pageshow', event => { if (event.persisted) { loadIdentity(); list(); } });
+loadIdentity();
 list();
 </script>
 </html>

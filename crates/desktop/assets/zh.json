@@ -2259,6 +2259,7 @@
   ["The selected gateway was removed in another window.", "所选网关已在其他窗口中移除。", "所選閘道已在其他視窗中移除。"],
   ["The selected keyring item could not be unlocked. Approve your keyring's prompt, then try again.", "无法解锁所选密钥环条目。请在密钥环提示中批准后重试。", "無法解鎖所選金鑰環項目。請在金鑰環提示中核准後重試。"],
   ["The selected keyring item is still locked.", "所选密钥环条目仍处于锁定状态。", "所選金鑰環項目仍處於鎖定狀態。"],
+  ["The selected memory provider is unavailable.", "所选记忆提供商不可用。", "所選記憶供應商無法使用。"],
   ["The selected settings changed before they were applied", "所选设置在应用前已更改", "所選設定在套用前已變更"],
   ["The selected speech voice is no longer installed", "所选语音已卸载", "所選語音已卸載"],
   ["The setup key supplied when you enable 2FA. This native build stores the key; code generation is not connected yet.", "启用双重验证时提供的设置密钥。此原生版本仅保存密钥，尚不支持生成验证码。", "啟用雙重驗證時提供的設定金鑰。此原生版本僅儲存金鑰，尚不支援生成驗證碼。"],

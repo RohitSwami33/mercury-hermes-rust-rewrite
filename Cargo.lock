@@ -5601,6 +5601,7 @@ dependencies = [
  "image",
  "mercury-cliproxyapi-plugin",
  "mercury-desktop",
+ "mercury-document-plugin",
  "mercury-engine",
  "mercury-gateway",
  "mercury-library",
@@ -5671,6 +5672,15 @@ dependencies = [
  "tokio-util",
  "unicode-segmentation",
  "uuid",
+]
+
+[[package]]
+name = "mercury-document-plugin"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
