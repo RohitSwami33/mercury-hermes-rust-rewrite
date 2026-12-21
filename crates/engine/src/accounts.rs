@@ -540,6 +540,13 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn xai_refresh_rejects_a_stored_endpoint_outside_the_provider_origin() {
+        let state = json!({"refresh_token": "fixture", "token_endpoint": "https://example.invalid/token"});
+        let error = refresh("xai-oauth", state).await.unwrap_err();
+        assert_eq!(error.to_string(), "Unexpected sign-in page origin");
+    }
+
+    #[tokio::test]
     async fn refresh_requires_a_token_and_only_minimax_follows_its_redirects() {
         let account = reqwest::Url::parse("https://account.minimax.io/oauth/token").unwrap();
         for id in ["openai-codex", "xai-oauth", "minimax-oauth"] {
