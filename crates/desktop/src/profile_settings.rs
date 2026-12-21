@@ -954,11 +954,19 @@ mod memory_picker_tests {
             let _ = app.update(Message::ProfileSetting(Action::MemoryProviderSet(
                 library.root().to_owned(), main, Ok(inventory("available")))));
             assert!(app.profile_settings.memory_save.is_none());
-            let _ = app.update(Message::Profile(Profile::Select(other.name)));
+            let _ = app.update(Message::Profile(Profile::Select(other.name.clone())));
             let _ = app.update(memory());
             assert!(profiles::owner_settings(&app).unwrap().memory_save.is_none());
+            // A late reply for an older request must leave the hidden writer's save pending.
+            let _ = app.update(Message::ProfileSetting(Action::MemoryProviderSet(
+                agent.path.clone(), main, Ok(inventory("available")))));
+            let _ = app.update(pick());
+            let reader = profiles::owner_settings(&app).unwrap().memory_save.unwrap().0;
             let _ = app.update(Message::Profile(Profile::Select(agent.name)));
             let _ = app.update(memory());
+            // The matching reply clears the hidden reader's save without settling the writer's.
+            let _ = app.update(Message::ProfileSetting(Action::MemoryProviderSet(
+                other.path, reader, Ok(inventory("available")))));
             assert_eq!(profiles::owner_settings(&app).unwrap().memory_save.unwrap().0, first);
             let _ = app.update(Message::Profile(Profile::Settings(None)));
             let _ = app.update(Message::ProfileSetting(Action::MemoryProviderSet(
@@ -973,6 +981,9 @@ mod memory_picker_tests {
             assert!(profiles::owner_settings(&app).unwrap().memory_save.is_none());
             assert_eq!(profiles::owner_settings(&app).unwrap().saved.memory_provider, MemoryProvider::Notes);
             assert_eq!(app.profile_settings.saved.memory_provider.as_id(), "plugin:journal");
+            let _ = app.update(Message::Profile(Profile::Select(other.name)));
+            let _ = app.update(memory());
+            assert!(profiles::owner_settings(&app).unwrap().memory_save.is_none());
         });
     }
 
