@@ -5,7 +5,8 @@
       "id": "gateway-transport",
       "paths": [
         "crates/gateway/src/client_hello.rs",
-        "crates/gateway/src/rest.rs", "crates/gateway/src/http_runs.rs",
+        "crates/gateway/src/rest.rs", "crates/gateway/src/rest",
+        "crates/gateway/src/http_runs.rs",
         "crates/gateway/src/http_runs",
         "crates/gateway/src/socket_events.rs", "crates/gateway/src/socket_events",
         "crates/gateway/src/tls.rs",
