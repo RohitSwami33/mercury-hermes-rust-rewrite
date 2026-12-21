@@ -672,6 +672,8 @@ async fn push_delivery_reconciles_rate_limits_and_uncertainty_in_order() {
     let second = push.sent().await;
     assert_eq!(second.attempt.part, 1);
     assert_eq!(second.attempt.delivery_id, original);
+    // Status polling and restart both consume the retry delay.
+    let rate_limited_at = Instant::now();
     second.finish(DeliveryResult::Retryable {
         after: Duration::from_millis(450),
         scope: RetryScope::Destination,
@@ -680,7 +682,6 @@ async fn push_delivery_reconciles_rate_limits_and_uncertainty_in_order() {
         delivery(s, &original, 1).is_some_and(|p| p["error"] == "rate_limited")
     })
     .await;
-    let rate_observed = Instant::now();
     gateway.shutdown().await.unwrap();
 
     let gateway = model
@@ -691,7 +692,7 @@ async fn push_delivery_reconciles_rate_limits_and_uncertainty_in_order() {
     assert_eq!(retry.attempt.delivery_id, original);
     assert_eq!(retry.attempt.part, 1);
     assert_eq!(retry.attempt.attempt, 2);
-    assert!(rate_observed.elapsed() >= Duration::from_millis(370));
+    assert!(rate_limited_at.elapsed() >= Duration::from_millis(370));
     retry.finish(DeliveryResult::Uncertain);
     let state = status(&gateway, |s| {
         delivery(s, &original, 1).is_some_and(|p| p["part_state"] == "uncertain")
