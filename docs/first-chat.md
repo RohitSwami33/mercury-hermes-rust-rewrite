@@ -91,7 +91,7 @@ When a remote machine is connected, choose **All connected machines** in the sid
 
 With a remote profile connected, open **Routines** to view that profile's Inbox. Select a result to mark it read. **Show run** looks up its run ID. **Open result chat** and **Routine chat** follow the result and source conversations on that gateway. **Load older results** expands the list. Use **Refresh** to pick up reads on another device or retry after reconnecting.
 
-An unavailable or unsupported remote Inbox displays an error. Switch back to the local profile for local routines.
+An unavailable or unsupported remote Inbox displays an error. Named profiles on a shared stock gateway cannot open Inbox because its requests lack a profile selector. Switch back to the local profile for local routines.
 
 ## Follow what a tool did
 

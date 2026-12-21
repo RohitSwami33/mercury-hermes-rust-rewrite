@@ -1499,7 +1499,9 @@ pub(super) mod inbox {
         }
 
         pub fn update(&mut self, connection: Option<Arc<Connection>>, action: Action) -> Task<Action> {
-            let Some(conn) = connection.filter(|c| c.route.view_key().is_some()) else {
+            // The stock socket is shared. Inbox methods have no profile selector, so a
+            // named sibling would otherwise read and acknowledge the default Inbox.
+            let Some(conn) = connection.filter(|c| c.route.view_key().is_some() && c.route.stock_profile().is_none()) else {
                 self.reset(None);
                 self.error = Some(tr("Remote Inbox unavailable").into());
                 return Task::none();
@@ -1549,10 +1551,27 @@ pub(super) mod inbox {
         }
     }
 
+    fn read_confirmed(ack: &Value, id: &str) -> bool {
+        ack["id"] == id && ack["unread"] == false
+    }
+
+    fn append_page(page: &mut InboxPage, next: InboxPage, offset: usize) -> Result<(), String> {
+        if next.offset != offset || next.next_offset.is_some_and(|n| n <= offset) {
+            return Err(tr("Remote Inbox unavailable").into());
+        }
+        page.total_count = next.total_count;
+        page.unread_count = next.unread_count;
+        page.next_offset = next.next_offset;
+        for item in next.items {
+            if !page.items.iter().any(|old| old.id == item.id) { page.items.push(item); }
+        }
+        Ok(())
+    }
+
     async fn fetch(conn: Arc<Connection>, wanted: usize, read: Option<String>, selected: Option<String>) -> Result<InboxPage, String> {
         if let Some(id) = read {
             let ack = conn.request("inbox.read", json!({"id":id,"read":true})).await?;
-            if ack["id"] != id || ack["unread"] != false { return Err(tr("Remote Inbox unavailable").into()); }
+            if !read_confirmed(&ack, &id) { return Err(tr("Remote Inbox unavailable").into()); }
         }
         // Re-read the visible prefix so another client's read state and shifted page
         // boundaries are reflected together. Never duplicate an item across pages.
@@ -1562,19 +1581,12 @@ pub(super) mod inbox {
         loop {
             let value = conn.request("inbox.list", json!({"offset":offset,"limit":INBOX_LIST_LIMIT})).await?;
             let next: InboxPage = serde_json::from_value(value).map_err(|_| tr("Remote Inbox unavailable"))?;
-            if next.offset != offset || next.next_offset.is_some_and(|n| n <= offset) {
-                return Err(tr("Remote Inbox unavailable").into());
-            }
-            page.total_count = next.total_count;
-            page.unread_count = next.unread_count;
-            page.next_offset = next.next_offset;
-            for item in next.items {
-                if !page.items.iter().any(|old| old.id == item.id) { page.items.push(item); }
-            }
+            append_page(&mut page, next, offset)?;
             // A new result may have shifted the selected row onto the next page.
             let end = *total.get_or_insert(page.total_count);
             let missing = selected.as_ref().is_some_and(|id| !page.items.iter().any(|i| &i.id == id));
-            let Some(n) = page.next_offset.filter(|n| *n < wanted || (missing && *n < end)) else { return Ok(page) };
+            let limit = if missing { wanted.max(end) } else { wanted };
+            let Some(n) = page.next_offset.filter(|n| *n < limit) else { return Ok(page) };
             offset = n;
         }
     }
@@ -1589,6 +1601,10 @@ pub(super) mod inbox {
             None => json!({"job_id":item.job_id,"run_id":item.run_id}),
         };
         let reply = conn.request("cron.status", params).await?;
+        exact_run(&reply, &item)
+    }
+
+    fn exact_run(reply: &Value, item: &InboxItem) -> Result<Value, String> {
         let rows = reply["runs"].as_array().into_iter().flatten();
         std::iter::once(&reply["run"]).chain(rows)
             .find(|r| r["run_id"] == item.run_id && r["job_id"] == item.job_id)
