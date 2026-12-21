@@ -121,6 +121,7 @@ mod fixture_host;
 #[cfg(test)]
 #[path = "interaction_tests/archive_restore_tests.rs"]
 mod archive_restore;
+mod remote_inbox;
 
 fn test_root() -> PathBuf {
     let path = PathBuf::from(

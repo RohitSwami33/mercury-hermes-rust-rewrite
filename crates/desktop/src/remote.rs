@@ -1612,5 +1612,5 @@ pub(super) mod inbox {
     }
 
     #[cfg(test)]
-    mod remote_inbox_tests;
+    pub(crate) mod remote_inbox_tests;
 }
