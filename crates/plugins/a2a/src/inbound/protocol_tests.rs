@@ -1,8 +1,6 @@
 use super::*;
 use a2a::error_code;
-use mercury_gateway_core::{
-    GatewayConfig, GatewayHost, client::GatewayClient, owner::OwnerConnection,
-};
+use mercury_gateway_core::{GatewayConfig, GatewayHost, client::GatewayClient};
 use reqwest::RequestBuilder;
 use std::{fs, net::SocketAddr, path::Path};
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -70,18 +68,12 @@ async fn model() -> (SocketAddr, JoinHandle<()>) {
     )
 }
 
-async fn native(gateway: &OwnerConnection) -> GatewayClient {
-    let client = GatewayClient::default();
-    gateway.connect(&client).await.unwrap();
-    client
-}
-
 async fn assigned_profile(
     host: &GatewayHost,
     home: &Path,
     address: SocketAddr,
     token: &str,
-) -> (OwnerConnection, Value) {
+) -> (String, GatewayClient, Value) {
     let config = || {
         let mut config = GatewayConfig::new(home, Default::default());
         config.provider.base_url = format!("http://{address}/v1");
@@ -90,8 +82,7 @@ async fn assigned_profile(
         config.peer_adapter = Some(crate::load);
         config
     };
-    let gateway = host.start_profile(config()).await.unwrap();
-    let client = native(&gateway).await;
+    let (_, client) = host.start_test_profile(config()).await.unwrap();
     let created = client
         .request("session.create", json!({"title":"fixture","source":"gui"}))
         .await
@@ -118,7 +109,8 @@ async fn assigned_profile(
         "session_id":session,"route_generation":route["generation"],"token_sha256":hash
     }]});
     fs::write(home.join("a2a.json"), config_file.to_string()).unwrap();
-    (host.start_profile(config()).await.unwrap(), session.clone())
+    let (base, client) = host.start_test_profile(config()).await.unwrap();
+    (base, client, session.clone())
 }
 
 async fn response(request: RequestBuilder) -> Value {
@@ -345,13 +337,13 @@ async fn profile_serves_only_tasks_on_its_assigned_route() {
     let token = "t".repeat(32);
     let (address, server) = model().await;
     let host = GatewayHost::bind(([127, 0, 0, 1], 0).into()).await.unwrap();
-    let (gateway, session) = assigned_profile(&host, home.path(), address, &token).await;
+    let (base, owner, session) = assigned_profile(&host, home.path(), address, &token).await;
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(20))
         .build()
         .unwrap();
-    let url = format!("{}/a2a", gateway.api_base_url());
+    let url = format!("{base}/a2a");
     let unauthorized = http.post(&url).json(&delivery()).send().await.unwrap();
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(unauthorized.headers()[header::WWW_AUTHENTICATE], "Bearer");
@@ -361,7 +353,6 @@ async fn profile_serves_only_tasks_on_its_assigned_route() {
     let task = check_task(&request).await;
     check_cancellation(&request).await;
 
-    let owner = native(&gateway).await;
     owner
         .request("session.resume", json!({"session_id":session}))
         .await
