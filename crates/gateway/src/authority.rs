@@ -1369,7 +1369,7 @@ impl Shared {
                 .count();
             // An interrupting send is admitted beside the work it replaces; everything else
             // that is not a deliberate queue entry has to wait for the session.
-            if interrupt.waits_behind_pending(pending, queue) {
+            if interrupt.waits_behind_pending(pending, queue, &view) {
                 return Err(RpcError::fenced(
                     "session_busy",
                     "Session has pending work",

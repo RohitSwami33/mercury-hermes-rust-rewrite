@@ -958,10 +958,10 @@ impl Interrupting {
         self.target.is_some()
     }
 
-    /// Whether this admission has to wait for the session: a replacement is admitted beside the
-    /// work it stops, and everything that is not a deliberate queue entry waits.
-    pub(super) fn waits_behind_pending(&self, pending: usize, queue: bool) -> bool {
-        pending > 0 && !queue && !self.priority()
+    /// A replacement may pass queued work, but a failed claim must keep its slot
+    /// until its controller retries it. Ordinary queued submissions can still wait.
+    pub(super) fn waits_behind_pending(&self, pending: usize, queue: bool, view: &View) -> bool {
+        pending > 0 && !queue && (!self.priority() || view.failed_queue_head().is_some())
     }
 
     /// A replay returns before this check. Only a live, named turn will be stopped.

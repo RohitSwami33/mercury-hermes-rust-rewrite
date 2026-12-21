@@ -91,9 +91,10 @@ async fn a_priority_replacement_keeps_its_controller_at_claim_and_interrupt() {
     other.subscribe(&live, &sid);
     lock(&live.view).running = true;
     shared.submit(&json!({"session_id":sid,"text":"earlier","queued":true}), &other).await.unwrap();
-    let priority = shared.submit(&json!({
-        "session_id":sid,"text":"replace","interrupt_admission_id":"already-finished"
-    }), &owner).await.unwrap();
+    let replacement = json!({
+        "session_id":sid,"text":"replace","submission_id":"replacement","interrupt_admission_id":"already-finished"
+    });
+    let priority = shared.submit(&replacement, &owner).await.unwrap();
     let id = priority["admission_id"].as_str().unwrap();
     let workspace = {
         let mut view = lock(&live.view);
@@ -108,7 +109,14 @@ async fn a_priority_replacement_keeps_its_controller_at_claim_and_interrupt() {
     assert_eq!(shared.resume_queue(&retry, &owner).await.unwrap_err().data["reason"], "stale_workspace");
 
     lock(&live.view).authority.receipts[1].workspace = workspace;
-    let claim = shared.claim_pending_locked(&live, None, QueueClaimSource::Worker).unwrap().unwrap();
+    // Replaying an accepted replacement returns the original receipt without retrying it.
+    assert_eq!(shared.submit(&replacement, &owner).await.unwrap()["admission_id"], id);
+    // Restoring the workspace does not authorize an automatic retry.
+    for source in [QueueClaimSource::Worker, QueueClaimSource::NativeWake(None), QueueClaimSource::NativeWake(Some(&other))] {
+        assert!(shared.claim_pending_locked(&live, None, source).unwrap().is_none());
+    }
+    assert_eq!(lock(&live.view).queued_claim_failure().unwrap()["admission_id"], id);
+    let claim = shared.claim_pending_locked(&live, None, QueueClaimSource::NativeWake(Some(&owner))).unwrap().unwrap();
     assert_eq!(claim.head.id, id);
     assert_eq!(claim.members.len(), 1);
     let denied = shared.submit(&json!({
