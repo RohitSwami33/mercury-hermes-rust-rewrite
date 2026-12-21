@@ -1,4 +1,4 @@
-//! A new routine saved paused is created once. The editor names each draft with a random key and
+//! A paused draft or an Inbox prompt routine is created once. The editor names each draft with a random key and
 //! the job keeps a receipt of it, so a save retried after a lost reply returns the job the first
 //! attempt committed and never a second one.
 //!
@@ -10,6 +10,7 @@ use ring::digest::{SHA256, digest};
 
 /// The receipt a paused draft's job carries, under upstream's field name.
 const RECEIPT: &str = "paused_draft";
+const INBOX_RECEIPT: &str = "inbox_request";
 /// The keys whose jobs were removed, each as its hash and the time the key was made, in the
 /// document beside the jobs.
 const RETIRED: &str = "retired_drafts";
@@ -122,10 +123,14 @@ pub(super) fn went_live(job: &mut Job) {
     }
 }
 
+fn receipt_key(job: &Job) -> Option<&str> {
+    job.extra.get(RECEIPT).or_else(|| job.extra.get(INBOX_RECEIPT))?.get("id")?.as_str()
+}
+
 /// Spend the key of a job that is being removed, in the same write that removes it.
 pub(super) fn retire(document: &mut Document, job_id: &str) {
     let key = document.jobs.iter().find(|job| job.id == job_id)
-        .and_then(|job| job.extra.get(RECEIPT)?.get("id")?.as_str().map(str::to_owned));
+        .and_then(receipt_key).map(str::to_owned);
     let Some((key, made)) = key.and_then(|key| Some((spent(&key), made_at(&key)?))) else { return };
     retired(document).push(serde_json::json!({"key": key, "made": made}));
 }
@@ -136,16 +141,29 @@ impl Store {
     /// the job has been resumed since, or when the job was removed, and a key with no job is
     /// refused as expired once it is older than [`KEY_LIFETIME`].
     pub fn create_paused_draft(&self, key: &str, draft: Draft, now: DateTime<Utc>) -> Result<Job> {
-        let made = made_at(key).context("A paused draft needs a UUIDv7 key")?;
         ensure!(draft.paused, "Paused creation requires paused=true");
+        self.save_once(key, draft, now, RECEIPT)
+    }
+
+    /// An active prompt with the profile defaults. Replays acknowledge the original ID
+    /// without changing a routine that was later edited, paused or completed.
+    pub fn create_inbox_routine(
+        &self, key: &str, name: String, prompt: String, schedule: String, now: DateTime<Utc>,
+    ) -> Result<String> {
+        let draft = Draft { name, prompt, schedule, deliver: "inbox".into(), ..Default::default() };
+        Ok(self.save_once(key, draft, now, INBOX_RECEIPT)?.id)
+    }
+
+    fn save_once(&self, key: &str, draft: Draft, now: DateTime<Utc>, field: &str) -> Result<Job> {
+        let made = made_at(key).context("A routine needs a UUIDv7 key")?;
         let receipt = serde_json::json!({"id": key, "digest": request_digest(&draft)});
         let spent = spent(key);
         self.transaction(|document| {
             // The receipt is looked up before the draft is parsed, so a one-shot whose time has
             // passed since the first attempt still answers with the job that attempt saved.
-            if let Some(job) = document.jobs.iter().find(|job| job.extra.get(RECEIPT).is_some_and(|saved| saved["id"] == key)) {
-                let untouched = job.extra[RECEIPT] == receipt && !job.enabled;
-                return if untouched { Ok(job.clone()) } else { Err(DraftConflict.into()) };
+            if let Some(job) = document.jobs.iter().find(|job| receipt_key(job) == Some(key)) {
+                let same = job.extra.get(field) == Some(&receipt) && (field == INBOX_RECEIPT || !job.enabled);
+                return if same { Ok(job.clone()) } else { Err(DraftConflict.into()) };
             }
             let remembered = admit(document, made, now)?;
             if retired(document).iter().any(|entry| entry["key"] == spent.as_str()) {
@@ -154,7 +172,7 @@ impl Store {
             ensure!(remembered < MAX_RETIRED, "Too many paused drafts were deleted today. Try again later.");
             ensure!(document.jobs.len() < MAX_JOBS, "Too many scheduled jobs");
             let mut job = build(draft, now, None)?;
-            job.extra.insert(RECEIPT.into(), receipt);
+            job.extra.insert(field.into(), receipt);
             document.jobs.push(job.clone());
             Ok(job)
         })
@@ -185,6 +203,32 @@ mod tests {
 
     fn draft(schedule: &str) -> Draft {
         Draft { prompt: "Summarize the inbox".into(), schedule: schedule.into(), paused: true, ..Default::default() }
+    }
+
+    #[test]
+    fn inbox_creation_replays_the_id_without_rescheduling_or_reviving_a_deleted_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let now = instant("2026-12-01T10:00:00Z").unwrap();
+        let save = |prompt: &str, at| Store::open(temp.path()).unwrap().create_inbox_routine(
+            KEY, "Daily".into(), prompt.into(), "in 5m".into(), at,
+        );
+        let id = save("Report", now).unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let later = now + Duration::minutes(1);
+        assert_eq!(save("Report", later).unwrap(), id);
+        let jobs = store.jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].enabled && jobs[0].delivers_to_inbox());
+        assert_eq!(jobs[0].name, "Daily");
+        assert_eq!(jobs[0].next_run_at.as_deref(), Some("2026-12-01T10:05:00Z"));
+        assert!(save("Other", later).unwrap_err().is::<DraftConflict>());
+        conflict(store.create_paused_draft(KEY, draft("in 5m"), later));
+        store.pause(&id, later).unwrap();
+        assert_eq!(save("Report", later).unwrap(), id);
+        assert!(!store.jobs().unwrap()[0].enabled);
+        store.remove(&id).unwrap();
+        assert!(save("Report", later).unwrap_err().is::<DraftConflict>());
+        assert!(store.jobs().unwrap().is_empty());
     }
 
     #[test]
