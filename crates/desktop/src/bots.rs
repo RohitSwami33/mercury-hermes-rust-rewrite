@@ -1712,6 +1712,16 @@ mod host_tests {
         worker_conn.close();
         app.bots.remote_open = app.bots.remote_open.wrapping_add(1);
         let serial = app.bots.remote_open;
+        // A late success from a different route, past run, or superseded open cannot switch chats.
+        for (key, run, request) in [
+            (worker_key.clone(), epoch, serial),
+            (active_key.clone(), epoch.wrapping_sub(1), serial),
+            (active_key.clone(), epoch, serial.wrapping_sub(1)),
+        ] {
+            let _ = update_remote(&mut app, Action::RemoteOpened(key, worker_key.clone(), target_profile.clone(), run, request, false, "g-worker".into(), worker_reply.clone()));
+            assert_eq!(app.connections.stock_profile(), "default");
+            assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-default"));
+        }
         let _ = update_remote(&mut app, Action::RemoteOpened(active_key, worker_key.clone(), target_profile, epoch, serial, false, "g-worker".into(), worker_reply));
         assert!(app.bots.error.is_none(), "{:?}", app.bots.error);
         assert_eq!(app.connections.stock_profile(), "worker");
