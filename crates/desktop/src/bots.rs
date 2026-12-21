@@ -1722,6 +1722,13 @@ mod host_tests {
             assert_eq!(app.connections.stock_profile(), "default");
             assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-default"));
         }
+        // The profile list can change while groups.open is in flight.
+        let worker = app.connections.stock_profiles.pop().unwrap();
+        assert_eq!(worker.name, "worker");
+        let _ = update_remote(&mut app, Action::RemoteOpened(active_key.clone(), worker_key.clone(), target_profile.clone(), epoch, serial, false, "g-worker".into(), worker_reply.clone()));
+        assert_eq!(app.connections.stock_profile(), "default");
+        assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-default"));
+        app.connections.stock_profiles.push(worker);
         let _ = update_remote(&mut app, Action::RemoteOpened(active_key, worker_key.clone(), target_profile, epoch, serial, false, "g-worker".into(), worker_reply));
         assert!(app.bots.error.is_none(), "{:?}", app.bots.error);
         assert_eq!(app.connections.stock_profile(), "worker");
