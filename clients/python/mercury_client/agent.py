@@ -21,7 +21,7 @@ class AIAgent:
         disabled_toolsets: list[str] | None = None,
         save_trajectories: bool = False,
         ephemeral_system_prompt: str | None = None,
-        max_iterations: int = 500,
+        max_iterations: int | None = None,
         skip_context_files: bool = False,
         skip_memory: bool = False,
         api_key: str | None = None,
@@ -34,6 +34,8 @@ class AIAgent:
         # Enforce/reject unsupported options before starting work
         if model:
             raise ValueError("Mercury public session API does not support caller-supplied model overrides (model); configure the model on the target profile")
+        if max_iterations is not None:
+            raise ValueError("Mercury public session API does not support caller-supplied iteration bounds (max_iterations); configure limits on the target profile")
         if skip_memory:
             raise ValueError("Mercury public session API does not support caller-supplied memory overrides (skip_memory)")
         if skip_context_files:
@@ -46,7 +48,7 @@ class AIAgent:
         self.enabled_toolsets = enabled_toolsets
         self.disabled_toolsets = disabled_toolsets
         self.save_trajectories = save_trajectories
-        self.max_iterations = max_iterations
+        self.max_iterations = None
         self.auto_approve = auto_approve
         self.trajectory_file = Path(trajectory_file)
 

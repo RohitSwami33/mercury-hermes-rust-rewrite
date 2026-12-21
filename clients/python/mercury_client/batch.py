@@ -26,8 +26,8 @@ class BatchRunner:
         batch_size: int = 10,
         run_name: str = "default_run",
         model: str = "",
-        max_turns: int = 10,
-        num_workers: int = 1,
+        max_turns: int | None = None,
+        num_workers: int | None = None,
         resume: bool = False,
         output_dir: str | Path | None = None,
         base_url: str | None = None,
@@ -40,12 +40,16 @@ class BatchRunner:
     ) -> None:
         if model:
             raise ValueError("Mercury public session API does not support caller-supplied model overrides (model); configure the model on the target profile")
+        if max_turns is not None:
+            raise ValueError("Mercury public session API does not support caller-supplied turn bounds (max_turns); configure limits on the target profile")
+        if num_workers is not None:
+            raise ValueError("Mercury public session API does not support caller-supplied worker overrides (num_workers); parallel batch workers are not supported")
         self.dataset_file = Path(dataset_file)
         self.batch_size = max(1, batch_size)
         self.run_name = run_name
         self.model = model
-        self.max_turns = max_turns
-        self.num_workers = max(1, num_workers)
+        self.max_turns = None
+        self.num_workers = 1
         self.resume = resume
         self.output_dir = Path(output_dir) if output_dir else Path(f"data/{run_name}")
         self.auto_approve = auto_approve
@@ -423,8 +427,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch_size", type=int, default=10, help="Number of prompts per batch")
     parser.add_argument("--run_name", default="default_run", help="Run name identifier")
     parser.add_argument("--model", default="", help="Unsupported by the public API; must be omitted")
-    parser.add_argument("--max_turns", type=int, default=10, help="Max turns per turn")
-    parser.add_argument("--num_workers", type=int, default=1, help="Parallel worker concurrency")
+    parser.add_argument("--max_turns", type=int, default=None, help="Unsupported override; omit (profile controls turn limits)")
+    parser.add_argument("--num_workers", type=int, default=None, help="Unsupported override; omit (parallel workers are not supported)")
     parser.add_argument("--resume", action="store_true", help="Resume from existing checkpoint")
     parser.add_argument("--output_dir", default=None, help="Directory for batch outputs")
     parser.add_argument("--base_url", default=None, help="Mercury gateway base URL")

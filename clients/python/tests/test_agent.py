@@ -347,6 +347,12 @@ class TestAIAgent(unittest.TestCase):
         self.assertEqual(agent.client.get_toolsets.call_count, 2)
 
 
+    def test_reject_max_iterations_override_before_starting_work(self):
+        with self.assertRaises(ValueError) as cm:
+            AIAgent(max_iterations=1)
+        self.assertIn("max_iterations", str(cm.exception))
+
+
 
 if __name__ == "__main__":
     unittest.main()

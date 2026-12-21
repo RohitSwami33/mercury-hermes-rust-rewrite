@@ -535,6 +535,46 @@ class TestBatchRunner(unittest.TestCase):
         self.assertEqual(data["batch_id"], runner.batch_id)
 
 
+    def test_reject_max_turns_and_worker_overrides_before_creating_checkpoint(self):
+        dataset_file = self.root / "prompts_bounds.jsonl"
+        dataset_file.write_text('{"prompt":"Hello"}\n', encoding="utf-8")
+        out_dir = self.root / "out_bounds"
+
+        for kwargs, expected in (
+            ({"max_turns": 1}, "max_turns"),
+            ({"num_workers": 2}, "num_workers"),
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError) as cm:
+                    BatchRunner(dataset_file=dataset_file, output_dir=out_dir, **kwargs)
+                self.assertIn(expected, str(cm.exception))
+                self.assertFalse(out_dir.exists())
+
+        import contextlib
+        import io
+        from mercury_client.batch import main as batch_main
+
+        for flag, value, expected in (
+            ("--max_turns", "1", "max_turns"),
+            ("--num_workers", "2", "num_workers"),
+        ):
+            with self.subTest(flag=flag):
+                with self.assertRaises(ValueError) as cm:
+                    batch_main([
+                        "--dataset_file", str(dataset_file),
+                        "--output_dir", str(out_dir),
+                        flag, value,
+                    ])
+                self.assertIn(expected, str(cm.exception))
+                self.assertFalse(out_dir.exists())
+
+        help_buffer = io.StringIO()
+        with contextlib.redirect_stdout(help_buffer), self.assertRaises(SystemExit):
+            batch_main(["--help"])
+        help_text = help_buffer.getvalue()
+        self.assertIn("Unsupported override", help_text)
+
+
 
 if __name__ == "__main__":
     unittest.main()
