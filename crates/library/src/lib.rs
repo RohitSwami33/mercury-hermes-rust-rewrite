@@ -5,6 +5,7 @@
 //! [`Library::touch_session`] after a turn to refresh its title and activity time.
 mod bots;
 mod branches;
+pub mod distribution;
 mod catalog_snapshot;
 mod projects;
 pub mod webhooks;
@@ -465,7 +466,19 @@ impl Library {
         request_key: Option<&str>,
         initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized(project_id, title, request_key, true, |row, workspace, _| initialize(row, workspace))
+        self.create_initialized(project_id, title, request_key, true, false, |row, workspace, _| initialize(row, workspace))
+    }
+
+    /// Publish a client session. Hidden sessions leave the active chat unchanged.
+    pub fn create_client_session(
+        &self,
+        project_id: Option<&str>,
+        title: &str,
+        request_key: Option<&str>,
+        hidden: bool,
+        initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
+    ) -> Result<SessionSummary> {
+        self.create_initialized(project_id, Some(title), request_key, !hidden, hidden, |row, workspace, _| initialize(row, workspace))
     }
 
     /// Create a durable, idempotent conversation for a background producer.
@@ -475,7 +488,7 @@ impl Library {
         request_key: &str,
         initialize: impl FnOnce(&SessionSummary) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized(None, Some(title), Some(request_key), false, |summary, _, _| initialize(summary))
+        self.create_initialized(None, Some(title), Some(request_key), false, false, |summary, _, _| initialize(summary))
     }
 
     /// Initialize only a newly allocated directory under the catalog lock.
@@ -486,7 +499,7 @@ impl Library {
         request_key: &str,
         initialize: impl FnOnce(&SessionSummary) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized(None, Some(title), Some(request_key), false, |summary, _, fresh| {
+        self.create_initialized(None, Some(title), Some(request_key), false, false, |summary, _, fresh| {
             if !fresh { return Ok(()); }
             initialize(summary).inspect_err(|_| {
                 // A rejected request may leave an empty directory. Never remove stored files.
@@ -632,6 +645,7 @@ impl Library {
         title: Option<&str>,
         request_key: Option<&str>,
         activate: bool,
+        hidden: bool,
         initialize: impl FnOnce(&SessionSummary, Option<&Path>, bool) -> Result<()>,
     ) -> Result<SessionSummary> {
         let default_project = if activate && project_id.is_none() { self.default_project()? } else { None };
@@ -650,6 +664,7 @@ impl Library {
                 return Ok(summary);
             }
             let mut record = self.new_record(project_id, title, SessionSource::Native);
+            record.hidden = hidden;
             if let Some(key) = request_key {
                 use std::fmt::Write;
                 let digest = ring::digest::digest(&ring::digest::SHA256,key.as_bytes());

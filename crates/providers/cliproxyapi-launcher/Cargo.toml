@@ -6,7 +6,9 @@ publish = false
 
 [features]
 gateway = ["dep:mercury-gateway"]
+video-frames = ["desktop", "mercury-desktop/video-frames"]
 desktop = ["dep:mercury-desktop"]
+pdf-pages = ["desktop", "mercury-desktop/pdf-pages"]
 embedded-herdr = ["desktop", "mercury-desktop/embedded-herdr"]
 
 [[bin]]

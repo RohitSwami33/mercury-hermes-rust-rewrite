@@ -595,8 +595,8 @@ impl Mercury {
         if sb.shows("gateway-health") {
             left = left.push(bar_item(if backend_ready { "pulse" } else { "warning" }, if backend_ready { tr("Backend ready") } else { tr("Backend unavailable") }.into(), tr("Backend"), Message::Statusbar(statusbar::Action::Backend), false, p));
         }
-        if sb.shows("workspace-cwd") && let Some(project) = self.chat_project() {
-            left = left.push(bar_item("folder-opened", project.name.clone(), tr("Change workspace"), Message::Navigate(Screen::Workspaces), false, p));
+        if sb.shows("workspace-cwd") && let Some((label, cwd)) = self.statusbar_workspace() {
+            left = left.push(bar_item("folder-opened", label, &cwd, Message::Navigate(Screen::Workspaces), false, p));
         }
         if sb.shows("agents") { left = left.push(bar_item("robot", tr("Agents").into(), tr("Open agents"), Message::Navigate(Screen::Agents), self.screen == Screen::Agents, p)); }
         if sb.shows("cron") { left = left.push(bar_item("watch", tr("Scheduled").into(), tr("Scheduled jobs"), Message::Navigate(Screen::Cron), self.screen == Screen::Cron, p)); }
@@ -647,6 +647,13 @@ impl Mercury {
     /// The provider settings the composer describes: a remote chat runs the gateway session's own
     /// model, not the one selected for this computer.
     pub(super) fn composer_config(&self) -> std::borrow::Cow<'_, Config> {
+        if let Some(channel) = self.channel_model() {
+            return std::borrow::Cow::Owned(Config {
+                model: channel.model.clone(),
+                kind: channel.provider_kind.unwrap_or(self.config.kind),
+                ..self.config.clone()
+            });
+        }
         match self.chat.remote_model.as_ref().filter(|_| self.chat.is_remote()) {
             Some(model) => std::borrow::Cow::Owned(Config {
                 model: model.clone(),
@@ -657,13 +664,27 @@ impl Mercury {
         }
     }
 
+    /// The channel route's own model, when the messaging chat this window opened overrides
+    /// the profile default. A local chat has no channel route to describe.
+    pub(super) fn channel_model(&self) -> Option<&chat_view::ChannelModel> {
+        self.chat.remote_channel.as_ref().filter(|_| self.chat.is_remote())
+    }
+
     pub(super) fn composer_options(&self) -> &mercury_engine::models::GenerationOptions {
         if self.chat.is_remote() { &self.chat.remote_options } else { &self.models.options }
     }
 
     pub(super) fn composer_model(&self) -> Option<std::borrow::Cow<'_, mercury_engine::models::Model>> {
         let config = self.composer_config();
-        self.models.model_for_group(&config.model, self.composer_options().provider_group.as_deref())
+        // A channel route's model is looked up in the group it was picked under, and an
+        // ungrouped pick stays ungrouped: the gateway cleared the group, so borrowing this
+        // window's group would hand the route capabilities it was not picked for. Only a chat
+        // with no channel route reads the profile's group.
+        let group = match self.channel_model() {
+            Some(channel) => channel.group.as_deref(),
+            None => self.composer_options().provider_group.as_deref(),
+        };
+        self.models.model_for_group(&config.model, group)
     }
 
     pub(super) fn context_window(&self) -> Option<u64> {
@@ -856,6 +877,9 @@ impl Mercury {
         let mut content = column![].height(Fill);
         if let Some(banner) = &self.banner { content = content.push(self.banner_view(banner)); }
         content = content.extend(self.workspace_repair_bar());
+        #[cfg(feature = "onboarding-guide")]
+        // Keep the editor at the same child index when a delayed guide reply arrives.
+        { content = content.push(column![].extend(onboarding::guide_panel(self))); }
         let portal = self.artwork.is_some();
         // The redesign's new chat is the composer alone, centred on the artwork.
         let fresh = self.history.turns.is_empty() && !self.running;
@@ -913,8 +937,13 @@ impl Mercury {
 
     pub(super) fn banner_view<'a>(&self, banner: &'a Banner) -> Element<'a, Message> {
         let p = palette(self.dark);
-        container(row![text(&banner.text).size(12).color(if banner.error { hex(0xcf222e) } else { p.muted }).width(Fill),
-            icon_button("close", tr("Dismiss"), Message::Dismiss, p)].spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
+        let mut actions = row![text(&banner.text).size(12).color(if banner.error { hex(0xcf222e) } else { p.muted }).width(Fill)];
+        if let Some(undo) = crate::archive_undo::available(self) {
+            actions = actions.push(button(text(tr("Undo")).size(12))
+                .on_press(Message::UndoArchive(undo.token.clone())).style(quiet_button));
+        }
+        container(actions.push(icon_button("close", tr("Dismiss"), Message::Dismiss, p))
+            .spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
             .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
     }
 
@@ -1151,9 +1180,35 @@ impl Mercury {
         status.push(text(label).size(12).color(p.muted)).push(Space::new().width(Fill))
             .push(button(text(tr("Cancel")).size(11)).on_press(Message::Voice(voice::Action::CancelRecord)).padding([3,6]).style(quiet_button)).into()
     }
+    /// The composer's model pill. A chat whose channel route overrides the profile names that
+    /// route's provider, so the model shown came from somewhere other than this window's picker.
+    fn model_pill<'a>(&'a self, label: &str, p: Palette) -> Element<'a, Message> {
+        let pill = button(row![text(label.to_owned()).size(12).color(p.muted), icon("chevron-down", 11, p.muted)].spacing(4).align_y(Alignment::Center))
+            .on_press(Message::Models(models::Action::Open)).padding([3, 7]).style(quiet_button);
+        match self.channel_model() {
+            Some(channel) => tooltip(pill, text(Self::channel_hint(channel)).size(11), tooltip::Position::Top).into(),
+            None => pill.into(),
+        }
+    }
+
+    /// The provider a channel route names on the composer's model pill.
+    pub(super) fn channel_hint(channel: &chat_view::ChannelModel) -> String {
+        crate::tr_format!("Channel route on {provider}", "渠道路由：{provider}", "通路路由：{provider}", provider = channel.provider)
+    }
+
+    /// A messaging chat keeps the name of a `/model` pick it can no longer run, so the composer
+    /// says why that name is not the profile's model.
+    fn channel_notice(&self, p: Palette) -> Option<Element<'_, Message>> {
+        let channel = self.channel_model()?;
+        if channel.available { return None; }
+        let reason = channel.reason.clone().unwrap_or_else(|| crate::tr_format!("This chat's saved model endpoint is unavailable.", "此聊天保存的模型端点已不可用。", "此聊天儲存的模型端點已無法使用。").into());
+        Some(row![icon("warning", 12, p.muted), text(reason).size(11).color(p.muted)].spacing(6).align_y(Alignment::Center).into())
+    }
+
     pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
+        let picking = self.picking_file();
         let slash_open = !slash::items(self).is_empty();
         let capturing_shortcut = self.shortcuts.is_capturing();
         let lines = self.composer.line_count().clamp(1, 7) as f32;
@@ -1162,7 +1217,7 @@ impl Mercury {
             .placeholder(composer_placeholder(self.current.as_ref().map(|c| c.id.as_str()), self.history.turns.is_empty())).font(appearance::font()).size(appearance::chat_size(13.0)).line_height(1.38).padding([4, 3]).height(height)
             .key_binding(move |press| {
                 use keyboard::key::Named;
-                if !matches!(press.status, text_editor::Status::Focused { .. }) { return None; }
+                if picking || !matches!(press.status, text_editor::Status::Focused { .. }) { return None; }
                 // While the slash popup is open it owns the arrows, Tab, Enter and Escape.
                 if slash_open && !press.modifiers.command() && !press.modifiers.shift() {
                     match press.key {
@@ -1177,7 +1232,7 @@ impl Mercury {
                 else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && press.modifiers.command() && press.modifiers.shift() { Some(text_editor::Binding::Custom(Message::QueueResume)) }
                 else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && press.modifiers.command() { Some(text_editor::Binding::Custom(Message::QueueCurrent)) }
                 else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && !press.modifiers.shift() { Some(text_editor::Binding::Custom(Message::Send)) }
-                else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::SHIFT { Some(text_editor::Binding::Paste) }
+                else if press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::SHIFT { Some(text_editor::Binding::Paste) }
                 else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::CTRL { Some(text_editor::Binding::Copy) }
                 else { text_editor::Binding::from_key_press(press) }
             }).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
@@ -1188,8 +1243,8 @@ impl Mercury {
         else if has_payload { action = action.on_press(Message::Send); }
         let shown = self.composer_config();
         let model = self.models.model_label(&shown);
-        let mut controls = row![button(row![text(short(model, 24)).size(12).color(p.muted), icon("chevron-down", 11, p.muted)].spacing(4).align_y(Alignment::Center))
-            .on_press(Message::Models(models::Action::Open)).padding([3, 7]).style(quiet_button)].spacing(4).align_y(Alignment::Center);
+        let pill = self.model_pill(&short(model, 24), p);
+        let mut controls = row![pill].spacing(4).align_y(Alignment::Center);
         if reasoning::supports(self) {
             controls=controls.push(container(button(row![text(reasoning::label(self)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press(Message::Reasoning(reasoning::Action::Open)).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
         }
@@ -1236,6 +1291,7 @@ impl Mercury {
         }
         if dictation_busy { dock=dock.push(self.dictation_status(p)); }
         if let Some(error)=&self.voice.error {dock=dock.push(text(error).size(11).color(p.muted));}
+        dock = dock.extend(self.channel_notice(p));
         if let Some(current) = &self.current {
             for entry in &self.chat.pending_queue {
                 let mut item = row![text(format!("{} · {}", entry.status, short(&entry.text, 100))).size(12).color(p.muted), Space::new().width(Fill)].spacing(6);
@@ -1575,6 +1631,79 @@ mod composer_focus_tests {
     }
 
     #[test]
+    fn shift_insert_pastes_only_in_an_available_composer() {
+        use iced::advanced::{clipboard, mouse, renderer::Headless, widget::operation::focusable};
+        use iced::keyboard::{self, Key, Modifiers, key::{Code, Named, Physical}};
+        use iced_runtime::{UserInterface, user_interface::Cache};
+
+        struct Draft;
+        impl clipboard::Clipboard for Draft {
+            fn read(&self, _: clipboard::Kind) -> Option<String> { Some("draft".into()) }
+            fn write(&mut self, _: clipboard::Kind, _: String) {}
+        }
+
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let chat = app.library.as_ref().unwrap().create_session(None, Some("Paste")).unwrap();
+            app.open_gateway_chat(chat.clone());
+            let mut renderer = iced::futures::executor::block_on(
+                iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+            ).unwrap();
+            for (picking, modifiers, paste) in [
+                (false, Modifiers::SHIFT, true),
+                (false, Modifiers::empty(), false),
+                (false, Modifiers::SHIFT | Modifiers::CTRL, false),
+                (true, Modifiers::SHIFT, false),
+            ] {
+                app.draft_files.picking = picking.then(|| (chat.id.clone(), app.run_id));
+                let mut ui = UserInterface::build(app.composer_view(), iced::Size::new(900., 180.), Cache::new(), &mut renderer);
+                ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(crate::COMPOSER_ID)));
+                let insert = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Insert), modified_key: Key::Named(Named::Insert),
+                    physical_key: Physical::Code(Code::Insert), location: keyboard::Location::Standard,
+                    modifiers, text: None, repeat: false,
+                });
+                let mut messages = Vec::new();
+                let _ = ui.update(&[insert], mouse::Cursor::Unavailable, &mut renderer, &mut Draft, &mut messages);
+                assert_eq!(messages.iter().any(|m| matches!(m,
+                    Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(text))) if text.as_str() == "draft"
+                )), paste, "picking={picking}, modifiers={modifiers:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn holding_enter_on_attach_cannot_accept_a_composer_suggestion() {
+        use iced::advanced::{clipboard, mouse, renderer::Headless, widget::operation::focusable};
+        use iced::keyboard::{self, Key, key::{Code, Named, Physical}};
+        use iced_runtime::{UserInterface, user_interface::Cache};
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let chat = app.library.as_ref().unwrap().create_session(None, Some("Pending picker")).unwrap();
+            app.open_gateway_chat(chat.clone());
+            app.composer = text_editor::Content::with_text("look at @");
+            assert!(!crate::slash::items(&app).is_empty());
+            let mut renderer = iced::futures::executor::block_on(
+                iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+            ).unwrap();
+            for picking in [true, false] {
+                app.draft_files.picking = picking.then(|| (chat.id.clone(), app.run_id));
+                let mut ui = UserInterface::build(app.composer_view(), iced::Size::new(900., 180.), Cache::new(), &mut renderer);
+                ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(crate::COMPOSER_ID)));
+                let enter = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+                    physical_key: Physical::Code(Code::Enter), location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(), text: None, repeat: true,
+                });
+                let mut messages = Vec::new();
+                let _ = ui.update(&[enter], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+                assert!(!messages.iter().any(|m| matches!(m, Message::Send | Message::Edit(_))));
+                assert_eq!(messages.iter().any(|m| matches!(m, Message::Slash(crate::slash::Action::Accept))), !picking);
+            }
+        });
+    }
+
+    #[test]
     fn only_the_focused_composer_handles_ime_commit_and_enter() {
         crate::interaction_tests::isolated_ui_test(|| {
             use iced::advanced::{clipboard, input_method, mouse, renderer::Headless, widget::operation::focusable};
@@ -1604,6 +1733,26 @@ mod composer_focus_tests {
                 assert_eq!(messages.iter().any(|m| matches!(m,
                     Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(value))) if value.as_str() == "中文"
                 )), focused);
+            }
+        });
+    }
+
+    #[cfg(feature = "onboarding-guide")]
+    #[test]
+    fn onboarding_guide_appearing_and_skipping_preserve_editor_focus() {
+        use mercury_onboarding_plugin::Action as Reply;
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            app.onboarding.open = false;
+            app.composer = iced::widget::text_editor::Content::with_text("First prompt");
+            let mut tree = Tree::new(app.chat().as_widget());
+            editor_state(&mut tree).unwrap().focus();
+            for action in [Reply::Start, Reply::Skip] {
+                app.onboarding.guide = app.onboarding.guide.apply(app.library.as_ref().unwrap().root(), action).unwrap();
+                assert_eq!(onboarding::guide_panel(&app).is_some(), action == Reply::Start);
+                tree.diff(app.chat().as_widget());
+                assert!(editor_state(&mut tree).unwrap().is_focused());
+                assert_eq!(app.composer.text(), "First prompt");
             }
         });
     }

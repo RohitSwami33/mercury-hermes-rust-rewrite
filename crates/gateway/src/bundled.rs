@@ -8,6 +8,10 @@ use std::{net::SocketAddr, path::Path, process::ExitCode};
 
 pub use mercury_gateway_core::capture_report_environment;
 
+/// Offline, typed delivery evidence only. No device registration or listener.
+#[cfg(feature = "signal-delivery")]
+pub use mercury_signal_plugin as signal_delivery;
+
 pub struct Gateway;
 
 const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
@@ -33,6 +37,7 @@ fn configure_optimization(config: &mut GatewayConfig) {
 fn configure_stock_plugins(config: &mut GatewayConfig) {
     configure_optimization(config);
     config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
+    config.worker_plugin = Some(mercury_kanban_plugin::PLUGIN);
     config.teams_plugin = Some(stock_plugins::TeamsPlugin {
         load: mercury_teams_plugin::load,
         initialize: mercury_teams_plugin::initialize,

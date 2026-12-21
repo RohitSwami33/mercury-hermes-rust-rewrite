@@ -14,8 +14,10 @@ harness = false
 [features]
 openai-server = ["dep:mercury-openai-plugin"]
 acp = ["dep:mercury-acp-plugin"]
+signal-delivery = ["dep:mercury-signal-plugin"]
 warlock = ["mercury-gateway-core/warlock"]
-default = ["reliquary", "optimization"]
+default = ["reliquary", "optimization", "kanban-github"]
+kanban-github = ["mercury-kanban-plugin/github-checks"]
 optimization = ["dep:mercury-optimization-plugin"]
 reliquary = ["mercury-gateway-core/reliquary", "dep:mercury-reliquary-plugin"]
 timeline = ["dep:mercury-timeline-plugin", "dep:mercury-engine", "dep:serde_json"]
@@ -28,8 +30,10 @@ anyhow.workspace = true
 mercury-gateway-core = { path = "core" }
 mercury-discord-plugin = { path = "../plugins/discord" }
 mercury-telegram-plugin = { path = "../plugins/telegram" }
+mercury-signal-plugin = { path = "../plugins/signal", optional = true }
 mercury-slack-plugin = { path = "../plugins/slack" }
 mercury-teams-plugin = { path = "../plugins/teams" }
+mercury-kanban-plugin = { path = "../plugins/kanban" }
 mercury-whatsapp-plugin = { path = "../plugins/whatsapp" }
 mercury-timeline-plugin = { path = "../plugins/timeline", optional = true }
 mercury-engine = { path = "../engine", optional = true }

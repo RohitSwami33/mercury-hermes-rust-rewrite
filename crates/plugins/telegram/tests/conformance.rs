@@ -590,6 +590,139 @@ async fn rich_replies_finalize_a_private_topic_draft_with_its_reply_anchor() {
     gateway.shutdown().await.unwrap();
 }
 
+async fn reject_rich_part(part: usize, reason: &'static str) {
+    let (_root, model, fixture, gateway) = opening().await;
+    fixture.api.lock().unwrap().reject_rich = Some((part, reason));
+    let mut settings = fixture.settings(false);
+    settings["rich_messages"] = json!(true);
+    settings["drafts"] = json!(true);
+    model.set_waiting_reply(&format!("**first** {}\n{} **second**", "a".repeat(3000), "b".repeat(3000)));
+    let mut input = message(130, 42, "steer wait");
+    input["message"]["message_thread_id"] = json!(7);
+    fixture.queue(vec![input]);
+    fixture.create(&gateway, settings).await;
+    until(|| !model.requests().is_empty()).await;
+    model.release_waiting_turn();
+    status(&gateway, |value| value["deliveries"].as_array().unwrap().iter().any(|row|
+        row["part"] == part && row["part_state"] == "rejected"
+    )).await;
+    let writes = fixture.requests("sendRichMessage");
+    assert_eq!(writes.len(), part + 1);
+    assert!(writes.iter().all(|call| call["chat_id"] == 42 && call["message_thread_id"] == 7));
+    assert_eq!(writes[0]["reply_parameters"]["message_id"], 330);
+    assert!(writes[0]["rich_message"]["html"].as_str().unwrap().contains("first"));
+    if part == 1 {
+        assert!(writes[1].get("reply_parameters").is_none());
+        assert!(writes[1]["rich_message"]["html"].as_str().unwrap().contains("second"));
+    }
+    assert!(fixture.requests("sendMessage").is_empty());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn lost_private_topic_does_not_resend_a_confirmed_part_or_downgrade_the_destination() {
+    reject_rich_part(1, "Bad Request: message thread not found").await;
+}
+
+#[tokio::test]
+async fn a_missing_reply_anchor_is_not_a_formatting_error() {
+    reject_rich_part(0, "Bad Request: message to be replied not found").await;
+}
+
+#[tokio::test]
+async fn rich_format_rejection_can_retry_in_place_with_the_same_anchor() {
+    let (_root, _model, fixture, gateway) = opening().await;
+    fixture.api.lock().unwrap().reject_rich = Some((0, "Bad Request: can't parse entities"));
+    let mut settings = fixture.settings(false);
+    settings["rich_messages"] = json!(true);
+    let mut input = message(139, 42, "**keep this**");
+    input["message"]["message_thread_id"] = json!(7);
+    fixture.queue(vec![input]);
+    fixture.create(&gateway, settings).await;
+    wait_for_sent_replies(&gateway, 1).await;
+    assert_eq!(fixture.requests("sendRichMessage").len(), 1);
+    let writes = fixture.requests("sendMessage");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["chat_id"], 42);
+    assert_eq!(writes[0]["message_thread_id"], 7);
+    assert_eq!(writes[0]["reply_parameters"]["message_id"], 339);
+    assert_eq!(writes[0]["text"], "answer **keep this**");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_typed_group_reply_to_a_voice_note_stays_text_in_its_topic() {
+    let (_root, model, fixture, gateway) = opening().await;
+    let mut settings = fixture.settings(false);
+    settings["access"]["rooms"]["-100123"]["spoken_replies"] = json!(true);
+    settings["access"]["scope"]["spoken_reply_default"] = json!("voice_notes");
+    let mut input = forum_message(140, 9, "keep this typed");
+    input["message"]["reply_to_message"] = json!({
+        "message_id":301, "from":{"id":BOT,"is_bot":true}, "voice":{"file_id":"quoted"}
+    });
+    fixture.queue(vec![input]);
+    fixture.create(&gateway, settings).await;
+    wait_for_sent_replies(&gateway, 1).await;
+    assert_eq!(model.requests().len(), 1);
+    let writes = fixture.requests("sendMessage");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["chat_id"], -100123);
+    assert_eq!(writes[0]["message_thread_id"], 9);
+    assert_eq!(writes[0]["reply_parameters"]["message_id"], 340);
+    assert!(writes[0]["text"].as_str().unwrap().contains("keep this typed"));
+    assert!(fixture.requests("sendVoice").is_empty());
+    assert!(fixture.requests("getFile").is_empty());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_cancels_the_unbound_album_once_and_only_in_the_original_topic() {
+    stop_before_binding(false).await;
+}
+
+#[tokio::test]
+async fn a_bare_operator_stop_cancels_addressed_media_in_a_forum_topic() {
+    stop_before_binding(true).await;
+}
+
+async fn stop_before_binding(forum: bool) {
+    let (_root, model, fixture, gateway) = opening().await;
+    let mut settings = fixture.settings(false);
+    settings["access"]["operators"] = json!(["42"]);
+    let album = |update, topic, file| {
+        let mut item = if forum { forum_message(update, topic, "") } else { message(update, 42, "") };
+        if forum {
+            item["message"]["caption"] = json!("@fixture_bot photo");
+            item["message"]["caption_entities"] = json!([{"type":"mention","offset":0,"length":12}]);
+        }
+        let body = item["message"].as_object_mut().unwrap();
+        body.remove("text");
+        body.insert("message_thread_id".into(), json!(topic));
+        body.insert("media_group_id".into(), json!(file));
+        body.insert("photo".into(), json!([{"file_id":file, "file_size":4}]));
+        item
+    };
+    for file in ["old", "other", "new"] {
+        fixture.api.lock().unwrap().files.insert(file.into(), b"data".to_vec());
+    }
+    let mut stop = if forum { forum_message(152, 7, "/stop") } else { message(152, 42, "/stop") };
+    stop["message"]["message_thread_id"] = json!(7);
+    fixture.queue(vec![album(150, 7, "old"), album(151, 8, "other"), stop.clone(), album(153, 7, "new")]);
+    fixture.queue(vec![stop]);
+    fixture.create(&gateway, settings).await;
+    wait_for_sent_replies(&gateway, 2).await;
+    let mut files: Vec<_> = fixture.requests("getFile").into_iter().map(|req| req["file_id"].clone()).collect();
+    files.sort_by_key(|value| value.to_string());
+    assert_eq!(files, [json!("new"), json!("other")]);
+    assert_eq!(model.requests().len(), 2);
+    let writes = fixture.requests("sendMessage");
+    for (topic, anchor) in [(7, 353), (8, 351)] {
+        assert!(writes.iter().any(|reply| reply["message_thread_id"] == topic
+            && reply["reply_parameters"]["message_id"] == anchor));
+    }
+    gateway.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn an_owner_notification_can_use_a_verified_home_without_starting_a_turn() {
     let (_root, model, fixture, gateway) = opening().await;

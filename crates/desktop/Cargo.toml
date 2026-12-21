@@ -10,20 +10,27 @@ path = "src/main.rs"
 
 [features]
 warlock = ["mercury-gateway/warlock", "mercury-engine/warlock"]
-default = ["reliquary"]
+default = ["reliquary", "onboarding-guide"]
+onboarding-guide = ["dep:mercury-onboarding-plugin"]
+pdf-pages = ["dep:mercury-document-plugin"]
 reliquary = ["mercury-gateway/reliquary", "dep:mercury-reliquary-plugin"]
 embedded-herdr = ["mercury-engine/embedded-herdr"]
 ui-test = []
+video-frames = ["dep:mercury-video-plugin"]
 
 [dependencies]
 global-hotkey = "0.10"
 anyhow.workspace = true
 mercury-engine = { path = "../engine" }
+mercury-document-plugin = { path = "../plugins/document", optional = true }
 mercury-library = { path = "../library" }
 mercury-telegram = { path = "../telegram" }
+mercury-onboarding-plugin = { path = "../plugins/onboarding", optional = true }
+mercury-video-plugin = { path = "../plugins/video", optional = true }
 mercury-gateway = { path = "../gateway", default-features = false }
 mercury-reliquary-plugin = { path = "../plugins/reliquary", features = ["native"], optional = true }
 iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "tokio", "x11", "wayland", "linux-theme-detection", "markdown", "image-without-codecs", "svg", "canvas"] }
+mundy = { version = "0.2.3", default-features = false, features = ["async-io", "reduced-motion"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 async-channel.workspace = true
 tokio-util.workspace = true
@@ -40,6 +47,7 @@ cpal = "0.16"
 directories = "6"
 ring = "0.17"
 regex = "1"
+unicode-normalization = "0.1"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 url = "2"
@@ -57,8 +65,8 @@ raw-window-handle = "0.6"
 # `#[cfg_attr(test, mutants::skip)]` marks code the tests can never reach: the clipboard is an OS
 # call, so a mutant of it cannot be told apart from the real thing in CI.
 mutants = "0.0.3"
-# Exercise the optional Warlock path in tests and mutation checks.
-mercury-desktop = { path = ".", features = ["warlock"] }
+# Exercise optional integrations in tests and mutation checks.
+mercury-desktop = { path = ".", default-features = false, features = ["warlock", "video-frames", "pdf-pages"] }
 mercury-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }
 iced_core = "0.14"
 iced_runtime = "0.14"

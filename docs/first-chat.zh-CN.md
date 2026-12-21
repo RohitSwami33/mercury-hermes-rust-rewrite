@@ -2,6 +2,8 @@
 
 [文档目录](INDEX.md) · [English](first-chat.md) · [繁體中文](first-chat.zh-TW.md)
 
+在欢迎页面选择“开始引导”，练习提问或添加附件。引导不会向聊天记录写入消息。选择“跳过引导”后，可从命令面板打开欢迎页面，选择“继续引导”。
+
 ## 安装并切换到简体中文
 
 从 [下载页面](../README.md#downloads) 获取适合你电脑的安装包。Windows x64 运行安装程序，搭载 Apple 芯片的 Mac 打开 DMG 并将 Mercury 拖到“应用程序”，Linux x86_64 可使用 DEB 包或压缩包。如果目标电脑无法访问下载页面，可先在另一台电脑上下载，再把安装包复制过去。Linux 用户请先备好[系统依赖](../README.md#about-the-downloads)。

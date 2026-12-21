@@ -5,6 +5,7 @@ pub(crate) use i18n::tr_format;
 mod ui;
 mod session_catalog;
 mod session_order;
+use command_center::archive_undo;
 mod motion;
 mod free_tier;
 mod wayland;
@@ -480,8 +481,8 @@ enum Message {
     Files(files::Action), Git(git::GitMessage), Import(imports::Message), Close,
     SystemTheme(iced::theme::Mode), SystemThemePoll, ToggleSidebar, ToggleChatSearch, FlipPanes, ToggleLayout, ToggleAttach, DragWindow,
     SettingsView(settings::View), ToggleSettingsNavigation, HandoffTick,
-    /// A frame while a floating surface's reveal is in flight (motion.rs).
-    Frame(std::time::Instant),
+    /// System motion changes and frames during a floating surface's reveal.
+    Motion(motion::Event),
     WindowMinimized(u64, Option<bool>),
     SettingsSearch(String), ProfileSetting(profile_settings::Action), Checkpoint(checkpoint_ui::Action),
     Terminal(terminal::Action), OpenAgentTerminal(String), Artifacts(artifacts::Message), Scheduled(scheduled::Action), Messaging(messaging::Message), LocalGateway(local_gateway::Action), Backup(backup::Action),
@@ -489,7 +490,8 @@ enum Message {
     ToggleBackdrop, BackdropLoaded(Result<iced::widget::image::Handle,String>),
     DraftIdle(u64), IntroSize(iced::Size),
     QueueCurrent, QueueResume, QueuePause,
-    SessionMenu(String), TogglePin(String), ArchiveSession(String, bool),
+    SessionMenu(String), TogglePin(String), ArchiveSession(String, bool), UndoArchive(String),
+    ArchiveUndoDone(String, Result<serde_json::Value, String>),
     MessageMenu(u64, usize, usize), Resend(u64, usize), ToggleToolRun(u64, usize, usize, bool), TogglePinnedSection, ToggleAgentChats(String), ToggleFolder(String),
     ComposerMenu, ComposerCut, ComposerCopy, ComposerPaste, ComposerSelectAll, PasteIntoComposer(u64, u64, Option<String>),
     CatalogPinned(u64, String, bool, Result<serde_json::Value, String>),
@@ -540,12 +542,12 @@ impl fmt::Debug for Message {
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
             Self::SystemTheme(_) => "SystemTheme", Self::SystemThemePoll => "SystemThemePoll", Self::ToggleSidebar => "ToggleSidebar", Self::ToggleChatSearch => "ToggleChatSearch", Self::FlipPanes => "FlipPanes",
             Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
-            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::WindowFrame(_)=>"WindowFrame", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalBackground(_)=>"PortalBackground", Self::ColorPicker(_)=>"ColorPicker", Self::PortalArtwork(_)=>"PortalArtwork", Self::PortalLayout { .. }=>"PortalLayout", Self::Connection(_)=>"Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::UsageFrames(_)=>"UsageFrames", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Frame(_) => "Frame", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
+            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::WindowFrame(_)=>"WindowFrame", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalBackground(_)=>"PortalBackground", Self::ColorPicker(_)=>"ColorPicker", Self::PortalArtwork(_)=>"PortalArtwork", Self::PortalLayout { .. }=>"PortalLayout", Self::Connection(_)=>"Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::UsageFrames(_)=>"UsageFrames", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Motion(_) => "Motion", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
             Self::Terminal(_) => "Terminal", Self::OpenAgentTerminal(_) => "OpenAgentTerminal", Self::Artifacts(_) => "Artifacts",
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
             Self::QueueCurrent => "QueueCurrent", Self::QueueResume => "QueueResume", Self::QueuePause => "QueuePause",
-            Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) => "ArchiveSession",
+            Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) | Self::UndoArchive(_) | Self::ArchiveUndoDone(..) => "ArchiveSession",
             Self::MessageMenu(..) => "MessageMenu", Self::Resend(..) => "Resend", Self::ToggleToolRun(..) => "ToggleToolRun", Self::TogglePinnedSection => "TogglePinnedSection", Self::ToggleAgentChats(_) => "ToggleAgentChats", Self::ToggleFolder(_) => "ToggleFolder",
             Self::ComposerMenu => "ComposerMenu", Self::ComposerCut => "ComposerCut", Self::ComposerCopy => "ComposerCopy", Self::ComposerPaste => "ComposerPaste", Self::ComposerSelectAll => "ComposerSelectAll", Self::PasteIntoComposer(..) => "PasteIntoComposer",
             Self::CatalogPinned(..) => "CatalogPinned", Self::PinDrag(_) => "PinDrag", Self::FreeTier(action) => return write!(f, "{action:?}"), Self::PinMoved(..) => "PinMoved", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ToggleAgentsMenu => "ToggleAgentsMenu", Self::PickAgent(_) => "PickAgent", Self::ToggleThinking(..) => "ToggleThinking", Self::PasteImageCheck(..) => "PasteImageCheck", Self::PastedImage(..) => "PastedImage", Self::ArchiveFilter(_) => "ArchiveFilter", Self::SessionOrder(_) => "SessionOrder",
@@ -563,7 +565,7 @@ impl fmt::Debug for Message {
 }
 
 struct Approval { call: ToolCall, generation: u64 }
-struct Banner { text: String, error: bool }
+struct Banner { text: String, error: bool, undo: Option<archive_undo::Archived> }
 
 /// Connection mode, gateway route and profile folder.
 type ProjectOwner = (connections::Mode, String, Option<PathBuf>);
@@ -589,7 +591,7 @@ struct Mercury {
     config: Config, screen: Screen, search: String, workspace_path: String,
     workspace_rename: Option<(String, String)>,
     archive_results: Option<(ArchiveScope, Vec<(String, String)>)>,
-    banner: Option<Banner>, approvals: Vec<Approval>, chat: chat_view::View, tls_prompt: Option<tls_prompt::Prompt>,
+    banner: Option<Banner>, archive_restore: Option<archive_undo::Archived>, approvals: Vec<Approval>, chat: chat_view::View, tls_prompt: Option<tls_prompt::Prompt>,
     run_id: u64, running: bool, stopping: bool, follow_stream: bool, chat_scroll: Option<widget::scrollable::AbsoluteOffset>, chat_anchor: Option<chat_scroll::Anchor>, pending_scroll_restore: bool, scroll_restore_epoch: u64, rename: Option<String>, project_folder: project_folder::Picker<ProjectOwner>,
     portal_login: Option<portal::DeviceLogin>, portal_cancel: Option<CancellationToken>, portal_starting: bool, portal_id: u64,
     files: files::Files, git: git::GitPanel, imports: imports::ImportPanel, terminal: terminal::TerminalPane, artifacts: artifacts::Artifacts,
@@ -656,7 +658,7 @@ impl Mercury {
             config: Preferences::load(), screen: Screen::Chat, search: String::new(), workspace_path: String::new(),
             workspace_rename: None,
             archive_results: None,
-            banner: None, approvals: vec![], chat: chat_view::View::default(), tls_prompt: None, run_id: 0, running: false, stopping: false,
+            banner: None, archive_restore: None, approvals: vec![], chat: chat_view::View::default(), tls_prompt: None, run_id: 0, running: false, stopping: false,
             follow_stream: true, chat_scroll: None, chat_anchor: None, pending_scroll_restore: false, scroll_restore_epoch: 0, rename: None, project_folder: Default::default(), portal_login: None, portal_cancel: None, portal_starting: false, portal_id: 0,
             files: files::Files::new(), git: git::GitPanel::new(PathBuf::new()), imports: imports::ImportPanel::default(), terminal: terminal::TerminalPane::new(), artifacts: artifacts::Artifacts::default(),
             dark: false, sidebar_open: true, flipped: false, right_pane: None, layout_menu: false, attach_menu: false,
@@ -794,7 +796,7 @@ impl Mercury {
         // The main window's id, for the native preview webview (window::latest can run before it opens).
         let window=iced::window::open_events().map(|id|Message::WindowId(Some(id)));
         let window = if window_frame::INTEGRATED { Subscription::batch([window, window_frame::subscription()]) } else { window };
-        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,goal,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(paste_image_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), if self.reveal.animating() { iced::window::frames().map(Message::Frame) } else { Subscription::none() }, self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, usage_frames::subscription(self), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
+        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,goal,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(paste_image_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), self.reveal.subscription().map(Message::Motion), self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, usage_frames::subscription(self), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
     }
     /// Read the clipboard's image and attach it. `fallback_to_text` pastes the clipboard's text
     /// when it holds no image (the menu); the Ctrl+V listener passes false.
@@ -818,9 +820,9 @@ impl Mercury {
             self.tls_prompt = Some(prompt);
             return;
         }
-        self.banner = Some(Banner { text, error: true });
+        self.banner = Some(Banner { text, error: true, undo: None });
     }
-    fn note(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: false }); }
+    fn note(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: false, undo: None }); }
     /// Dismiss the notice the press belongs to, leaving the other one in place.
     fn dismiss(&mut self, message: Message) {
         if matches!(message, Message::DismissRecovery) { self.recovery_notice = None; } else { self.banner = None; }
@@ -1006,6 +1008,8 @@ impl Mercury {
         // Discarded callbacks cannot release their slots in the next draft.
         self.draft_files.pending = 0;
         self.draft_files.picking = None;
+        #[cfg(feature = "video-frames")]
+        { self.draft_files.video = None; }
     }
     fn visible_session(&self, summary: &SessionSummary) -> bool {
         !hides_as_draft(self.fresh_draft, self.chat.is_remote(),
@@ -1019,7 +1023,7 @@ impl Mercury {
         if self.connections.config.mode != connections::Mode::Local { self.create_gateway_chat(); return; }
         if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before opening another tab.")); return; }
         self.voice.stop_all();
-        if self.current.as_ref().is_some_and(|summary| draft_surface(summary, &self.history))
+        if self.current.as_ref().is_some_and(|summary| tabs::draft_surface(summary, &self.history))
             && self.composer.text().trim().is_empty() && self.draft_files.files.is_empty()
             && self.draft_files.pending == 0
             && self.current.as_ref().is_some_and(|current| current.project_id.as_deref() == self.project.as_ref().map(|project| project.id.as_str())) {
@@ -1047,6 +1051,10 @@ impl Mercury {
         )
     }
     fn send(&mut self) -> Task<Message> {
+        // Enter can repeat before the native attachment picker takes focus.
+        if self.picking_file() {
+            return Task::none();
+        }
         let prompt = self.composer.text().trim().to_owned();
         self.send_prompt(prompt, true)
     }
@@ -1058,7 +1066,7 @@ impl Mercury {
         self.submit_gateway_prompt(prompt, from_composer)
     }
     fn palette_context(&self) -> commands::Context {
-        commands::Context { running: self.running, composer_has_text: !self.composer.text().trim().is_empty(), queued: self.chat.pending_queue.iter().any(|entry| entry.status == "parked"), terminal_visible: self.right_pane == Some(RightPane::Terminal) }
+        commands::Context { can_attach: self.can_attach_file(), running: self.running, composer_has_text: !self.composer.text().trim().is_empty(), queued: self.chat.pending_queue.iter().any(|entry| entry.status == "parked"), terminal_visible: self.right_pane == Some(RightPane::Terminal) }
     }
     fn refresh_palette_context(&mut self) {
         let context = self.palette_context();
@@ -1072,10 +1080,9 @@ impl Mercury {
             Command::Settings => self.update(Message::Navigate(Screen::Provider)),
             Command::Capabilities => self.update(Message::Navigate(Screen::Tools)),
             Command::Artifacts => self.update(Message::Navigate(Screen::Artifacts)),
-            Command::Routines => self.update(Message::Navigate(Screen::Cron)),
-            Command::Starmap => self.update(Message::Navigate(Screen::Starmap)),
+            Command::Navigate(screen) => self.update(Message::Navigate(screen)),
             Command::OpenFolder => self.open_folder_as_project(),
-            Command::SessionsImport => self.update(Message::Navigate(Screen::Import)),
+            Command::AttachFile => widget::operation::focus(COMPOSER_ID).chain(self.attachment_action(attachments::Action::Choose)),
             Command::Models => self.update(Message::SettingsView(settings::View::Models)),
             Command::Accounts => self.update(Message::SettingsView(settings::View::Accounts)),
             Command::About => self.update(Message::Navigate(Screen::About)),
@@ -1083,7 +1090,6 @@ impl Mercury {
             Command::ToggleStatusbar=>self.update(Message::Statusbar(statusbar::Action::ToggleVisible)),
             Command::ToggleHud=>self.update(Message::Hud(hud::Action::Toggle)),
             Command::TogglePet=>self.update(Message::Overlay(overlays::Action::TogglePet)),
-            Command::PetGallery=>{ let open = self.update(Message::Navigate(Screen::Pets)); open }
             Command::FlipPanes => self.update(Message::FlipPanes),
             Command::Files => self.update(Message::Navigate(Screen::Files)),
             Command::Review => self.update(Message::Navigate(Screen::Git)),
@@ -1104,7 +1110,7 @@ impl Mercury {
                 if pressed && self.modifiers.command() { return self.tab_action(Action::Close(id)); }
                 if self.current.as_ref().is_some_and(|current| current.id == id) {
                     self.screen = Screen::Chat; self.tabs.active = Some(id.clone()); self.tabs.menu = None;
-                    self.fresh_draft = self.current.as_ref().is_some_and(|summary| draft_surface(summary, &self.history));
+                    self.fresh_draft = self.current.as_ref().is_some_and(|summary| tabs::draft_surface(summary, &self.history));
                     self.refresh_archived_availability();
                 } else {
                     if self.running { self.note(tr("Stop the current response before switching session tabs.")); return Task::none(); }
@@ -1211,6 +1217,7 @@ impl Mercury {
         self.modifiers = match &event { keyboard::Event::KeyPressed { modifiers, .. } | keyboard::Event::KeyReleased { modifiers, .. } | keyboard::Event::ModifiersChanged(modifiers) => *modifiers };
         if self.shortcuts.is_capturing() { return self.shortcuts.update(shortcuts::Message::Capture(event)).map(Message::Shortcuts); }
         if self.vault.has_dialog() && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return profiles::with_owner(self, |app| vault::update(app, vault::Message::Cancel)); }
+        if onboarding::unobstructed(self) && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return onboarding::escape(self, event); }
         if (self.voice.recording || self.voice.authorizing || self.voice.finishing) && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) {
             if status == iced::event::Status::Ignored { return self.voice_update(voice::Action::CancelRecord); }
             return Task::none();
@@ -1250,7 +1257,7 @@ impl Mercury {
             Action::FlipPanes => self.update(Message::FlipPanes),
                 Action::OpenFolder => self.palette_command(commands::Command::OpenFolder),
                 Action::PinSession => self.current.as_ref().map(|current| current.id.clone()).map(|id| self.update(Message::TogglePin(id))).unwrap_or_else(Task::none),
-                Action::ArchiveSession => self.current.as_ref().map(|current| (current.id.clone(), !current.archived)).map(|(id, archived)| self.update(Message::ArchiveSession(id, archived))).unwrap_or_else(Task::none),
+                Action::ArchiveSession | Action::UndoArchive => archive_undo::shortcut(self, action),
                 Action::SearchSessions => { self.sidebar_open = true; self.chat_search = true; widget::operation::focus("mercury-session-search") }
                 Action::FocusComposer => {
                     if self.screen != Screen::Chat || self.layout_menu || self.attach_menu { return Task::none(); }
@@ -1264,7 +1271,6 @@ impl Mercury {
             };
         }
         if self.tray.open && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.update(Message::Tray(tray::Action::Close)); }
-        if self.onboarding.open && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.update(Message::Onboarding(onboarding::Action::Close)); }
         if self.usage_stats.dialog && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.update(Message::UsageStats(usage_stats::Action::Close)); }
         // The portal Library's open image: Escape steps back, the arrows walk the images.
         if status == iced::event::Status::Ignored && self.artwork.is_some() && self.screen == Screen::Artifacts
@@ -1292,7 +1298,7 @@ impl Mercury {
     /// Every update, then keep the native HTML preview in line with the UI.
     fn update_synced(&mut self, message: Message) -> Task<Message> {
         let bounds = matches!(message, Message::WebviewBounds(_) | Message::WindowId(_));
-        let now = if let Message::Frame(at) = message { at } else { std::time::Instant::now() };
+        let now = if let Message::Motion(event) = message { self.reveal.update(event) } else { std::time::Instant::now() };
         let task = self.update(message);
         let stream_mode = self.stream_pacing_mode();
         self.stream_mode.send_if_modified(|old| {
@@ -1551,7 +1557,7 @@ impl Mercury {
                 self.session_menu = None;
                 if self.current.as_ref().is_some_and(|current| current.id == id) {
                     self.screen = Screen::Chat;
-                    self.fresh_draft = self.current.as_ref().is_some_and(|summary| draft_surface(summary, &self.history));
+                    self.fresh_draft = self.current.as_ref().is_some_and(|summary| tabs::draft_surface(summary, &self.history));
                     self.refresh_archived_availability();
                 }
                 else if let Some(summary) = self.find_chat(&id) {
@@ -1727,58 +1733,11 @@ impl Mercury {
                 }
                 Err(error) => self.error(crate::tr_format!("Could not update session pin: {error}", "无法更改置顶状态：{error}", "無法變更釘選狀態：{error}")),
             },
-            Message::ArchiveSession(id, archived) => {
-                let is_current = self.current.as_ref().is_some_and(|current| current.id == id);
-                if self.running && is_current { self.note(tr("Stop the current response before archiving this session.")); return Task::none(); }
-                if is_current && self.draft_files.archiving(&id, self.run_id) { self.note(tr("This chat is still being archived.")); return Task::none(); }
-                if archived && is_current && self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before archiving this session.")); return Task::none(); }
-                if archived && is_current && self.draft_files.picking(&id, self.run_id) { self.note(tr("Finish choosing the attachment before archiving this session.")); return Task::none(); }
-                if is_current && let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
-                let summary = self.find_chat(&id).or_else(|| (!self.chat.is_remote()).then(|| self.library.as_ref().and_then(|library| library.session(&id).ok())).flatten());
-                if summary.as_ref().is_some_and(|summary| summary.source == SessionSource::Native) {
-                    match self.set_gateway_archive(id.clone(), archived) {
-                        Ok(task) => {
-                            if archived && is_current { self.draft_files.archive_pending = Some((id, self.run_id)); }
-                            return task;
-                        }
-                        Err(error) => self.error(error),
-                    }
-                    return Task::none();
-                }
-                if !self.chat.is_remote() && let Some(library) = &self.library {
-                    match library.set_archived(&id, archived) {
-                        Ok(_) => {
-                            self.session_menu = None;
-                            if archived && is_current {
-                                self.current = None; self.session = None; self.history = History::default(); self.rebuild_markdown();
-                                self.composer = text_editor::Content::new();
-                                self.draft_files = attachments::DraftFiles::default();
-                                self.archive_filter = ArchiveFilter::Active; self.search.clear(); self.create_chat();
-                            }
-                            self.refresh_sessions();
-                        }
-                        Err(error) => self.error(crate::tr_format!("Could not archive session: {error:#}", "无法归档会话：{error:#}", "無法封存工作階段：{error:#}")),
-                    }
-                }
-            }
+            Message::UndoArchive(id) => return archive_undo::undo(self, &id),
+            Message::ArchiveUndoDone(token, result) => archive_undo::finished(self, &token, result),
+            Message::ArchiveSession(id, archived) => return archive_undo::archive(self, id, archived),
             Message::CatalogSessionChanged(epoch, id, archived, result) if epoch == self.run_id => {
-                if self.draft_files.archiving(&id, epoch) { self.draft_files.archive_pending = None; }
-                match result {
-                    Ok(_) => {
-                        let is_current = self.current.as_ref().is_some_and(|current| current.id == id);
-                        self.session_menu = None;
-                        if archived && is_current {
-                            self.current = None; self.session = None; self.history = History::default(); self.rebuild_markdown();
-                            self.composer = text_editor::Content::new();
-                            self.draft_files = attachments::DraftFiles::default();
-                            self.archive_filter = ArchiveFilter::Active; self.search.clear(); self.create_chat();
-                        } else if is_current && let Some(current) = &mut self.current {
-                            current.archived = false;
-                        }
-                        self.refresh_sessions();
-                    }
-                    Err(error) => self.error(crate::tr_format!("Could not archive session: {error}", "无法归档会话：{error}", "無法封存工作階段：{error}")),
-                }
+                archive_undo::changed(self, epoch, id, archived, result);
             },
             Message::CatalogPinned(..) | Message::CatalogSessionChanged(..) | Message::PinMoved(..) => {},
             Message::RenameFor(id) => {
@@ -2226,7 +2185,7 @@ impl Mercury {
             Message::WindowMinimized(revision, minimized) => {
                 if revision == self.visibility_revision { self.minimized = minimized.unwrap_or(false); }
             }
-            Message::Frame(_) => {}
+            Message::Motion(_) => {}
             // The choice the user made, not a flip of the default: a failure arriving later must not
             // turn an opened run's toggle into a fold.
             Message::ToggleToolRun(epoch, turn, start, open) => {
@@ -2644,11 +2603,6 @@ impl Mercury {
     }
 }
 
-fn draft_surface(summary: &SessionSummary, history: &History) -> bool {
-    history.turns.is_empty() && summary.title == "New chat"
-        && matches!(summary.source, mercury_library::SessionSource::Native | mercury_library::SessionSource::LegacyRust)
-}
-
 fn expand_path(value: &str) -> PathBuf {
     if (value == "~" || value.starts_with("~/")) && let Some(home) = std::env::var_os("HOME") {
         return Path::new(&home).join(value.trim_start_matches('~').trim_start_matches('/'));
@@ -3057,7 +3011,7 @@ mod project_folder_tests {
             assert!(app.recovery.is_some(), "an abandoned run leaves a notice");
             app.screen = Screen::Provider;
             app.settings_view = settings::View::Gateways;
-            app.banner = Some(Banner { text: "startup failed".into(), error: true });
+            app.banner = Some(Banner { text: "startup failed".into(), error: true, undo: None });
             let main = app.webview.window.expect("startup reserves the main window");
             app.main_window_ready = false;
             let _ = app.update(Message::WindowId(Some(main)));
@@ -3084,7 +3038,7 @@ mod project_folder_tests {
     fn dismissing_one_notice_leaves_the_other() {
         isolated_ui_test(|| {
             let (mut app, _boot) = Mercury::new();
-            app.banner = Some(Banner { text: "startup failed".into(), error: true });
+            app.banner = Some(Banner { text: "startup failed".into(), error: true, undo: None });
             app.recovery_notice = Some("recovered".into());
             let _ = app.update(Message::DismissRecovery);
             assert!(app.recovery_notice.is_none());

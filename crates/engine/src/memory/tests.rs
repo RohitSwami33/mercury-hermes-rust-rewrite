@@ -552,3 +552,21 @@ fn related_guidance_matches_exact_selected_names() {
     add_tool_guidance(&mut unrelated, Some(&builtin));
     assert_eq!(unrelated, before);
 }
+
+#[test]
+fn transfers_hold_the_same_lock_as_native_edits_for_one_portable_note() -> Result<()> {
+    use fs2::FileExt;
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("memories");
+    assert!(MemoryStore::lock_for_import(&dir, "../other").is_err());
+    assert!(!dir.exists());
+    for name in ["MEMORY.md", "USER.md"] {
+        let guard = MemoryStore::lock_for_import(&dir, name)?;
+        let path = dir.join(format!("{name}.lock"));
+        let second = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        assert!(FileExt::try_lock_exclusive(&second).is_err());
+        drop(guard);
+        FileExt::try_lock_exclusive(&second)?;
+    }
+    Ok(())
+}

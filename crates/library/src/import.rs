@@ -30,6 +30,7 @@ mod lineage;
 use lineage::{Lineage, Origin};
 #[cfg(test)]
 mod lineage_tests;
+mod memory;
 mod preview;
 mod routines;
 mod settings;

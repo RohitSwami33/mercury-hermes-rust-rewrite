@@ -282,10 +282,34 @@ have verified the imported conversations, workspaces and attachments.
 
 ### Review imported profile files and routines
 
-The persona (`SOUL.md`) and note files (`memories/`) are copied into the
-Mercury profile and listed in `copied`. A file Mercury already holds with
-different text is left alone and comes back in `pending`, with a reason asking
-the operator to merge the two. An empty Mercury file is filled in.
+The import preview records the exact versions of the persona, notes and
+settings. Preview again if any of them changes. Mercury leaves the source
+profile intact.
+
+| Source | Forward import |
+| --- | --- |
+| `SOUL.md` | Copy the reviewed persona once. An existing local persona keeps precedence. |
+| `memories/MEMORY.md` and `memories/USER.md` | Copy each enabled store separately. The destination's [memory provider](../gateway/README.md#profile-memory-provider) controls which notes reach a chat. |
+| Reliquary | Records, shared project grants and approved identity stay with their original owners. Enroll and grant access separately. |
+| External or plugin memory | Provider records, credentials and configuration stay behind. Choose a supported provider and reconnect it in Memory settings. |
+| Other files, links and invalid text | Check `pending` for items requiring manual review. Databases, locks and old note backups never become live notes. |
+
+A source with `memory` in `agent.disabled_toolsets` or the provider set to
+`off` transfers no notes. A default destination switches to `off`. Check
+`pending` if the destination already chose another provider. The two built-in
+note switches work independently.
+
+Mercury lists identical files in `copied`. It can fill a whitespace placeholder
+on first import. A zero-byte file counts as explicitly cleared. A private receipt
+records that a file was accepted, without recording its contents. A later import
+leaves changed, cleared or removed files alone and reports them in `pending`.
+Merge by hand if you want to bring those notes back.
+
+A native backup keeps the persona and both Markdown files as manual recovery
+copies. Inspect `memory_recovery_files` and `memory_scope` in the recovery
+folder's `manifest.json`. Restore leaves the current provider, persona and
+notes untouched. Archives created before a deletion can still contain the old
+text. Protect those archives and remove them separately if necessary.
 
 A skill disabled in the source stays behind. Each enabled skill folder becomes
 a managed-skill review, listed in `reviews`. Nothing
@@ -339,7 +363,10 @@ so callers can show the operator what stayed behind.
 
 The preview checks platform sections in `config.yaml` and legacy
 `gateway.json`, plugin enablement lists, known package directories and
-`.env` variable names. It records explicit enablement, recognized chat
+`.env` variable names. The same package names work in lists and under
+`plugins/`, including `platforms/lark`, `weixin-platform` and `qqbot`.
+Feishu and Lark share one review row that lists each detected location.
+The preview records explicit enablement, recognized chat
 policies and the sizes of user lists. It identifies private fields such
 as `home_channel` and `account_id` by name. Confirm their values in the
 original profile. Correct malformed `gateway.json` and repeat the preview.
@@ -356,6 +383,42 @@ and [transport qualification requirements](../gateway/ADAPTER_CONTRACT.md#packag
   archive preserves the selected lineage for inspection.
 - The gateway supports `projects.delete`. Move chats that depend on the
   project's workspace or memory before deleting it. See the [gateway API](../gateway/README.md#supported-operations).
+
+## Install a profile distribution
+
+A distribution is a directory or repository whose root holds `distribution.yaml`. `Library::install_distribution` publishes a new profile from it, and `Library::update_distribution` refreshes that profile from the source the manifest records.
+
+```rust
+# use mercury_library::Library;
+let library = Library::open("/srv/profiles")?;
+let report = library.install_distribution("github.com/acme/research-bot", Some("research"))?;
+println!("wrote {:?}, kept {:?}", report.written, report.kept);
+# Ok::<(), anyhow::Error>(())
+```
+
+| Profile-relative path | Ownership | On install | On update |
+| --- | --- | --- | --- |
+| `SOUL.md`, `mcp.json` and every other authored file | Managed | Written | Replaced |
+| `config.yaml` | Overridden | Written | Kept once the profile has one; `force_config` takes the author's copy |
+| `cron/jobs.json` | Managed | Merged by job id, stored trimmed; a newly shipped job arrives paused | Same, and each job keeps the installer's enabled or paused state and run record |
+| `skills/<category>/<name>/` | Managed | Staged as a complete folder | Refresh pristine files, retire unchanged removed files and keep local additions and edits. Refuse a collision with another installed skill before writing. |
+| `memories/`, `sessions/`, `logs/`, `workspace/`, `home/`, `backups/`, `uploads/`, `cache/`, `local/`, `plugin-data/`, `state-snapshots/` | Preserved | Never read | Never touched |
+| `.env`, `auth.json`, `accounts-oauth.json`, `.mercury-storage-key` and its `.lock`, and `state.db` / `mercury.db` with their `-wal`, `-shm` and `-journal` sidecars, at any depth | Preserved | Never read | Never touched |
+| `mercury-profile-identity.json` | Preserved | Never written: the installer mints the profile's id | Never replaced, even when the manifest claims the file |
+
+A database lookalike such as `mercury.db.notes` is an ordinary file the distribution may own. A protected name is compared without regard to case, because a case-insensitive filesystem cannot tell `CONFIG.YAML` from `config.yaml`: the same shipped name is protected under any spelling, credential stores included, and a reserved file is written under the spelling the profile already holds rather than beside it. `distribution_owned` in the manifest narrows the authored roots. An install from a directory records its canonical path as the source, so an update does not depend on the working directory the install was run from. An empty or absent list inherits `SOUL.md`, `config.yaml`, `mcp.json`, `skills`, `cron`, `distribution.yaml` and `.env.template`; every other entry under `cron/` is scheduler state and stays local. A declared root takes the spelling the distribution ships, so a manifest written on a case-insensitive filesystem that says `CONFIG.YAML` for a shipped `config.yaml` is the operator's `config.yaml` everywhere, and two shipped names for one declared root are refused.
+
+A destination is written once: a manifest that names a folder and a file inside it (`cron` beside `cron/jobs.json`) plans the file once, so the merged store is never copied over. The payload is planned and validated before the first write, so a link in the distribution or at a managed path in the profile, a shipped path where the profile holds a file (or the reverse), or a cron store that cannot be merged refuses the whole install and publishes no profile. An install finishes in a staging folder beside the profiles and is published with one move, so a refused payload can be retried from the same source.
+
+A skill update compares each file with its last distributed SHA-256 digest in the installed manifest. If both copies changed, `profile update` keeps the local file and lists its path under `review` in JSON. Compare it with the source before reconciling the copies. Copy the author's version into place and update again to accept it. A missing baseline on an older profile is treated conservatively. Forcing configuration never forces skill edits.
+
+A distribution proposes one atomic batch of up to 32 managed edits. Larger batches are refused before publication. For a matching active, unprotected managed import with the same original guide, `managed_reviews` lists pending review IDs. Inspect the diff and approve or reject it in the existing skill review UI. The active managed revision remains unchanged until approval. Local-only references stay out of the proposal. Plugin catalog documents remain with their owner. No timeline plugin is required.
+
+Retry an interrupted update from the same source. Staging stays outside discovery. If the old folder was moved aside and publication did not finish, Mercury restores it before retrying. If the new folder already landed, it stays live. The previous backup is retained under `.recovered-skill-*` for inspection. Editing a restored reference leaves that backup unchanged. An unrelated occupied backup path stops the update.
+
+The report lists profile-relative paths and job and review IDs without file contents. It never reads `.env`, and the manifest's environment requirements reach the profile as `.env.EXAMPLE`, which an existing `.env` always shadows.
+
+The manifest keeps the authored `name`, `version`, `description`, `author`, `license` and `hermes_requires` fields plus the `source` it was installed from and `installed_at`. It travels with the profile folder, so a rename and an export/import keep it. `hermes_requires` is reported and not enforced: Mercury's release line is not the upstream Hermes one, so a comparison would refuse every distribution authored for upstream.
 
 ## Run the tests
 

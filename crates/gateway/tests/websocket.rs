@@ -1002,14 +1002,12 @@ async fn foreground_chat_switches_release_only_that_viewers_old_attachments() {
     gateway.shutdown().await.unwrap();
 }
 
-#[cfg(feature = "reliquary")]
 struct PortableGateway {
     process: tokio::process::Child,
     endpoint: Value,
     home: std::path::PathBuf,
 }
 
-#[cfg(feature = "reliquary")]
 impl PortableGateway {
     const TOKEN: &str = "stock-plugin-test-token-for-local-gateway";
     const IO_TIMEOUT_SECS: u64 = 60;
@@ -1045,6 +1043,7 @@ impl PortableGateway {
         client
     }
 
+    #[cfg(feature = "reliquary")]
     async fn private_request(&self, method: &str, params: Value) -> Value {
         use mercury_gateway::{client::{ClientOptions, GatewayClient}, owner};
         let control = owner::discover(&self.home).await.unwrap().unwrap();
@@ -1055,6 +1054,7 @@ impl PortableGateway {
         result
     }
 
+    #[cfg(feature = "reliquary")]
     async fn rewind(&self, session_id: &str, keep_turns: usize) -> Value {
         use mercury_gateway::{client::{ClientOptions, GatewayClient}, owner};
         let control = owner::discover(&self.home).await.unwrap().unwrap();
@@ -1073,6 +1073,7 @@ impl PortableGateway {
         changed
     }
 
+    #[cfg(feature = "reliquary")]
     async fn reconcile_memory(&self) -> Value {
         self.private_request("plugins.memory.sync", json!({})).await
     }
@@ -1867,6 +1868,9 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert!(store.is_dir(), "the shared store root belongs to all profiles");
 }
 
+#[path = "websocket/profile_notes.rs"]
+mod profile_notes;
+
 #[tokio::test]
 async fn disabled_memory_ignores_broken_enrollment_and_profile_notes() {
     use mercury_engine::settings::ProfileSettings;
@@ -1989,7 +1993,27 @@ async fn ticket_auth_is_single_use_and_boundaries_fail_closed() {
     // Stock clients read -32601 as "this gateway lacks the method", on either connection.
     let mut legacy = Client::legacy(&gateway).await;
     assert_eq!(legacy.call("python.exec", json!({})).await["error"]["code"], -32601);
-    let refused = legacy.call("profiles.list", json!({})).await;
+    // The mobile client opens its agent before it has a session handle.
+    for params in [
+        json!({"include_sessions":true}),
+        json!({"profile":"default","include_sessions":true}),
+    ] {
+        let listed = legacy.ok("profiles.list", params).await;
+        assert_eq!(listed["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["profiles"][0]["name"], "default");
+    }
+    let caps = legacy.ok("groups.capabilities", json!({})).await;
+    assert_eq!(caps["methods"], json!([]));
+    assert_eq!(caps["driver"], false);
+    for method in ["profiles.list", "groups.capabilities"] {
+        let reply = legacy.call(method, json!({"profile":"another"})).await;
+        assert_eq!(reply["error"]["data"]["reason"], "unsupported_profile");
+    }
+    for method in ["groups.list_all", "groups.create", "profiles.create", "projects.tree"] {
+        let reply = legacy.call(method, json!({"name":"blocked"})).await;
+        assert!(reply.get("error").is_some(), "{method}: {reply}");
+    }
+    let refused = legacy.call("profiles.describe", json!({})).await;
     assert_eq!(refused["error"]["code"], 4001);
     assert_eq!(refused["error"]["data"]["reason"], "unsupported_control");
     legacy.socket.close(None).await.unwrap();
@@ -1997,6 +2021,41 @@ async fn ticket_auth_is_single_use_and_boundaries_fail_closed() {
     let mut unsafe_config = GatewayConfig::new(root.path(), provider.config());
     unsafe_config.bind = "0.0.0.0:0".parse().unwrap();
     assert!(Gateway::start(unsafe_config).await.is_err());
+}
+
+#[tokio::test]
+async fn mobile_chat_commands_are_limited_to_the_attached_profile_owner() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut owner = Client::legacy(&gateway).await;
+    let session = owner.ok("session.create", json!({"title":"Mobile commands"})).await;
+    let sid = session["session_id"].as_str().unwrap();
+    let mut completion = owner.ok("complete.slash", json!({"session_id":sid,"text":"/"})).await;
+    let items = completion["items"].as_array_mut().unwrap();
+    let mut names: Vec<_> = items.iter().map(|item| item["text"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["/compact", "/compress", "/status"]);
+
+    for name in ["status", "compact"] {
+        let result = owner.ok("command.dispatch", json!({"session_id":sid,"name":name})).await;
+        assert_eq!(result["type"], "exec");
+    }
+    let result = owner.ok("session.compress", json!({"session_id":sid})).await;
+    assert_eq!(result["status"], "noop");
+    for (method, params) in [
+        ("command.dispatch", json!({"session_id":sid,"name":"archive"})),
+        ("session.compress", json!({"session_id":sid,"action":"keep_alive"})),
+        ("session.compress", json!({"session_id":sid,"profile":"another"})),
+    ] {
+        assert!(owner.call(method, params).await.get("error").is_some(), "{method}");
+    }
+    let mut unattached = Client::legacy(&gateway).await;
+    let result = unattached.call("session.compress", json!({"session_id":sid})).await;
+    assert_eq!(result["error"]["data"]["reason"], "not_attached");
+    unattached.socket.close(None).await.unwrap();
+    owner.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -4552,6 +4611,33 @@ async fn resolving_one_unknown_member_resolves_the_whole_execution_after_restart
     }
     client.ok("prompt.submit", json!({"session_id":sid,"text":"after resolution"})).await;
     assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "complete");
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mobile_hidden_chat_keeps_active_session_and_visibility_on_retry() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::legacy(&gateway).await;
+    let visible = client.ok("session.create", json!({"title":"Visible"})).await;
+    let params = json!({"hidden":true,"follow_profile_config":true,"close_on_disconnect":false,
+        "title":"Mobile","profile":"default","request_id":"mobile-hidden"});
+    let hidden = client.ok("session.create", params.clone()).await;
+    let sid = hidden["session_id"].as_str().unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
+    assert!(library.session(sid).unwrap().hidden);
+    assert_eq!(library.active_session().unwrap().unwrap().id, visible["session_id"]);
+    assert_eq!(client.ok("session.create", params.clone()).await["session_id"], sid);
+    let conflict = json!({"title":"Mobile","request_id":"mobile-hidden"});
+    assert!(client.call("session.create", conflict).await.get("error").is_some());
+    for extra in [json!({"yolo":true}), json!({"model":"override"}), json!({"hidden":false})] {
+        let mut invalid = params.clone();
+        invalid.as_object_mut().unwrap().remove("request_id");
+        invalid.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(client.call("session.create", invalid).await.get("error").is_some());
+    }
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
