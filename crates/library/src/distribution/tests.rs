@@ -472,7 +472,7 @@ New.
     // Another writer recreates the destination with a file of its own before the publish lands.
     write_files(&dest, &[("concurrent.txt", "written by another writer")]);
 
-    let error = format!("{:#}", swap_in(&fresh, &dest, &old, retired).unwrap_err());
+    let error = format!("{:#}", swap_in(&fresh, &dest, &old, retired, &local_tree(&old, "retired").unwrap()).unwrap_err());
     assert!(error.contains("could not be moved back"), "the restore failure is reported: {error}");
     assert!(error.contains("is kept at"), "the recovery path is reported: {error}");
 
@@ -1789,3 +1789,6 @@ fn a_clone_that_git_refuses_is_an_error() {
     let error = format!("{:#}", Staged::clone(&temporary.path().join("absent").to_string_lossy()).unwrap_err());
     assert!(error.contains("Could not clone"), "{error}");
 }
+
+#[path = "tests/bundles.rs"]
+mod bundles;
