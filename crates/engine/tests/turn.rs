@@ -670,7 +670,11 @@ async fn setup_with(model: axum::routing::MethodRouter<Requests>) -> (Config, Re
 async fn approval_streams_real_clock_returns_result_and_reopens() {
     let (config, seen) = setup().await;
     let dir = tempdir().unwrap();
-    manual(dir.path());
+    let timeout_s = 90;
+    mercury_engine::settings::ProfileSettings::update(dir.path(),
+        json!({"approval_mode":"manual","approval_timeout":timeout_s}).as_object().unwrap()).unwrap();
+    let deadline = || chrono::Utc::now().timestamp_millis() + timeout_s * 1000;
+    let earliest = deadline();
     let mut session = Session::open(dir.path()).unwrap();
     assert!(Session::open(dir.path()).is_err());
     let (tx, rx) = async_channel::unbounded();
@@ -682,7 +686,8 @@ async fn approval_streams_real_clock_returns_result_and_reopens() {
     let mut pieces = 0;
     while let Ok(event) = rx.recv().await {
         match event {
-            Event::Approval { call, answer, .. } => {
+            Event::Approval { call, answer, expires_ms } => {
+                assert!((earliest..=deadline()).contains(&expires_ms));
                 assert_eq!(call.name, "get_current_time");
                 assert_eq!(seen.lock().unwrap().len(), 1);
                 answer.send(true).await.unwrap();
