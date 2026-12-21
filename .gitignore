@@ -10,3 +10,6 @@ dist/
 
 # Development Compose secrets
 /.env
+
+__pycache__/
+*.pyc

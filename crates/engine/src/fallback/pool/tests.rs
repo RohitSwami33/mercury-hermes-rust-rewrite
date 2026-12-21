@@ -144,7 +144,7 @@ async fn long_lived_chat_reclaims_the_preferred_key_and_never_reuses_a_rejected_
     let observed = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = observed.clone();
     let app = Router::new()
-        .route("/v1/models",get(||async { Json(json!({"data":[{"id":"selected","owned_by":"fixture"}]})) }))
+        .route("/v1/models",get(||async { Json(json!({"data":[{"id":"selected","owned_by":"fixture","context_length":32768}]})) }))
         .route("/v1/chat/completions",post(move |headers:HeaderMap, Json(request):Json<Value>| {
             let seen = seen.clone();
             async move {
@@ -171,22 +171,30 @@ async fn long_lived_chat_reclaims_the_preferred_key_and_never_reuses_a_rejected_
     enable(profile.path(), &base);
     let original = save(profile.path(), &base, "first", "fixture-primary");
     let backup = save(profile.path(), &base, "second", "fixture-backup");
+    let route = Provider::new(original.clone()).unwrap();
+    let window = crate::context::budget(&route, 100_000).await;
+    assert_eq!(window, 24_576);
     let mut session = Session::open_channel(&dir, profile.path()).unwrap();
     let (tx, _rx) = async_channel::unbounded();
     let turn = async |session: &mut Session| {
-        session
-            .turn(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            session.turn(
                 original.clone(),
                 "Continue".into(),
                 tx.clone(),
                 CancellationToken::new(),
-            )
+            ),
+        )
             .await
+            .expect("A rejected route must finish or fall back without looping")
             .unwrap();
         assert_eq!(session.history().turns.last().unwrap().model, "selected");
     };
     turn(&mut session).await;
     turn(&mut session).await;
+    assert_eq!(crate::context::budget(&route, 100_000).await, window,
+        "quota recovery must not relearn the token window");
     let preferred = Provider::new(original.clone()).unwrap().cooldown_identity();
     assert!(cooling(&preferred));
     // Expire just this isolated fixture's entry, with no timer or other test affected.

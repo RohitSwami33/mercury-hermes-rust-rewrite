@@ -132,6 +132,127 @@ fn stock_continuations_keep_one_visible_reply_and_preserve_a_real_stop() {
 }
 
 #[test]
+fn a_hidden_prompt_starts_its_own_turn_unless_it_nudges_or_continues_a_stop() {
+    assert!(starts_hidden_turn("[Heartbeat] check the queue", false), "a heartbeat after a live reply opens its own turn");
+    assert!(!starts_hidden_turn("[Heartbeat] check the queue", true), "a heartbeat behind a stopped reply continues it");
+    assert!(!starts_hidden_turn("[System: the reply was cut off; continue.]", false), "a recovery nudge never opens a boundary");
+    assert!(!starts_hidden_turn("   [System: continue.]", true), "leading space still marks a nudge");
+    assert!(starts_hidden_turn("  [Heartbeat]", false), "leading space does not make a heartbeat a nudge");
+}
+
+#[test]
+fn a_hidden_heartbeat_after_a_completed_answer_keeps_the_answer_on_its_own_turn() {
+    let heartbeat = "[Heartbeat] Check the queue.";
+    let snap = json!({"running": true, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER", "display_metadata": {"submission_id": "a1"}},
+        {"role": "user", "text": heartbeat, "display_kind": "hidden", "display_metadata": {"submission_id": "h1"}}
+    ], "inflight": {"user": heartbeat, "display_kind": "hidden", "assistant": "", "display_metadata": {"submission_id": "h1"}}});
+    let history = history(&snap).unwrap();
+    assert_eq!(history.turns.len(), 2, "the heartbeat is its own turn, not appended to the answer");
+    assert_eq!(history.turns[0].prompt, "compare the two options");
+    assert_eq!(history.turns[0].status, Status::Complete, "the earlier answer keeps its status");
+    assert!(history.turns[0].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "ORIGINAL ANSWER")), "the earlier answer keeps its text");
+    assert_eq!(history.turns[1].prompt, "", "the hidden prompt stays private");
+    assert!(!history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::User { .. })), "no phantom user message");
+    assert_eq!(history.turns[1].status, Status::Running, "the running flag lands on the heartbeat, not the answer");
+}
+
+#[test]
+fn a_recovery_nudge_after_a_hidden_prompt_keeps_the_boundary_without_a_user_row() {
+    let snap = json!({"running": false, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER"},
+        {"role": "user", "text": "[Heartbeat] Check the queue.", "display_kind": "hidden"},
+        {"role": "user", "text": "[System: the reply was cut off; continue.]", "display_kind": "hidden"},
+        {"role": "assistant", "text": "LATER REPLY"}
+    ]});
+    let history = history(&snap).unwrap();
+    assert_eq!(history.turns.len(), 2, "the heartbeat opens one turn; the nudge opens none");
+    assert_eq!(history.turns[1].prompt, "", "the heartbeat prompt stays private");
+    assert!(history.turns.iter().flat_map(|turn| &turn.entries).all(|entry| !matches!(entry, Entry::User { .. })), "no phantom user message");
+    assert!(history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "LATER REPLY")), "the heartbeat's reply groups into its turn");
+}
+
+#[test]
+fn a_completed_heartbeat_keeps_the_older_reply_complete_and_rebuilds_once() {
+    let snap = json!({"running": false, "latest_outcome": {"status": "complete"}, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER"},
+        {"role": "user", "text": "[Heartbeat] Check the queue.", "display_kind": "hidden"},
+        {"role": "assistant", "text": "LATER REPLY"}
+    ]});
+    let first = history(&snap).unwrap();
+    assert_eq!(first, history(&snap).unwrap(), "a refresh rebuilds the same transcript; the new output appears once");
+    assert_eq!(first.turns.len(), 2);
+    assert_eq!(first.turns[0].status, Status::Complete, "the older reply stays complete");
+    assert_eq!(first.turns[1].status, Status::Complete, "the heartbeat's outcome lands on its own turn");
+}
+
+#[test]
+fn a_refresh_keeps_the_streamed_prefix_of_a_live_hidden_heartbeat() {
+    let heartbeat = "[Heartbeat] Check the queue.";
+    let snap = json!({"running": true, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER"},
+        {"role": "user", "text": heartbeat, "display_kind": "hidden", "display_metadata": {"submission_id": "h1"}}
+    ], "inflight": {"user": heartbeat, "display_kind": "hidden", "assistant": "Che", "display_metadata": {"submission_id": "h1"}}});
+    let history = history(&snap).unwrap();
+    assert_eq!(history.turns.len(), 2, "the heartbeat keeps its own turn");
+    assert_eq!(history.turns[0].status, Status::Complete, "the answer keeps its status");
+    assert!(history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "Che")), "the already-streamed prefix is reconciled into the heartbeat turn");
+    assert_eq!(history.turns[1].prompt, "", "the hidden prompt stays private");
+    assert_eq!(history.turns[1].status, Status::Running, "the running flag lands on the heartbeat");
+}
+
+#[test]
+fn a_live_hidden_heartbeat_without_its_saved_row_gets_a_promptless_target() {
+    let heartbeat = "[Heartbeat] Check the queue.";
+    let snap = json!({"running": true, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER"}
+    ], "inflight": {"user": heartbeat, "display_kind": "hidden", "assistant": "Che", "display_metadata": {"submission_id": "h1"}}});
+    let history = history(&snap).unwrap();
+    assert_eq!(history.turns.len(), 2, "the live heartbeat gets its own target");
+    assert_eq!(history.turns[0].status, Status::Complete, "the prior answer is not marked Running");
+    assert_eq!(history.turns[1].prompt, "", "the live target is promptless");
+    assert!(!history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::User { .. })), "no phantom user message");
+    assert!(history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "Che")), "the partial text is reconciled");
+    assert_eq!(history.turns[1].status, Status::Running);
+}
+
+#[test]
+fn a_second_live_heartbeat_without_ids_does_not_reuse_the_first_completed_turn() {
+    let snap = json!({"running": true, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER"},
+        {"role": "user", "text": "[Heartbeat] Check the queue.", "display_kind": "hidden"},
+        {"role": "assistant", "text": "HEARTBEAT RESULT"}
+    ], "inflight": {"user": "[Heartbeat] Recheck the queue.", "display_kind": "hidden", "assistant": "Che"}});
+    let history = history(&snap).unwrap();
+    assert_eq!(history.turns.len(), 3, "the second heartbeat gets its own turn instead of reusing the first");
+    assert_eq!(history.turns[1].status, Status::Complete, "the first heartbeat stays complete");
+    assert!(history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "HEARTBEAT RESULT")), "the first heartbeat keeps its answer");
+    assert_eq!(history.turns[2].prompt, "", "the second heartbeat's live target is promptless");
+    assert!(history.turns[2].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "Che")), "the second heartbeat's prefix is reconciled");
+    assert_eq!(history.turns[2].status, Status::Running);
+}
+
+#[test]
+fn a_live_heartbeat_without_ids_still_matches_an_unanswered_saved_row() {
+    let heartbeat = "[Heartbeat] Check the queue.";
+    let snap = json!({"running": true, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER"},
+        {"role": "user", "text": heartbeat, "display_kind": "hidden"}
+    ], "inflight": {"user": heartbeat, "display_kind": "hidden", "assistant": "Che"}});
+    let history = history(&snap).unwrap();
+    assert_eq!(history.turns.len(), 2, "the unfinished saved heartbeat row is still the live target");
+    assert!(history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "Che")), "the streamed prefix reconciles into it");
+    assert_eq!(history.turns[1].prompt, "", "the hidden prompt stays private");
+}
+
+#[test]
 fn a_stored_session_without_a_title_reads_as_the_composer_placeholder() {
     let root = tempfile::tempdir().unwrap();
     let title = |row: Value| remote_summary(root.path(), "view", &row).unwrap().title;
@@ -467,7 +588,31 @@ fn a_refusal_message_names_the_keys_the_gateway_refused() {
         .contains("[detail: queued is not a boolean]"));
     assert_eq!(describe_error("session.list", &refused(json!({"reason":"invalid_params"}))),
         "session.list: invalid_params", "a bare reason adds nothing to the message");
-    assert_eq!(describe_error("session.list", &ClientError::Timeout), "session.list: gateway request timed out");
+    let mut diagnostics = Vec::new();
+    let private = refused(json!({"detail":"private content"}));
+    assert!(request_notice("session.list", &private, &mut diagnostics).contains("private content"));
+    assert!(diagnostics.is_empty());
+}
+
+#[test]
+fn transport_notices_keep_wire_details_in_local_diagnostics() {
+    for (failure, expected) in [
+        (ClientError::Timeout, "The gateway did not respond in time. Check whether the request went through before trying again."),
+        (ClientError::NotConnected, "Gateway disconnected"),
+        (ClientError::Unauthorized, "The gateway session expired. Sign in again in Settings › Gateways."),
+        (ClientError::Cancelled, "The request was cancelled."),
+        (ClientError::Transport("invalid gateway origin"), "invalid gateway origin"),
+    ] {
+        let mut diagnostics = Vec::new();
+        assert_eq!(request_notice("session.list", &failure, &mut diagnostics), expected);
+        assert_eq!(String::from_utf8(diagnostics).unwrap(), format!("session.list: {failure}\n"));
+    }
+    for language in [crate::i18n::Language::Simplified, crate::i18n::Language::Traditional] {
+        crate::i18n::activate(Some(language));
+        let message = describe_error("prompt.submit", &ClientError::Timeout);
+        assert!(!message.is_ascii() && !message.contains("prompt.submit"));
+    }
+    crate::i18n::activate(None);
 }
 
 #[tokio::test]
@@ -1140,6 +1285,35 @@ async fn a_terminal_page_never_needs_a_socket_or_returns_an_invalid_continuation
     assert_eq!(listing["sessions"], json!([{"id":"one"}]));
 }
 
+fn mixed_or_cycling_page(request: &Value, limit: u64) -> Value {
+    let params = &request["params"];
+    if params["query"] == "mixed" {
+        let (rows, next) = match params["cursor"].as_str() {
+            None => (json!([{"session_id":"A"}, {"title":"unusable"}, {"id":"x".repeat(257)}]), json!("more")),
+            Some("more") => {
+                assert_eq!(limit, 2);
+                (json!([{"id":"A"}, {"session_id":"B","id":"old"}]), json!("last"))
+            }
+            Some("last") => {
+                assert_eq!(limit, 1);
+                (json!([{"id":"C"}]), Value::Null)
+            }
+            _ => panic!("unexpected continuation"),
+        };
+        json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":rows,"next_cursor":next}})
+    } else {
+        assert_eq!(params["picker"], true);
+        assert_eq!(params["include_hidden"], true);
+        let (rows, cursor) = match params["cursor"].as_str() {
+            None => (json!([{"id":"first"},{"id":"second"}]), "page-a"),
+            Some("page-a") => (json!([{"id":"second"},{"id":"third"}]), "page-b"),
+            Some("page-b") => (json!([{"id":"fourth"}]), "page-a"),
+            other => panic!("unexpected cursor {other:?}"),
+        };
+        json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":rows,"next_cursor":cursor}})
+    }
+}
+
 #[tokio::test]
 async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
     use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
@@ -1157,16 +1331,8 @@ async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
                             "sessions":[{"id":"hit"}],"next_cursor":"10"}})
                     } else if request["method"] != "session.list" || params["scope"] != "stored" || !(1..=200).contains(&limit) {
                         json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4001,"message":"invalid_params"}})
-                    } else if params["query"] == "cycle" {
-                        assert_eq!(params["picker"], true);
-                        assert_eq!(params["include_hidden"], true);
-                        let (rows, cursor) = match params["cursor"].as_str() {
-                            None => (json!([{"id":"first"},{"id":"second"}]), "page-a"),
-                            Some("page-a") => (json!([{"id":"second"},{"id":"third"}]), "page-b"),
-                            Some("page-b") => (json!([{"id":"fourth"}]), "page-a"),
-                            other => panic!("unexpected cursor {other:?}"),
-                        };
-                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":rows,"next_cursor":cursor}})
+                    } else if matches!(params["query"].as_str(), Some("mixed" | "cycle")) {
+                        mixed_or_cycling_page(&request, limit)
                     } else if matches!(params["query"].as_str(), Some("shift" | "overlap" | "moving" | "empty")) {
                         let page = params["cursor"].as_str().unwrap_or("0").parse::<usize>().unwrap();
                         assert!(page < 6, "unbounded overlap");
@@ -1218,6 +1384,11 @@ async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
     let cycle = agent.request("session.list", json!({"scope":"stored","query":"cycle","include_hidden":true,"limit":12})).await.unwrap();
     assert_eq!(ids(&cycle), ["first","second","third","fourth"]);
     assert!(cycle["next_cursor"].is_null(), "a cycle never becomes a continuation");
+    let mixed = agent.request("session.list", json!({"query":"mixed","limit":3})).await.unwrap();
+    let summaries = mixed["sessions"].as_array().unwrap().iter()
+        .map(|row| remote_summary(root.path(), "fixture", row).unwrap().id).collect::<Vec<_>>();
+    assert_eq!(summaries, ["A", "B", "C"]);
+    assert!(mixed["next_cursor"].is_null());
     let repeated = agent.request("session.list", json!({"query":"duplicate","limit":8})).await.unwrap();
     assert_eq!(ids(&repeated), ["same"]);
     assert!(repeated["next_cursor"].is_null());
@@ -1292,4 +1463,28 @@ async fn attaching_a_stock_session_reaches_the_gateway_instead_of_answering_noth
 
     let local = Connection::new(root.path().to_owned(), Route::Local, Config::default());
     assert!(local.attach_session("saved").await.is_ok(), "a local chat needs no attach");
+}
+
+#[tokio::test]
+async fn prepared_snapshots_keep_authority_and_drop_wire_history() {
+    let wire = json!({
+        "messages": [{"role":"user", "text":"one"}],
+        "inflight":{"user":"two", "assistant":"partial"},
+        "running":true, "last_sequence":32, "prompts":[{"prompt_id":"ask"}]
+    });
+    let expected = history(&wire).unwrap();
+    let Update::Snapshot { fields, history: Ok(stock) } = prepare_snapshot(wire).await else { panic!("missing stock history") };
+    assert_eq!(*stock, expected);
+    assert_eq!(fields["last_sequence"], 32);
+    assert_eq!(fields["prompts"][0]["prompt_id"], "ask");
+    assert!(fields.get("messages").is_none() && fields.get("inflight").is_none());
+    assert!(fields.get("native_history").is_none());
+    let Update::Snapshot { fields, history: Ok(native) } = prepare_snapshot(json!({
+        "native_history": expected, "messages": [{"role":"user","text":"different"}]
+    })).await else { panic!("missing native history") };
+    assert_eq!(*native, expected);
+    assert_eq!(fields.get("native_history"), Some(&Value::Null));
+    assert!(fields.get("messages").is_none());
+    assert!(matches!(prepare_snapshot(json!({"native_history":false,"messages":[]})).await,
+        Update::Snapshot { history: Err(_), .. }));
 }

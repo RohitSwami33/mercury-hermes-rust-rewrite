@@ -31,9 +31,13 @@ const MAX_STREAM_BYTES: usize = 16 * 1_048_576;
 const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
 
+mod audio;
 mod checkpoints;
 pub(crate) use checkpoints::RefitRequired;
+mod missing_model;
 mod inference;
+mod limits;
+mod dialing;
 pub(crate) use responses_reasoning::clear_replay;
 mod responses_reasoning;
 
@@ -512,25 +516,24 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
             Status::Interrupted => Some("[The user stopped this reply before it finished.]"),
             Status::Failed(_) => Some("[This reply failed before it finished.]"),
         };
-        let mut unanswered: Vec<&str> = Vec::new();
+        let mut batch = replay::Batch::default();
         let prompt = if turn.context.is_empty() { std::borrow::Cow::Borrowed(turn.prompt.as_str()) } else { std::borrow::Cow::Owned(format!("{}{}", turn.prompt, turn.context)) };
         messages.push(json!({"role":"user","content":crate::Attachment::user_content(directory,&prompt,&turn.attachments)?}));
         for entry in &turn.entries {
             match entry {
                 Entry::User { text } => {
-                    answer_unfinished(&mut messages, &mut unanswered);
+                    batch.finish(&mut messages);
                     messages.push(json!({"role":"user","content":text}));
                 }
                 Entry::Assistant { text, calls, continuation } => {
                     if stopped.is_some() {
-                        answer_unfinished(&mut messages, &mut unanswered);
+                        batch.finish(&mut messages);
                         // A reply cut off while streaming can hold arguments that are not JSON yet.
-                        let valid = calls.iter().all(|call| serde_json::from_str::<serde_json::Map<String, Value>>(&call.arguments).is_ok());
-                        if !valid || (text.trim().is_empty() && calls.is_empty()) {
+                        if !replay::complete_message(text, calls) {
                             if !text.trim().is_empty() { messages.push(json!({"role":"assistant","content":text})); }
                             continue;
                         }
-                        unanswered.extend(calls.iter().map(|call| call.id.as_str()));
+                        batch.begin(calls);
                     }
                     let mut value = json!({"role":"assistant","content":text});
                     if let Some(saved) = continuation {
@@ -546,10 +549,10 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                     messages.push(value);
                 }
                 Entry::Tool { id, name, result, content, .. } => {
-                    if stopped.is_some() {
-                        let Some(position) = unanswered.iter().position(|call| call == id) else { continue };
-                        unanswered.remove(position);
-                    }
+                    let slot = if stopped.is_some() {
+                        let Some(slot) = batch.slot(id) else { continue };
+                        Some(slot)
+                    } else { None };
                     let mut message = json!({"role":"tool","tool_call_id":id,"content":result});
                     if let Some(content) = content {
                         message["tool_media"] = content.parts(directory)?;
@@ -557,12 +560,15 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                         message["content"] = json!("See the attached tool result.");
                         message["tool_media"] = parts;
                     }
-                    messages.push(message);
+                    match slot {
+                        Some(slot) => *slot = Some(message),
+                        None => messages.push(message),
+                    }
                 }
             }
         }
         if let Some(note) = stopped {
-            answer_unfinished(&mut messages, &mut unanswered);
+            batch.finish(&mut messages);
             match messages.last_mut() {
                 Some(last) if last["role"] == "assistant" && last.get("tool_calls").is_none() => {
                     let text = last["content"].as_str().unwrap_or_default();
@@ -575,12 +581,7 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
     Ok(messages)
 }
 
-/// Every tool call sent to a provider needs a result, including calls that never ran.
-fn answer_unfinished(messages: &mut Vec<Value>, unanswered: &mut Vec<&str>) {
-    for id in unanswered.drain(..) {
-        messages.push(json!({"role":"tool","tool_call_id":id,"content":"{\"error\":\"The reply stopped before this tool ran\"}"}));
-    }
-}
+mod replay;
 
 /// Anthropic reuses a prompt prefix it was asked to cache: the tools and system prompt, then the
 /// conversation up to each of the last two user messages (the previous round's end and this one's).
@@ -761,8 +762,9 @@ impl OpenAiStream {
         }
         let chunk: Chunk =
             serde_json::from_str(data).map_err(|_| anyhow!("Invalid provider stream event"))?;
-        if let Some(error) = chunk.error {
-            return Err(provider_error(&error));
+        if chunk.error.is_some() {
+            let event: Value = serde_json::from_str(data).map_err(|_| anyhow!("Invalid provider stream event"))?;
+            return Err(provider_error(&event));
         }
         if let Some(usage) = chunk.usage.as_ref().and_then(crate::usage::Usage::chat) {
             self.usage = Some(usage);
@@ -878,7 +880,7 @@ impl AnthropicStream {
             .as_str()
             .ok_or_else(|| anyhow!("Missing Anthropic event type"))?;
         match kind {
-            "error" => return Err(provider_error(&value["error"])),
+            "error" => return Err(provider_error(&value)),
             "ping" => {}
             "message_start" => {
                 ensure!(!self.started, "Anthropic started the same message twice");
@@ -1134,7 +1136,11 @@ enum FailureKind {
     Quota,
     Transient,
     Rejection,
+    ModelNotFound,
+    UnsupportedInput,
     Overflow,
+    /// Compact this request without lowering the learned token window.
+    BodyTooLarge,
     Permanent,
 }
 
@@ -1159,12 +1165,6 @@ impl ProviderFailure {
             committed: false,
         }
     }
-
-    fn set_retry_after(&mut self, retry_after: Option<Instant>) {
-        if matches!(self.kind, FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient) {
-            self.retry_until = retry_after;
-        }
-    }
 }
 
 impl std::fmt::Display for ProviderFailure {
@@ -1174,12 +1174,17 @@ impl std::fmt::Display for ProviderFailure {
 }
 impl std::error::Error for ProviderFailure {}
 
+pub(crate) fn messages_have_pdf(messages: &[Value]) -> bool {
+    messages.iter().any(|message| message["tool_media"]["parts"].as_array().is_some_and(|parts|
+        parts.iter().any(|part| part["mime"] == "application/pdf")))
+}
+
 pub(crate) fn can_fallback(error: &anyhow::Error) -> bool {
     // A catalog failure is a discovery result, not a failed inference attempt. Its 401 maps to
     // a provider failure for display, but switching inference models cannot fix discovery.
     error.downcast_ref::<crate::models::CatalogFailure>().is_none()
         && error.downcast_ref::<ProviderFailure>().is_some_and(|failure| !failure.committed &&
-            matches!(failure.kind, FailureKind::Authentication | FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient))
+            matches!(failure.kind, FailureKind::Authentication | FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient | FailureKind::ModelNotFound | FailureKind::UnsupportedInput))
 }
 
 pub(crate) fn retry_until(error: &anyhow::Error) -> Option<Instant> {
@@ -1191,22 +1196,35 @@ pub(crate) fn failed_cooldown_identity(error: &anyhow::Error) -> Option<[u8; 32]
 }
 
 pub(crate) fn is_overflow(error: &anyhow::Error) -> Option<bool> {
-    error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::Overflow && !failure.committed)
+    error.downcast_ref::<ProviderFailure>().map(|failure| {
+        matches!(failure.kind, FailureKind::Overflow | FailureKind::BodyTooLarge) && !failure.committed
+    })
 }
 
-fn provider_error(value: &Value) -> anyhow::Error {
-    let message = value
-        .get("message")
-        .and_then(Value::as_str)
-        .or_else(|| value["detail"].as_str())
-        .or_else(|| value.as_str())
-        .unwrap_or("Unknown provider error");
-    let status = ["status", "status_code", "code"].into_iter()
-        .find_map(|field| value[field].as_u64().or_else(|| value[field].as_str()?.parse().ok()))
+/// Whether the refusal named a byte cap, so the route's learned token window is still right.
+pub(crate) fn is_byte_cap(error: &anyhow::Error) -> Option<bool> {
+    error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::BodyTooLarge)
+}
+
+/// An error a provider sent inside its stream. `event` is the whole event: the error is its
+/// `error` member when it has one, and the event itself otherwise. Fields beside `error` still
+/// count, because some proxies put the only usable code there.
+pub(super) fn provider_error(event: &Value) -> anyhow::Error {
+    let error = event.get("error").filter(|error| !error.is_null()).unwrap_or(event);
+    let parts = [error, event];
+    let named = parts.iter().find_map(|part| {
+        part.get("message").and_then(Value::as_str).or_else(|| part["detail"].as_str()).or_else(|| part.as_str())
+    });
+    let message = named.unwrap_or("Unknown provider error");
+    let status = parts.iter()
+        .flat_map(|part| ["status", "status_code", "code"].map(|field| &part[field]))
+        .find_map(|field| field.as_u64().or_else(|| field.as_str()?.parse().ok()))
         .and_then(|code| reqwest::StatusCode::from_u16(u16::try_from(code).ok()?).ok());
-    let kind = classify_failure(status, value, message, true);
-    let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {message}"));
+    let kind = classify_failure(status, event, message, true);
+    let detail = upstream_detail(Some(event), named).unwrap_or_else(|| message.to_owned());
+    let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {detail}"));
     failure.status = status;
+    failure.set_retry_after(retry::Hints::default().with_body(event));
     failure.into()
 }
 
@@ -1224,6 +1242,8 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
     if status == Some(402) || has_code(&[
         "insufficient_quota", "usage_limit_reached", "quota_exceeded", "billing_hard_limit_reached",
         "payment_required", "insufficient_credits", "upgrade_required",
+        // An account out of credit is reported with 403 and a generic `api_error` type by some proxies.
+        "insufficient_balance", "insufficient_funds", "insufficient_user_quota",
     ]) {
         return Quota;
     }
@@ -1240,18 +1260,31 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
                 "invalid access token", "access token expired"].iter().any(|text| normalized.contains(text))) {
         return Authentication;
     }
-    // A body larger than the provider accepts is an overflow, so compaction can trigger.
-    if status == Some(413)
-        || has_code(&["request_too_large", "payload_too_large", "content_too_large"]) {
-        return Overflow;
+    if has_code(&["unsupported_parameter", "unknown_parameter"]) {
+        return Rejection;
+    }
+    // Authentication takes precedence when a rejected key and missing model
+    // share an error. Otherwise a missing model can move to another route.
+    if matches!(status, None | Some(400 | 404))
+        && (has_code(&["model_not_found"]) || missing_model::names_missing_model(&normalized)) {
+        return ModelNotFound;
+    }
+    let size_code = has_code(&["request_too_large", "payload_too_large", "content_too_large"]);
+    if let Some(kind) = limits::classify(status, message, size_code) {
+        return kind;
     }
     if has_code(&["context_length_exceeded", "context_window_exceeded", "model_context_window_exceeded", "prompt_too_long", "max_tokens_exceeded"])
         || crate::context::is_overflow(&anyhow!("{message}"))
     {
         return Overflow;
     }
+    // A proxy that re-wraps the body cap without a status leaves nothing else to recognize it,
+    // and compaction is the only recovery that changes what is sent.
+    if status.is_none() && limits::byte_cap(message) {
+        return BodyTooLarge;
+    }
     if has_code(&[
-        "invalid_request_error", "unsupported_parameter", "unknown_parameter", "permission_error", "not_found_error",
+        "invalid_request_error", "permission_error", "not_found_error",
         // Command Code routing/refusal codes: the endpoint or model cannot serve this request.
         "unsupported_model", "model_region_unavailable", "content_policy_refused", "upstream_refused",
         "cmd_zdr_no_providers",
@@ -1309,7 +1342,7 @@ fn transient(message: &'static str) -> anyhow::Error {
     ProviderFailure::new(FailureKind::Transient, message).into()
 }
 
-fn digest(fields: &[&str]) -> [u8; 32] {
+pub(crate) fn digest(fields: &[&str]) -> [u8; 32] {
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     for field in fields {
         digest.update(&(field.len() as u64).to_le_bytes());
@@ -1629,6 +1662,7 @@ pub(crate) struct Provider {
     unresolved: Option<Config>,
     cliproxyapi_route: crate::models::ModelRoute,
     fallback_credentials: Option<Vec<String>>,
+    fallback_lacks_pdf: bool,
     pub(crate) pool_member: Option<crate::fallback::Member>,
 }
 
@@ -1721,7 +1755,7 @@ impl Provider {
         let builder = if config.kind == ProviderKind::CliProxyApi {
             cliproxyapi::direct_client(builder, &config.base_url, &endpoint)?
         } else {
-            builder
+            dialing::apply(builder, &endpoint)
         };
         let client = builder.build().map_err(|error| {
             if let Some(path) = ca_bundle.as_deref() {
@@ -1745,6 +1779,7 @@ impl Provider {
             unresolved: None,
             cliproxyapi_route: Default::default(),
             fallback_credentials: None,
+            fallback_lacks_pdf: false,
             pool_member: None,
         })
     }
@@ -1826,6 +1861,11 @@ impl Provider {
             endpoint.as_str(), self.protocol.path(), self.config.model.trim(),
             self.options.provider_group.as_deref().unwrap_or_default(), key.trim(),
         ])
+    }
+
+    pub(crate) fn with_fallback_pdf(mut self, supported: Option<bool>) -> Self {
+        self.fallback_lacks_pdf = supported != Some(true);
+        self
     }
 
     pub(crate) fn with_pool_member(mut self, member: crate::fallback::Member) -> Self {
@@ -1990,10 +2030,21 @@ impl Provider {
         checkpoint_required: bool,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
+        // A tool can add a document after this fallback answered a text-only round.
+        if self.fallback_lacks_pdf && messages_have_pdf(&messages) {
+            return Err(ProviderFailure::new(
+                FailureKind::UnsupportedInput, "Fallback model does not advertise PDF input",
+            ).into());
+        }
         if self.fallback_credentials.is_some() {
             let protected = self.failed_credentials();
             let keys = protected.iter().map(String::as_str).collect::<Vec<_>>();
             crate::privacy::redact_known_credentials(&mut messages, &keys);
+        }
+        if messages.iter().any(crate::attachment::has_audio)
+            && let Some(reason) = self.audio_refusal().await
+        {
+            crate::attachment::omit_audio(&mut messages, reason);
         }
         let mut body = self.stream_body(&messages, tools)?;
         self.apply_generation_options(&mut body)?;
@@ -2105,7 +2156,7 @@ impl Provider {
             return false;
         };
         failure.status == Some(reqwest::StatusCode::BAD_REQUEST)
-            && failure.kind == FailureKind::Rejection
+            && matches!(failure.kind, FailureKind::Rejection | FailureKind::ModelNotFound)
     }
 
     /// Re-read the public catalog for the selected model and derive its native protocol. A `400
@@ -2533,7 +2584,7 @@ impl Provider {
         );
         let mut compact = checkpoints::Attempt::prepare(self, body, replay);
         if matches!(format, RequestFormat::Stream { checkpoint_required: true, .. })
-            && !compact.as_ref().is_some_and(|attempt| attempt.replayed)
+            && !compact.as_ref().is_some_and(checkpoints::Attempt::required)
         {
             return Err(RefitRequired::Unavailable.into());
         }
@@ -2702,6 +2753,7 @@ impl Provider {
         let mut responses = ResponsesStream {
             keep_items,
             aliases: self.aliases_reserved_tools(),
+            sealing: self.compaction.triggers(),
             ..ResponsesStream::default()
         };
         let mut committed = false;
@@ -2717,7 +2769,7 @@ impl Provider {
                 }
                 if event.event == "error" && self.protocol == Protocol::OpenAi {
                     let error: Value = serde_json::from_str(&event.data).unwrap_or(Value::Null);
-                    return Err(provider_error(error.get("error").unwrap_or(&error)));
+                    return Err(provider_error(&error));
                 }
                 let done = match self.protocol {
                     Protocol::OpenAi => openai.accept(&event.data, emit),
@@ -2826,6 +2878,11 @@ fn responses_body_aliased(
                     Value::Array(parts) => parts.iter().filter_map(|part| match part["type"].as_str() {
                         Some("text") => Some(json!({"type":"input_text","text":part["text"]})),
                         Some("image_url") => Some(json!({"type":"input_image","image_url":part["image_url"]["url"]})),
+                        Some("input_audio") => {
+                            let media = if part["input_audio"]["format"] == "wav" { "audio/wav" } else { "audio/mpeg" };
+                            let data = part["input_audio"]["data"].as_str().unwrap_or_default();
+                            Some(json!({"type":"input_audio","audio_url":format!("data:{media};base64,{data}")}))
+                        }
                         _ => None,
                     }).collect(),
                     _ => vec![],
@@ -2874,6 +2931,8 @@ struct ResponsesStream {
     reasoning_summary: String,
     keep_items: bool,
     aliases: bool,
+    /// The request asked only for a checkpoint, so no answer is expected.
+    sealing: bool,
     items: Vec<Value>,
     // Track each output item independently when one arrives as deltas and another as a whole item.
     shown: BTreeMap<(u64, usize), usize>,
@@ -2938,6 +2997,7 @@ impl ResponsesStream {
     fn accept(&mut self, data: &str, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<bool> {
         let event: Value = serde_json::from_str(data).map_err(|_| anyhow!("Invalid provider stream event"))?;
         let kind = event["type"].as_str().unwrap_or_default();
+        responses_reasoning::check_deadline(&event)?;
         self.has_output |= kind.starts_with("response.output_")
             || kind.starts_with("response.reasoning")
             || kind.starts_with("response.function_call_arguments")
@@ -2999,8 +3059,7 @@ impl ResponsesStream {
                 return Ok(true);
             }
             "response.failed" | "error" | "response.error" => {
-                let error = event.pointer("/response/error").or(event.get("error")).unwrap_or(&event);
-                return Err(provider_error(error));
+                return Err(provider_error(event.pointer("/response/error").unwrap_or(&event)));
             }
             "response.incomplete" => bail!("The provider stopped this response early ({})", event.pointer("/response/incomplete_details/reason").and_then(Value::as_str).unwrap_or("incomplete")),
             _ => {}
@@ -3013,7 +3072,7 @@ impl ResponsesStream {
         }
         // The same contract as the other protocols: a usable answer, and well-formed calls.
         ensure!(
-            !self.calls.is_empty() || self.content_bytes > 0,
+            self.sealing || !self.calls.is_empty() || self.content_bytes > 0,
             "Provider completed without returning a usable answer"
         );
         valid_calls(self.calls)
@@ -3041,6 +3100,10 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         }
     }
     let value = serde_json::from_slice::<Value>(&data).ok();
+    if let Err(error) = responses_reasoning::check_deadline(value.as_ref().unwrap_or(&Value::Null)) {
+        return ProviderFailure::new(FailureKind::Permanent, error.to_string()).into();
+    }
+    let retry_after = retry_after.with_body(value.as_ref().unwrap_or(&Value::Null));
     let reason = value.as_ref().and_then(|value| {
         value
             .pointer("/error/message")
@@ -3086,8 +3149,8 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         failure.set_retry_after(retry_after);
         failure.into()
     };
-    if let Some(reason) = reason {
-        return failure(format!("Provider HTTP {status} — {reason}"));
+    if let Some(detail) = upstream_detail(value.as_ref(), reason) {
+        return failure(format!("Provider HTTP {status} — {detail}"));
     }
     let hint = match status.as_u16() {
         401 => "Authentication rejected; sign in again or check this endpoint's API key",
@@ -3106,6 +3169,30 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         "non-JSON error"
     };
     failure(format!("Provider HTTP {status} — {hint} ({format}; content type: {content_type})"))
+}
+
+/// What the provider said went wrong: its message, led by its error code when the message does
+/// not already name it. The code is often the only actionable part (`insufficient_balance`).
+fn upstream_detail(value: Option<&Value>, reason: Option<&str>) -> Option<String> {
+    // The nested code wins when it is usable; a null, empty, numeric or malformed one falls back
+    // to the top-level code instead of hiding it.
+    let usable = |code: &&str| {
+        (1..=64).contains(&code.len())
+            && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+            && code.bytes().any(|byte| byte.is_ascii_alphabetic())
+    };
+    let code = value.and_then(|value| {
+        [value.pointer("/error/code"), value.get("code")].into_iter()
+            .find_map(|candidate| candidate.and_then(Value::as_str).filter(usable))
+    });
+    match (code, reason) {
+        (Some(code), Some(reason)) if !reason.to_ascii_lowercase().contains(&code.to_ascii_lowercase()) => {
+            Some(format!("{code}: {reason}"))
+        }
+        (_, Some(reason)) => Some(reason.to_owned()),
+        (Some(code), None) => Some(code.to_owned()),
+        (None, None) => None,
+    }
 }
 
 /// Command Code error codes that need more than a generic class: `upgrade_required` is quota
@@ -3214,21 +3301,10 @@ fn opencode_go_entitlement_error(
     Some(anyhow!("Provider HTTP {status} — {code}{detail}"))
 }
 
-fn retry_after(response: &Response) -> Option<Instant> {
-    parse_retry_after(response.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?)
-}
+mod retry;
 
-fn parse_retry_after(value: &str) -> Option<Instant> {
-    let value = value.trim();
-    let wait = if let Ok(seconds) = value.parse() {
-        Duration::from_secs(seconds)
-    } else if let Ok(seconds) = value.parse() {
-        Duration::try_from_secs_f64(seconds).ok()?
-    } else {
-        let time = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-        (time.to_utc() - chrono::Utc::now()).to_std().unwrap_or_default()
-    };
-    Instant::now().checked_add(wait)
+fn retry_after(response: &Response) -> retry::Hints {
+    retry::Hints::from_headers(response.headers())
 }
 
 #[cfg(test)]

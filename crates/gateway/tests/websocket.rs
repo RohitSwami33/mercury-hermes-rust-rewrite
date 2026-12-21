@@ -1028,14 +1028,12 @@ async fn foreground_chat_switches_release_only_that_viewers_old_attachments() {
     gateway.shutdown().await.unwrap();
 }
 
-#[cfg(feature = "reliquary")]
 struct PortableGateway {
     process: tokio::process::Child,
     endpoint: Value,
     home: std::path::PathBuf,
 }
 
-#[cfg(feature = "reliquary")]
 impl PortableGateway {
     const TOKEN: &str = "stock-plugin-test-token-for-local-gateway";
     const IO_TIMEOUT_SECS: u64 = 60;
@@ -1071,6 +1069,7 @@ impl PortableGateway {
         client
     }
 
+    #[cfg(feature = "reliquary")]
     async fn private_request(&self, method: &str, params: Value) -> Value {
         use mercury_gateway::{client::{ClientOptions, GatewayClient}, owner};
         let control = owner::discover(&self.home).await.unwrap().unwrap();
@@ -1081,6 +1080,7 @@ impl PortableGateway {
         result
     }
 
+    #[cfg(feature = "reliquary")]
     async fn rewind(&self, session_id: &str, keep_turns: usize) -> Value {
         use mercury_gateway::{client::{ClientOptions, GatewayClient}, owner};
         let control = owner::discover(&self.home).await.unwrap().unwrap();
@@ -1099,6 +1099,7 @@ impl PortableGateway {
         changed
     }
 
+    #[cfg(feature = "reliquary")]
     async fn reconcile_memory(&self) -> Value {
         self.private_request("plugins.memory.sync", json!({})).await
     }
@@ -1122,7 +1123,7 @@ fn enrolled_library(sandbox: &TempDir, provider: &Provider) -> mercury_library::
     let profile = library.create_profile("retention").unwrap();
     let library = Library::open(&profile.path).unwrap();
     let home = library.root();
-    ProfileSettings::update(home, json!({"memory_provider":"reliquary"}).as_object().unwrap()).unwrap();
+    ProfileSettings::update(&library, json!({"memory_provider":"reliquary"}).as_object().unwrap()).unwrap();
     let vault = EndpointStore::open(&home.join("providers")).unwrap();
     let route = |name: &str, embedding| {
         let endpoint = vault.save(Some(name), name, &Config {
@@ -1446,14 +1447,14 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
 
     // Keep this fixture on the explicitly selected Direct path for Memory, Archive and Echo.
     let disabled = json!({"memory_provider":"off","memory_context_enabled":false});
-    ProfileSettings::update(library.root(), disabled.as_object().unwrap()).unwrap();
+    ProfileSettings::update(&library, disabled.as_object().unwrap()).unwrap();
     let gateway = PortableGateway::start(&binary, library.root(), &provider.config()).await;
     assert_eq!(gateway.reconcile_memory().await["enrolled"], false);
     let store = profiles.root().join("plugin-data").join("reliquary_store");
     let state = store.join("work");
     let select = |provider: &str| {
         let settings = json!({"memory_provider":provider, "approval_mode":"manual"});
-        ProfileSettings::update(library.root(), settings.as_object().unwrap()).unwrap();
+        ProfileSettings::update(&library, settings.as_object().unwrap()).unwrap();
     };
     // Automatic keeps an unenrolled profile on its Markdown notes and creates nothing.
     select("auto");
@@ -1631,7 +1632,7 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     let read_related = || -> Value { saved_json(&related_record) };
     let set_provider = |name: &str| {
         let settings = json!({"memory_provider": name});
-        ProfileSettings::update(library.root(), settings.as_object().unwrap()).unwrap();
+        ProfileSettings::update(&library, settings.as_object().unwrap()).unwrap();
     };
     provider.memory_requests.store(0, Ordering::Relaxed);
     next.ok("prompt.submit", json!({"session_id":related_id,"submission_id":"ordinary","text":CONTEXT_PROBE})).await;
@@ -1893,6 +1894,9 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert!(store.is_dir(), "the shared store root belongs to all profiles");
 }
 
+#[path = "websocket/profile_notes.rs"]
+mod profile_notes;
+
 #[tokio::test]
 async fn disabled_memory_ignores_broken_enrollment_and_profile_notes() {
     use mercury_engine::settings::ProfileSettings;
@@ -2015,7 +2019,27 @@ async fn ticket_auth_is_single_use_and_boundaries_fail_closed() {
     // Stock clients read -32601 as "this gateway lacks the method", on either connection.
     let mut legacy = Client::legacy(&gateway).await;
     assert_eq!(legacy.call("python.exec", json!({})).await["error"]["code"], -32601);
-    let refused = legacy.call("profiles.list", json!({})).await;
+    // The mobile client opens its agent before it has a session handle.
+    for params in [
+        json!({"include_sessions":true}),
+        json!({"profile":"default","include_sessions":true}),
+    ] {
+        let listed = legacy.ok("profiles.list", params).await;
+        assert_eq!(listed["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["profiles"][0]["name"], "default");
+    }
+    let caps = legacy.ok("groups.capabilities", json!({})).await;
+    assert_eq!(caps["methods"], json!([]));
+    assert_eq!(caps["driver"], false);
+    for method in ["profiles.list", "groups.capabilities"] {
+        let reply = legacy.call(method, json!({"profile":"another"})).await;
+        assert_eq!(reply["error"]["data"]["reason"], "unsupported_profile");
+    }
+    for method in ["groups.list_all", "groups.create", "profiles.create", "projects.tree"] {
+        let reply = legacy.call(method, json!({"name":"blocked"})).await;
+        assert!(reply.get("error").is_some(), "{method}: {reply}");
+    }
+    let refused = legacy.call("profiles.describe", json!({})).await;
     assert_eq!(refused["error"]["code"], 4001);
     assert_eq!(refused["error"]["data"]["reason"], "unsupported_control");
     legacy.socket.close(None).await.unwrap();
@@ -2023,6 +2047,41 @@ async fn ticket_auth_is_single_use_and_boundaries_fail_closed() {
     let mut unsafe_config = GatewayConfig::new(root.path(), provider.config());
     unsafe_config.bind = "0.0.0.0:0".parse().unwrap();
     assert!(Gateway::start(unsafe_config).await.is_err());
+}
+
+#[tokio::test]
+async fn mobile_chat_commands_are_limited_to_the_attached_profile_owner() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut owner = Client::legacy(&gateway).await;
+    let session = owner.ok("session.create", json!({"title":"Mobile commands"})).await;
+    let sid = session["session_id"].as_str().unwrap();
+    let mut completion = owner.ok("complete.slash", json!({"session_id":sid,"text":"/"})).await;
+    let items = completion["items"].as_array_mut().unwrap();
+    let mut names: Vec<_> = items.iter().map(|item| item["text"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["/compact", "/compress", "/status"]);
+
+    for name in ["status", "compact"] {
+        let result = owner.ok("command.dispatch", json!({"session_id":sid,"name":name})).await;
+        assert_eq!(result["type"], "exec");
+    }
+    let result = owner.ok("session.compress", json!({"session_id":sid})).await;
+    assert_eq!(result["status"], "noop");
+    for (method, params) in [
+        ("command.dispatch", json!({"session_id":sid,"name":"archive"})),
+        ("session.compress", json!({"session_id":sid,"action":"keep_alive"})),
+        ("session.compress", json!({"session_id":sid,"profile":"another"})),
+    ] {
+        assert!(owner.call(method, params).await.get("error").is_some(), "{method}");
+    }
+    let mut unattached = Client::legacy(&gateway).await;
+    let result = unattached.call("session.compress", json!({"session_id":sid})).await;
+    assert_eq!(result["error"]["data"]["reason"], "not_attached");
+    unattached.socket.close(None).await.unwrap();
+    owner.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2207,6 +2266,92 @@ async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history()
         sid
     );
     restarted.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_create_retry_names_changed_fields_and_keeps_equivalent_retries_idempotent() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut first = Client::native(&gateway).await;
+    let mut second = Client::native(&gateway).await;
+    let create = json!({
+        "request_id":"create-named-fields","source":"gui","title":"Named fields",
+        "cwd":workspace.path(),"model":"fixture-model"
+    });
+
+    // Two concurrent retries of one request return the same session.
+    let (a, b) = tokio::join!(
+        first.ok("session.create", create.clone()),
+        second.ok("session.create", create.clone())
+    );
+    let sid = a["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(b["session_id"], sid);
+
+    // An equivalent retry (a provider alias, explicit generation defaults) is the same request.
+    assert_eq!(
+        first
+            .ok(
+                "session.create",
+                json!({
+                    "request_id":"create-named-fields","source":"gui","title":"Named fields",
+                    "cwd":workspace.path(),"model":"fixture-model",
+                    "provider":"current","generation_options":{}
+                })
+            )
+            .await["session_id"],
+        sid
+    );
+
+    // A changed request keeps request_conflict and names the changed fields, sorted, without values.
+    let refused = first
+        .call(
+            "session.create",
+            json!({
+                "request_id":"create-named-fields","source":"gui","title":"Other title",
+                "cwd":workspace.path(),"model":"other-model"
+            }),
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], 4001);
+    assert_eq!(refused["error"]["data"]["reason"], "request_conflict");
+    assert_eq!(refused["error"]["data"]["fields"], json!(["model", "title"]));
+    let reported = refused.to_string();
+    assert!(
+        reported.contains("changed: model, title"),
+        "the detail lists names in order: {reported}"
+    );
+    assert!(!reported.contains("other-model") && !reported.contains("Other title"));
+
+    first.socket.close(None).await.unwrap();
+    second.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+
+    // The restored fingerprint refuses the same way after an owner restart.
+    let gateway = provider.gateway(&root).await;
+    let mut restored = Client::native(&gateway).await;
+    assert_eq!(
+        restored.ok("session.create", create).await["session_id"],
+        sid
+    );
+    let refused = restored
+        .call(
+            "session.create",
+            json!({
+                "request_id":"create-named-fields","source":"gui","title":"Named fields",
+                "cwd":workspace.path(),"model":"other-model",
+                "generation_options":{"reasoning_effort":"high"}
+            }),
+        )
+        .await;
+    assert_eq!(refused["error"]["data"]["reason"], "request_conflict");
+    assert_eq!(
+        refused["error"]["data"]["fields"],
+        json!(["generation_options", "model"])
+    );
+    restored.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
 
@@ -3924,8 +4069,8 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
     let sandbox = TempDir::new().unwrap();
     let profiles = Library::open(sandbox.path().join("data")).unwrap();
     let home = profiles.create_profile("work").unwrap().path;
-    let older_chat = Library::open(&home)
-        .unwrap()
+    let library = Library::open(&home).unwrap();
+    let older_chat = library
         .create_session(None, Some("Chat before enrollment"))
         .unwrap();
     let fixture_phy = fixture.map(|fixture| {
@@ -3958,7 +4103,7 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
         "memory_provider":"reliquary","memory_ego_enabled":true,"timezone":"UTC",
         "mcp_tools":false,"clock_tools":false,"terminal_tools":false,"file_tools":false,"skill_tools":false,
     });
-    ProfileSettings::update(&home, options.as_object().unwrap()).unwrap();
+    ProfileSettings::update(&library, options.as_object().unwrap()).unwrap();
     fs::write(home.join("SOUL.md"), "Host fallback sentinel.").unwrap();
     fs::create_dir_all(home.join("memories")).unwrap();
     fs::write(home.join("memories/MEMORY.md"), "Built-in MEMORY sentinel.").unwrap();
@@ -4075,7 +4220,7 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
     let refreshed = requests.lock().unwrap().last().unwrap().clone();
     assert_eq!(refreshed["messages"][0]["content"].as_str().unwrap().matches(draft).count(), 1);
 
-    ProfileSettings::update(&home, json!({"memory_ego_enabled":false}).as_object().unwrap()).unwrap();
+    ProfileSettings::update(&library, json!({"memory_ego_enabled":false}).as_object().unwrap()).unwrap();
     chat.ok("prompt.submit", json!({
         "session_id":sid,"submission_id":"ego-revoke-identity","text":"Continue with the local persona.",
     })).await;
@@ -4086,7 +4231,7 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
     assert!(revoked_prompt.contains("Host fallback sentinel."));
     assert!(!revoked_prompt.contains(draft));
     assert_eq!(revoked["tools"], refreshed["tools"]);
-    ProfileSettings::update(&home, json!({"memory_ego_enabled":true}).as_object().unwrap()).unwrap();
+    ProfileSettings::update(&library, json!({"memory_ego_enabled":true}).as_object().unwrap()).unwrap();
 
     chat.ok("session.resume", json!({"session_id":older_chat.id})).await;
     chat.ok("prompt.submit", json!({
@@ -4459,5 +4604,201 @@ async fn session_transcript_and_stats_match_history_and_refuse_unknown_sessions(
         assert_eq!(unknown["error"]["code"], 4004, "{method}: {unknown}");
         assert_eq!(unknown["error"]["data"]["reason"], "not_found", "{method}: {unknown}");
     }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn waiting_prompts_and_a_background_result_run_as_one_ordered_turn() {
+    let provider = Provider::start_observing_requests().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client.ok("session.create", json!({"title":"Batch drain"})).await["session_id"].as_str().unwrap().to_owned();
+    let head = client.ok("prompt.submit", json!({"session_id":sid,"text":"slow"})).await;
+    client.event("message.delta").await;
+    let first = client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"first","text":"first queued","queued":true})).await;
+    let second = client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"second","text":"second queued","queued":true})).await;
+    let note = client.ok("prompt.background", json!({"session_id":sid,"submission_id":"note","text":"background note"})).await;
+    for receipt in [&first, &second, &note] {
+        assert_eq!(receipt["status"], "queued", "{receipt}");
+    }
+    client.ok("session.interrupt", json!({"session_id":sid,"execution_generation":head["execution_generation"]})).await;
+    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "interrupted");
+    client.ok("prompt.resume_queue", json!({"session_id":sid})).await;
+    let complete = client.event_with_timeout("message.complete", 20).await;
+    assert_eq!(complete["payload"]["status"], "complete", "{complete}");
+    let joined = {
+        let requests = provider.observed_requests.as_ref().unwrap().lock().unwrap();
+        requests.iter()
+            .filter_map(|request| request["messages"].as_array())
+            .flat_map(|messages| messages.iter())
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_str())
+            .find(|content| content.contains("first queued"))
+            .expect("the claimed snapshot reached the provider")
+            .to_owned()
+    };
+    assert_eq!(
+        joined,
+        "[User message]\nfirst queued\n\n[User message]\nsecond queued\n\n\
+         [Internal notification, not user input]\nbackground note",
+        "the provider reads the snapshot in arrival order and can tell the result from user input"
+    );
+    let mut generations = Vec::new();
+    for (label, receipt) in [("first", &first), ("second", &second), ("note", &note)] {
+        let saved = client.ok("prompt.receipt", json!({"session_id":sid,"admission_id":receipt["admission_id"]})).await;
+        assert_eq!(saved["admission_id"], receipt["admission_id"], "{label}");
+        assert_eq!(saved["status"], "terminal", "{label}: {saved}");
+        assert_eq!(saved["outcome"], "complete", "{label}: {saved}");
+        generations.push(saved["execution_generation"].clone());
+    }
+    assert!(generations.windows(2).all(|pair| pair[0] == pair[1]), "one execution: {generations:?}");
+    let resumed = client.ok("session.resume", json!({"session_id":sid})).await;
+    assert!(resumed["pending"].as_array().unwrap().is_empty(), "{resumed}");
+    let turns = resumed["native_history"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "the snapshot is one turn: {turns:?}");
+    assert!(turns[1]["prompt"].as_str().unwrap().contains("background note"), "{}", turns[1]);
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn input_after_a_claimed_snapshot_waits_for_the_next_claim() {
+    let provider = Provider::start_observing_requests().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client.ok("session.create", json!({"title":"Batch boundary"})).await["session_id"].as_str().unwrap().to_owned();
+    let head = client.ok("prompt.submit", json!({"session_id":sid,"text":"slow"})).await;
+    client.event("message.delta").await;
+    let first = client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"first","text":"read the clock","queued":true})).await;
+    let second = client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"second","text":"second queued","queued":true})).await;
+    client.ok("session.interrupt", json!({"session_id":sid,"execution_generation":head["execution_generation"]})).await;
+    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "interrupted");
+    client.ok("prompt.resume_queue", json!({"session_id":sid})).await;
+    // The batch holds on its tool approval, so later input arrives after the claim.
+    let approval = client.event_with_timeout("approval.request", 20).await;
+    let late = client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"late","text":"late arrival","queued":true})).await;
+    assert_eq!(late["status"], "queued", "{late}");
+    let running = client.ok("session.resume", json!({"session_id":sid})).await;
+    let pending = running["pending"].as_array().unwrap();
+    let row = |id: &Value| pending.iter().find(|row| row["admission_id"] == *id).cloned().unwrap_or_else(|| panic!("{id} missing from {pending:?}"));
+    assert_eq!(row(&first["admission_id"])["status"], "started");
+    assert_eq!(row(&second["admission_id"])["status"], "started");
+    assert_eq!(row(&late["admission_id"])["status"], "queued", "later input waits for the next claim");
+    assert!(approval["payload"]["prompt_id"].is_string(), "{approval}");
+    // A started member answers for the one execution the claim built: cancelling it
+    // stops that turn and reports this member's own receipt.
+    let cancelled = client.ok("prompt.cancel", json!({
+        "session_id": sid,
+        "admission_id": second["admission_id"],
+    })).await;
+    assert_eq!(cancelled["admission_id"], second["admission_id"], "{cancelled}");
+    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "interrupted");
+    for (label, receipt) in [("first", &first), ("second", &second)] {
+        let saved = client.ok("prompt.receipt", json!({"session_id":sid,"admission_id":receipt["admission_id"]})).await;
+        assert_eq!(saved["outcome"], "interrupted", "{label}: {saved}");
+    }
+    // The later input was never part of the cancelled snapshot, so it runs on its own.
+    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "complete");
+    {
+        let requests = provider.observed_requests.as_ref().unwrap().lock().unwrap();
+        let prompt = |marker: &str| -> String {
+            requests.iter()
+                .filter_map(|request| request["messages"].as_array())
+                .flat_map(|messages| messages.iter())
+                .filter(|message| message["role"] == "user")
+                .filter_map(|message| message["content"].as_str())
+                .find(|content| content.contains(marker))
+                .unwrap_or_else(|| panic!("{marker} never reached the provider"))
+                .to_owned()
+        };
+        let batch = prompt("read the clock");
+        assert!(batch.contains("second queued"), "{batch}");
+        assert!(!batch.contains("late arrival"), "the snapshot ends before later input: {batch}");
+        let alone = prompt("late arrival");
+        assert!(!alone.contains("second queued"), "{alone}");
+    }
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resolving_one_unknown_member_resolves_the_whole_execution_after_restart() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let recovery = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client.ok("session.create", json!({"title":"Grouped recovery"})).await["session_id"].as_str().unwrap().to_owned();
+    let head = client.ok("prompt.submit", json!({"session_id":sid,"text":"slow"})).await;
+    client.event("message.delta").await;
+    client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"first","text":"read the clock","queued":true})).await;
+    client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"second","text":"second queued","queued":true})).await;
+    client.ok("session.interrupt", json!({"session_id":sid,"execution_generation":head["execution_generation"]})).await;
+    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "interrupted");
+    client.ok("prompt.resume_queue", json!({"session_id":sid})).await;
+    client.event_with_timeout("approval.request", 20).await;
+
+    // Copy the durable checkpoint while the grouped execution is still running.
+    let source = root.path().join("sessions").join(&sid);
+    let copied = recovery.path().join("sessions").join(&sid);
+    std::fs::create_dir_all(&copied).unwrap();
+    for file in ["mercury.db", "mercury.db-wal"] {
+        std::fs::copy(root.path().join(file), recovery.path().join(file)).unwrap();
+    }
+    std::fs::copy(source.join("gateway.json"), copied.join("gateway.json")).unwrap();
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+
+    let gateway = provider.gateway(&recovery).await;
+    let mut client = Client::native(&gateway).await;
+    let restored = client.ok("session.resume", json!({"session_id":sid})).await;
+    let pending = restored["pending"].as_array().unwrap().clone();
+    assert_eq!(pending.len(), 2, "{restored}");
+    assert!(pending.iter().all(|row| row["status"] == "unknown"), "{pending:?}");
+    assert_eq!(pending[0]["execution_generation"], pending[1]["execution_generation"]);
+    let requested = &pending[1];
+    let resolved = client.ok("prompt.resolve_unknown", json!({
+        "session_id": sid,
+        "admission_id": requested["admission_id"],
+        "execution_generation": requested["execution_generation"],
+    })).await;
+    assert_eq!(resolved["admission_id"], requested["admission_id"], "{resolved}");
+    for row in &pending {
+        let receipt = client.ok("prompt.receipt", json!({"session_id":sid,"admission_id":row["admission_id"]})).await;
+        assert_eq!(receipt["status"], "terminal", "{receipt}");
+        assert_eq!(receipt["outcome"], "interrupted", "{receipt}");
+    }
+    client.ok("prompt.submit", json!({"session_id":sid,"text":"after resolution"})).await;
+    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "complete");
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mobile_hidden_chat_keeps_active_session_and_visibility_on_retry() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::legacy(&gateway).await;
+    let visible = client.ok("session.create", json!({"title":"Visible"})).await;
+    let params = json!({"hidden":true,"follow_profile_config":true,"close_on_disconnect":false,
+        "title":"Mobile","profile":"default","request_id":"mobile-hidden"});
+    let hidden = client.ok("session.create", params.clone()).await;
+    let sid = hidden["session_id"].as_str().unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
+    assert!(library.session(sid).unwrap().hidden);
+    assert_eq!(library.active_session().unwrap().unwrap().id, visible["session_id"]);
+    assert_eq!(client.ok("session.create", params.clone()).await["session_id"], sid);
+    let conflict = json!({"title":"Mobile","request_id":"mobile-hidden"});
+    assert!(client.call("session.create", conflict).await.get("error").is_some());
+    for extra in [json!({"yolo":true}), json!({"model":"override"}), json!({"hidden":false})] {
+        let mut invalid = params.clone();
+        invalid.as_object_mut().unwrap().remove("request_id");
+        invalid.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(client.call("session.create", invalid).await.get("error").is_some());
+    }
+    client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }

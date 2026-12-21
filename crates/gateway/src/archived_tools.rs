@@ -34,7 +34,7 @@ fn reference(
     format!("tool-v1.{turn}.{index}.{hash}")
 }
 
-fn unsigned(params: &Value, key: &str, default: usize) -> std::result::Result<usize, RpcError> {
+pub(super) fn unsigned(params: &Value, key: &str, default: usize) -> std::result::Result<usize, RpcError> {
     match params.get(key) {
         None => Ok(default),
         Some(value) => value

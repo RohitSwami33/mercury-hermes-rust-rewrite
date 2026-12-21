@@ -10,6 +10,8 @@ Dictate, have a voice conversation, or turn on a wake phrase without a Python re
 
 Windows and Linux use Mercury's Rust recognizer for dictation and conversation input. It runs quantized Whisper base on the CPU, without taking graphics memory. macOS desktop uses the system's on-device speech recognizer. The gateway uses the Rust recognizer for eligible voice notes. None of these paths use the Python plugin host.
 
+While the Rust recorder is listening for dictation or a conversation, the composer shows a small level meter beside the microphone, so you can tell whether sound is reaching Mercury. During dictation it also shows the words heard so far. These words are temporary: they come from the same recording and the same local model, appear only once the model is installed, and are replaced by the transcript when you finish. A preview never downloads or repairs the model: if a file is missing or damaged there are no previews, and the final transcript fetches it as usual. When the recording ends, by you or because the microphone stopped, a preview still being recognized is cancelled so the final transcript does not wait for it. A preview is never added to your draft or sent. Stopping, cancelling, changing chats or switching microphones clears it. Silence asks for no preview, one preview runs at a time at most every two seconds, and a recording longer than thirty seconds keeps its level meter and leaves the words to the final transcript.
+
 ## Get started
 
 1. Review **Settings → Voice** and use the microphone button in chat. On Windows and Linux, Mercury downloads about 77 MiB of model files on first use and verifies them before loading. Subsequent recognition works offline.
@@ -38,7 +40,7 @@ Starting a voice conversation needs an installed speech voice. Without one Mercu
 
 Open **Voice & Audio** and choose **Refresh devices**. Choose **System default** to follow the operating system, or select a microphone by name. Dictation, conversations and wake listening use the same input. The active input and sample rate appear while listening. Selections are saved on this computer outside profile settings.
 
-If the microphone is missing or several inputs share its name, recording stops. Reconnect or rename the device, refresh the list, and select a unique input. Changing the microphone turns off wake listening. Enable it again when ready. When dictation is already finishing, Mercury keeps the transcript and uses the new input for the next recording.
+If the microphone stops during a manual recording on Windows or Linux, Mercury transcribes what it had already heard, adds those words to the draft and shows why the recording ended. Nothing is sent until you send it. A recording with no speech shows only the failure. If the words it had heard cannot be transcribed, both reasons are shown and it is still treated as a microphone failure, so wake listening stays off until you enable it again. If the microphone is missing or several inputs share its name, recording stops. Reconnect or rename the device, refresh the list, and select a unique input. Changing the microphone turns off wake listening. Enable it again when ready. When dictation is already finishing, Mercury keeps the transcript and uses the new input for the next recording.
 
 On Linux you can also select a speaker. Mercury routes local eSpeak audio to the selected output. On macOS and Windows the system speech service manages the speaker. Use the operating system sound settings to switch it.
 

@@ -1,3 +1,6 @@
+mod coverage;
+
+use coverage::Coverage;
 use super::{
     Connection, IntakeMode, Telegram, address::Destination, connection_failure, delivery, lock,
     media, updates,
@@ -122,6 +125,7 @@ impl Telegram {
             confirm_webhook(&ingress, current).map_err(gateway_failure)?;
         }
 
+        let mut coverage = Coverage::load(&ingress).await.map_err(gateway_failure)?;
         match &self.0.settings.intake {
             IntakeMode::Polling => {
                 if !current.is_empty() {
@@ -161,7 +165,7 @@ impl Telegram {
                         cancel.cancelled().await;
                         Ok(ConnectionFailure::Stopped)
                     }
-                    outcome = self.poll(&ingress, &cancel) => Ok(outcome),
+                    outcome = self.poll(&ingress, &cancel, coverage) => Ok(outcome),
                     _ = media::resume(&self.0, &ingress, &cancel) => Ok(ConnectionFailure::Stopped),
                 }
             }
@@ -223,6 +227,7 @@ impl Telegram {
                     return Err(ConnectionFailure::Configuration);
                 }
                 confirm_webhook(&ingress, url.as_str()).map_err(gateway_failure)?;
+                coverage.commit(&ingress, None).await.map_err(gateway_failure)?;
                 {
                     let mut verification = lock(&self.0.verification);
                     verification["intake_health"] = json!("webhook");
@@ -339,7 +344,12 @@ impl Telegram {
         });
     }
 
-    async fn poll(&self, ingress: &Ingress, cancel: &CancellationToken) -> ConnectionFailure {
+    async fn poll(
+        &self,
+        ingress: &Ingress,
+        cancel: &CancellationToken,
+        mut coverage: Coverage,
+    ) -> ConnectionFailure {
         loop {
             let (_, checkpoint) = match cursor(ingress).await {
                 Ok(cursor) => cursor,
@@ -382,6 +392,7 @@ impl Telegram {
                 }
                 Err(error) => return connection_failure(error),
             };
+            let polled_at = now();
             // A malformed identity breaks the proven prefix. Its successors
             // must wait for another delivery of the batch.
             let mut delivered = None;
@@ -395,6 +406,9 @@ impl Telegram {
                     return gateway_failure(error);
                 }
                 delivered = Some(id);
+            }
+            if let Err(error) = coverage.commit(ingress, Some(polled_at)).await {
+                return gateway_failure(error);
             }
             if delivered.is_none() {
                 tokio::select! {
@@ -502,10 +516,7 @@ impl Telegram {
                 .await
             {
                 Ok(Some(generation)) => generation,
-                Ok(None) => {
-                    return refuse(ingress, incoming.event, Disposition::Unsupported, advance)
-                        .await;
-                }
+                Ok(None) => return idle_control(ingress, control, incoming.event, advance).await,
                 Err(GatewayError::Forbidden) => {
                     return refuse(ingress, incoming.event, Disposition::Forbidden, advance).await;
                 }
@@ -649,6 +660,18 @@ fn webhook_secret() -> Option<String> {
         write!(token, "{byte:02x}").ok()?;
     }
     Some(token)
+}
+
+async fn idle_control(
+    ingress: &Ingress,
+    control: updates::BusyControl,
+    event: InboundEvent,
+    advance: Advance,
+) -> Result<(), GatewayError> {
+    match control {
+        updates::BusyControl::Interrupt => ingress.stop_unbound_media(event, advance).await,
+        _ => refuse(ingress, event, Disposition::Unsupported, advance).await,
+    }
 }
 
 pub(super) async fn refuse(

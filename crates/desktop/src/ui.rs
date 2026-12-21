@@ -4,6 +4,7 @@ use crate::i18n::tr;
 use super::*;
 use crate::appearance::text;
 use mercury_engine::Status;
+use super::chat_scroll::Direction;
 use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
     widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
@@ -235,7 +236,12 @@ impl Mercury {
         if !self.flipped && let Some(pane) = self.right_pane { panes = panes.push(hairline(p)).push(self.right_sidebar(pane)); }
         if self.flipped && self.sidebar_open { panes = panes.push(hairline(p)).push(self.sidebar()); }
         }
-        let base = container(if portal { column![panes] } else { column![panes, self.statusbar()] }).width(Fill).height(Fill)
+        // Above the panes of every screen, so a window that opens on a settings page shows it too.
+        let mut parts: Vec<Element<'_, Message>> = self.recovery_notice.as_deref()
+            .map(|notice| self.recovery_notice_view(notice)).into_iter().collect();
+        parts.push(panes.into());
+        if !portal { parts.push(self.statusbar()); }
+        let base = container(iced::widget::Column::with_children(parts)).width(Fill).height(Fill)
             .style(move |_| container::Style { background: (!portal).then(|| p.background.into()), text_color: Some(p.foreground), ..Default::default() });
         let mut layers = stack![];
         if portal && let Some(artwork) = self.artwork { layers = layers.push(shell_art::layer(shell_art::for_mode(artwork, dark), dark)); }
@@ -589,8 +595,8 @@ impl Mercury {
         if sb.shows("gateway-health") {
             left = left.push(bar_item(if backend_ready { "pulse" } else { "warning" }, if backend_ready { tr("Backend ready") } else { tr("Backend unavailable") }.into(), tr("Backend"), Message::Statusbar(statusbar::Action::Backend), false, p));
         }
-        if sb.shows("workspace-cwd") && let Some(project) = self.chat_project() {
-            left = left.push(bar_item("folder-opened", project.name.clone(), tr("Change workspace"), Message::Navigate(Screen::Workspaces), false, p));
+        if sb.shows("workspace-cwd") && let Some((label, cwd)) = self.statusbar_workspace() {
+            left = left.push(bar_item("folder-opened", label, &cwd, Message::Navigate(Screen::Workspaces), false, p));
         }
         if sb.shows("agents") { left = left.push(bar_item("robot", tr("Agents").into(), tr("Open agents"), Message::Navigate(Screen::Agents), self.screen == Screen::Agents, p)); }
         if sb.shows("cron") { left = left.push(bar_item("watch", tr("Scheduled").into(), tr("Scheduled jobs"), Message::Navigate(Screen::Cron), self.screen == Screen::Cron, p)); }
@@ -641,6 +647,13 @@ impl Mercury {
     /// The provider settings the composer describes: a remote chat runs the gateway session's own
     /// model, not the one selected for this computer.
     pub(super) fn composer_config(&self) -> std::borrow::Cow<'_, Config> {
+        if let Some(channel) = self.channel_model() {
+            return std::borrow::Cow::Owned(Config {
+                model: channel.model.clone(),
+                kind: channel.provider_kind.unwrap_or(self.config.kind),
+                ..self.config.clone()
+            });
+        }
         match self.chat.remote_model.as_ref().filter(|_| self.chat.is_remote()) {
             Some(model) => std::borrow::Cow::Owned(Config {
                 model: model.clone(),
@@ -651,13 +664,27 @@ impl Mercury {
         }
     }
 
+    /// The channel route's own model, when the messaging chat this window opened overrides
+    /// the profile default. A local chat has no channel route to describe.
+    pub(super) fn channel_model(&self) -> Option<&chat_view::ChannelModel> {
+        self.chat.remote_channel.as_ref().filter(|_| self.chat.is_remote())
+    }
+
     pub(super) fn composer_options(&self) -> &mercury_engine::models::GenerationOptions {
         if self.chat.is_remote() { &self.chat.remote_options } else { &self.models.options }
     }
 
     pub(super) fn composer_model(&self) -> Option<std::borrow::Cow<'_, mercury_engine::models::Model>> {
         let config = self.composer_config();
-        self.models.model_for_group(&config.model, self.composer_options().provider_group.as_deref())
+        // A channel route's model is looked up in the group it was picked under, and an
+        // ungrouped pick stays ungrouped: the gateway cleared the group, so borrowing this
+        // window's group would hand the route capabilities it was not picked for. Only a chat
+        // with no channel route reads the profile's group.
+        let group = match self.channel_model() {
+            Some(channel) => channel.group.as_deref(),
+            None => self.composer_options().provider_group.as_deref(),
+        };
+        self.models.model_for_group(&config.model, group)
     }
 
     pub(super) fn context_window(&self) -> Option<u64> {
@@ -806,9 +833,50 @@ impl Mercury {
         container(content).padding(4).width(width).style(move |_| panel(p.card, 6.0, Some(p.border))).into()
     }
 
+    pub(super) fn workspace_repair_bar(&self) -> Option<Element<'_, Message>> {
+        use super::chat_view::listing::{recovery::Event, workspace};
+        let state = self.workspace_repair()?;
+        let epoch = state.epoch();
+        let p = palette(self.dark);
+        let remote = self.chat.is_remote();
+        let enabled = self.can_repair(epoch);
+        let title = if remote {
+            tr("Chat folder missing on the selected gateway")
+        } else {
+            tr("Chat folder missing on this computer")
+        };
+        let mut body = column![
+            text(title).size(14).font(medium()),
+            text(&state.missing).size(12).color(p.muted),
+        ].spacing(6);
+        if !state.choices.is_empty() {
+            let mut choices = column![].spacing(2);
+            for (name, path) in &state.choices {
+                choices = choices.push(button(text(format!("{name}  ·  {path}")).size(12))
+                    .style(quiet_button).width(Fill)
+                    .on_press_maybe(enabled.then(|| workspace(Event::Path(epoch, path.clone())))));
+            }
+            body = body.push(container(scrollable(choices)).max_height(96));
+        }
+        let mut path = text_input(tr("Destination folder on the chat’s machine"), &state.path)
+            .size(13).padding(8).style(field_input);
+        if enabled { path = path.on_input(move |value| workspace(Event::Path(epoch, value))); }
+        let mut actions = row![path].spacing(6).align_y(Alignment::Center);
+        if !remote {
+            actions = actions.push(button(text(tr("Browse…")).size(12)).style(outline_button)
+                .on_press_maybe(enabled.then(|| workspace(Event::Browse(epoch)))));
+        }
+        let apply = button(text(tr("Move chat")).size(12)).style(primary_button)
+            .on_press_maybe((enabled && !state.path.trim().is_empty()).then(|| workspace(Event::Move(epoch))));
+        let content = body.push(actions.push(apply));
+        Some(container(content).padding(12).width(Fill)
+            .style(move |_| panel(p.card, 8.0, Some(p.border))).into())
+    }
+
     fn chat(&self) -> Element<'_, Message> {
         let mut content = column![].height(Fill);
         if let Some(banner) = &self.banner { content = content.push(self.banner_view(banner)); }
+        content = content.extend(self.workspace_repair_bar());
         let portal = self.artwork.is_some();
         // The redesign's new chat is the composer alone, centred on the artwork.
         let fresh = self.history.turns.is_empty() && !self.running;
@@ -824,7 +892,7 @@ impl Mercury {
             ].spacing(3)).padding(6).width(180).style(move |_| panel(p.background, 8.0, Some(p.border))));
         }
         if !self.follow_stream && self.running {
-            content = content.push(container(button(icon("arrow-down", 14, palette(self.dark).muted)).on_press(Message::JumpToLatest).padding(6).style(quiet_button)).center_x(Fill));
+            content = content.push(container(button(icon("arrow-down", 14, palette(self.dark).muted)).on_press(Message::HistoryPage(self.run_id, Direction::Latest)).padding(6).style(quiet_button)).center_x(Fill));
         }
         if !self.draft_files.files.is_empty() || self.draft_files.pending>0 {
             content=content.push(container(self.draft_files.view().map(Message::Attachment)).padding([2,16]));
@@ -866,8 +934,23 @@ impl Mercury {
 
     pub(super) fn banner_view<'a>(&self, banner: &'a Banner) -> Element<'a, Message> {
         let p = palette(self.dark);
-        container(row![text(&banner.text).size(12).color(if banner.error { hex(0xcf222e) } else { p.muted }).width(Fill),
-            icon_button("close", tr("Dismiss"), Message::Dismiss, p)].spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
+        let mut actions = row![text(&banner.text).size(12).color(if banner.error { hex(0xcf222e) } else { p.muted }).width(Fill)];
+        if let Some(undo) = crate::archive_undo::available(self) {
+            actions = actions.push(button(text(tr("Undo")).size(12))
+                .on_press(Message::UndoArchive(undo.token.clone())).style(quiet_button));
+        }
+        container(actions.push(icon_button("close", tr("Dismiss"), Message::Dismiss, p))
+            .spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
+            .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
+    }
+
+    /// The one notice a previous unexpected exit left. It sits above every screen, apart from
+    /// the generic banner, so a startup error and the notice can show together.
+    fn recovery_notice_view<'a>(&self, notice: &'a str) -> Element<'a, Message> {
+        let p = palette(self.dark);
+        container(row![text(notice).size(12).color(p.muted).width(Fill),
+            icon_button("close", tr("Dismiss"), Message::DismissRecovery, p)]
+            .spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
             .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
     }
 
@@ -916,13 +999,37 @@ impl Mercury {
         layers.width(Fill).height(Fill).into()
     }
 
+    fn append_routine_status<'a>(&self, mut messages: widget::Column<'a, Message>, p: Palette) -> widget::Column<'a, Message> {
+        // A routine's chat shows its run live while the scheduler executes it; the finished turn replaces this.
+        if let (Some(current), Some(library)) = (&self.current, &self.library) && current.title.starts_with("Routine · ")
+            && let Some(job) = super::routine_chats::job_of(library, &current.id) && let Some(secs) = self.scheduled.live(&job) {
+            let status = crate::tr_format!("Running now · {}:{:02}", "运行中 · {}:{:02}", "執行中 · {}:{:02}", secs / 60, secs % 60);
+            messages = messages.push(container(row![icon("watch", 12, p.accent), text(status).size(11).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center)).padding([0, 12]));
+        }
+        messages
+    }
+
+    fn history_button(&self, direction: Direction, label: &'static str) -> Element<'_, Message> {
+        container(button(text(label).size(12)).style(quiet_button).padding([6, 12])
+            .on_press(Message::HistoryPage(self.run_id, direction))).center_x(Fill).into()
+    }
+
     fn transcript(&self, hud: bool) -> Element<'_, Message> {
         let portal = self.artwork.is_some();
         let p = palette(self.dark);
         let imported = self.current.as_ref().is_some_and(|s| matches!(s.source, mercury_library::SessionSource::Upstream { .. }));
         let mut messages = column![].spacing(18).padding([20, 24]);
         if imported { messages = messages.push(text(tr("Imported session · Historical tool records do not establish approval in this app.")).size(11).color(p.muted)); }
-        for (turn_index, turn) in self.history.turns.iter().enumerate() {
+        let visible_turns = self.visible_turns();
+        if visible_turns.start > 0 {
+            messages = messages.push(self.history_button(Direction::Earlier, tr("Show earlier messages")));
+        }
+        let mut settings = markdown::Settings::with_text_size(appearance::chat_size(13.0), theme_for(self.dark));
+        settings.style.font = appearance::font();
+        settings.style.inline_code_font = Font::with_name("JetBrains Mono");
+        settings.style.code_block_font = Font::with_name("JetBrains Mono");
+        for turn_index in visible_turns.clone() {
+            let turn = &self.history.turns[turn_index];
             let mut turn_block = column![].spacing(18).width(Fill);
             let (visible, speaker) = super::group_prompt(&turn.prompt);
             if !visible.is_empty() || !turn.attachments.is_empty() {
@@ -969,11 +1076,7 @@ impl Mercury {
                         }
                         if body.is_empty() && calls.is_empty() {
                             assistant = assistant.push(text(if turn.status == Status::Running { tr("Thinking…") } else { tr("No text response.") }).size(12).color(p.muted));
-                        } else if let Some(Some(content)) = self.rendered.get(turn_index).and_then(|r| r.get(entry_index)) {
-                            let mut settings = markdown::Settings::with_text_size(appearance::chat_size(13.0), theme_for(self.dark));
-                            settings.style.font = appearance::font();
-                            settings.style.inline_code_font = Font::with_name("JetBrains Mono");
-                            settings.style.code_block_font = Font::with_name("JetBrains Mono");
+                        } else if let Some(Some(content)) = self.rendered.get(turn_index - visible_turns.start).and_then(|r| r.get(entry_index)) {
                             assistant = assistant.push(markdown::view_with(content.items(), settings, &Reply));
                         }
                         // Completed calls are represented by the result group. Keep unanswered
@@ -1037,12 +1140,13 @@ impl Mercury {
             }
             messages = messages.push(container(turn_block).id(super::chat_scroll::turn_id(hud, turn_index)).width(Fill));
         }
-        // A routine's chat shows its run live while the scheduler executes it; the finished turn replaces this.
-        if let (Some(current), Some(library)) = (&self.current, &self.library) && current.title.starts_with("Routine · ")
-            && let Some(job) = super::routine_chats::job_of(library, &current.id) && let Some(secs) = self.scheduled.live(&job) {
-            let status = crate::tr_format!("Running now · {}:{:02}", "运行中 · {}:{:02}", "執行中 · {}:{:02}", secs / 60, secs % 60);
-            messages = messages.push(container(row![icon("watch", 12, p.accent), text(status).size(11).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center)).padding([0, 12]));
+        if visible_turns.end < self.history.turns.len() {
+            messages = messages.push(row![
+                self.history_button(Direction::Newer, tr("Show newer messages")),
+                self.history_button(Direction::Latest, tr("Jump to latest")),
+            ].spacing(8));
         }
+        messages = self.append_routine_status(messages, p);
         for approval in &self.approvals { messages = messages.push(self.approval_view(approval)); }
         // The portal stage reads as one centred column (--portal conversation width), like the composer.
         let column: Element<'_, Message> = if self.artwork.is_some() && !hud { container(container(messages).max_width(portal_shell::CONVERSATION_WIDTH + 48.0)).center_x(Fill).into() } else { container(messages).width(Fill).into() };
@@ -1061,9 +1165,47 @@ impl Mercury {
         ].spacing(10)).padding(14).width(Fill).style(move |_| panel(p.background, 8.0, Some(p.border))).into()
     }
 
+    /// The dictation row: what the recorder is doing, how loud its input is and the words
+    /// heard so far. The words are temporary until the recording's transcript arrives.
+    fn dictation_status(&self, p: Palette) -> Element<'_, Message> {
+        let heard: &str = if self.voice.transcript.is_empty() { &self.voice.preview } else { &self.voice.transcript };
+        let label = if self.voice.authorizing {tr("Waiting for microphone and speech permission…")} else if self.voice.finishing {tr("Finishing dictation…")} else if heard.is_empty() {tr("Listening…")} else {heard};
+        let mut status = row![icon("mic",12,p.accent)].spacing(6).align_y(Alignment::Center);
+        if let Some(step) = self.voice.level.filter(|_| self.voice.recording) {
+            status = status.push(container(iced::widget::progress_bar(0.0..=f32::from(voice::LEVEL_STEPS), f32::from(step)).girth(4)).width(36));
+        }
+        status.push(text(label).size(12).color(p.muted)).push(Space::new().width(Fill))
+            .push(button(text(tr("Cancel")).size(11)).on_press(Message::Voice(voice::Action::CancelRecord)).padding([3,6]).style(quiet_button)).into()
+    }
+    /// The composer's model pill. A chat whose channel route overrides the profile names that
+    /// route's provider, so the model shown came from somewhere other than this window's picker.
+    fn model_pill<'a>(&'a self, label: &str, p: Palette) -> Element<'a, Message> {
+        let pill = button(row![text(label.to_owned()).size(12).color(p.muted), icon("chevron-down", 11, p.muted)].spacing(4).align_y(Alignment::Center))
+            .on_press(Message::Models(models::Action::Open)).padding([3, 7]).style(quiet_button);
+        match self.channel_model() {
+            Some(channel) => tooltip(pill, text(Self::channel_hint(channel)).size(11), tooltip::Position::Top).into(),
+            None => pill.into(),
+        }
+    }
+
+    /// The provider a channel route names on the composer's model pill.
+    pub(super) fn channel_hint(channel: &chat_view::ChannelModel) -> String {
+        crate::tr_format!("Channel route on {provider}", "渠道路由：{provider}", "通路路由：{provider}", provider = channel.provider)
+    }
+
+    /// A messaging chat keeps the name of a `/model` pick it can no longer run, so the composer
+    /// says why that name is not the profile's model.
+    fn channel_notice(&self, p: Palette) -> Option<Element<'_, Message>> {
+        let channel = self.channel_model()?;
+        if channel.available { return None; }
+        let reason = channel.reason.clone().unwrap_or_else(|| crate::tr_format!("This chat's saved model endpoint is unavailable.", "此聊天保存的模型端点已不可用。", "此聊天儲存的模型端點已無法使用。").into());
+        Some(row![icon("warning", 12, p.muted), text(reason).size(11).color(p.muted)].spacing(6).align_y(Alignment::Center).into())
+    }
+
     pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
+        let picking = self.picking_file();
         let slash_open = !slash::items(self).is_empty();
         let capturing_shortcut = self.shortcuts.is_capturing();
         let lines = self.composer.line_count().clamp(1, 7) as f32;
@@ -1072,7 +1214,7 @@ impl Mercury {
             .placeholder(composer_placeholder(self.current.as_ref().map(|c| c.id.as_str()), self.history.turns.is_empty())).font(appearance::font()).size(appearance::chat_size(13.0)).line_height(1.38).padding([4, 3]).height(height)
             .key_binding(move |press| {
                 use keyboard::key::Named;
-                if !matches!(press.status, text_editor::Status::Focused { .. }) { return None; }
+                if picking || !matches!(press.status, text_editor::Status::Focused { .. }) { return None; }
                 // While the slash popup is open it owns the arrows, Tab, Enter and Escape.
                 if slash_open && !press.modifiers.command() && !press.modifiers.shift() {
                     match press.key {
@@ -1087,7 +1229,7 @@ impl Mercury {
                 else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && press.modifiers.command() && press.modifiers.shift() { Some(text_editor::Binding::Custom(Message::QueueResume)) }
                 else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && press.modifiers.command() { Some(text_editor::Binding::Custom(Message::QueueCurrent)) }
                 else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && !press.modifiers.shift() { Some(text_editor::Binding::Custom(Message::Send)) }
-                else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::SHIFT { Some(text_editor::Binding::Paste) }
+                else if press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::SHIFT { Some(text_editor::Binding::Paste) }
                 else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::CTRL { Some(text_editor::Binding::Copy) }
                 else { text_editor::Binding::from_key_press(press) }
             }).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
@@ -1098,8 +1240,8 @@ impl Mercury {
         else if has_payload { action = action.on_press(Message::Send); }
         let shown = self.composer_config();
         let model = self.models.model_label(&shown);
-        let mut controls = row![button(row![text(short(model, 24)).size(12).color(p.muted), icon("chevron-down", 11, p.muted)].spacing(4).align_y(Alignment::Center))
-            .on_press(Message::Models(models::Action::Open)).padding([3, 7]).style(quiet_button)].spacing(4).align_y(Alignment::Center);
+        let pill = self.model_pill(&short(model, 24), p);
+        let mut controls = row![pill].spacing(4).align_y(Alignment::Center);
         if reasoning::supports(self) {
             controls=controls.push(container(button(row![text(reasoning::label(self)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press(Message::Reasoning(reasoning::Action::Open)).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
         }
@@ -1144,11 +1286,9 @@ impl Mercury {
             dock = dock.push(row![icon("pulse", 12, p.accent), text(state).size(12).color(p.muted), Space::new().width(Fill),
                 button(text(tr("End")).size(11)).on_press(Message::Voice(voice::Action::Conversation(false))).padding([3, 8]).style(quiet_button)].spacing(6).align_y(Alignment::Center));
         }
-        if dictation_busy {
-            let label=if self.voice.authorizing {tr("Waiting for microphone and speech permission…")} else if self.voice.finishing {tr("Finishing dictation…")} else if self.voice.transcript.is_empty() {tr("Listening…")} else {&self.voice.transcript};
-            dock=dock.push(row![icon("mic",12,p.accent),text(label).size(12).color(p.muted),Space::new().width(Fill),button(text(tr("Cancel")).size(11)).on_press(Message::Voice(voice::Action::CancelRecord)).padding([3,6]).style(quiet_button)].spacing(6).align_y(Alignment::Center));
-        }
+        if dictation_busy { dock=dock.push(self.dictation_status(p)); }
         if let Some(error)=&self.voice.error {dock=dock.push(text(error).size(11).color(p.muted));}
+        dock = dock.extend(self.channel_notice(p));
         if let Some(current) = &self.current {
             for entry in &self.chat.pending_queue {
                 let mut item = row![text(format!("{} · {}", entry.status, short(&entry.text, 100))).size(12).color(p.muted), Space::new().width(Fill)].spacing(6);
@@ -1169,6 +1309,7 @@ impl Mercury {
             dock = dock.push(button(row![icon("git-branch", 12, hex(0x1f8a65)), text(branch).size(11).color(p.muted)].spacing(5).align_y(Alignment::Center))
                 .on_press(Message::Navigate(Screen::Git)).padding([2, 6]).style(quiet_button));
         }
+        dock = dock.extend(self.goal_row());
         if let Some(popup) = slash::popup(self) { dock = dock.push(popup); }
         if self.composer_menu {
             let has_text = !self.composer.is_empty();
@@ -1182,6 +1323,31 @@ impl Mercury {
         // Keep the editor at a stable tree position as menus, suggestions and queued turns change.
         let dock = column![dock, surface].spacing(6);
         container(dock).padding(Padding { top: 8.0, right: 16.0, bottom: 10.0, left: 16.0 }).width(Fill).into()
+    }
+
+    /// The selected chat's standing goal: its state and progress, and a dismiss affordance only
+    /// while a fresh snapshot says it is idle. The decision is `chat_view::goal`'s; this draws it.
+    fn goal_row(&self) -> Option<Element<'_, Message>> {
+        use crate::chat_view::approval_mode::goal::{self, Status};
+        let now = goal::now_ms();
+        let snapshot = self.chat.goal.current(self.chat.session_id(), self.run_id)?;
+        let goal = snapshot.goal.as_ref()?;
+        let p = palette(self.dark);
+        let color = match goal.status {
+            Status::Active => p.accent,
+            Status::Paused => p.muted,
+            Status::Done => p.muted,
+        };
+        let mut line = row![
+            icon("zap", 12, color),
+            text(short(&goal.title, 60)).size(12).color(p.foreground),
+            text(goal::summary(snapshot, self.running, now).unwrap_or_default()).size(11).color(p.muted),
+            Space::new().width(Fill),
+        ].spacing(6).align_y(Alignment::Center);
+        if self.chat.goal.can_dismiss(self.chat.session_id(), self.run_id, now, self.running) {
+            line = line.push(icon_button("close", crate::tr_format!("Dismiss goal", "关闭目标", "關閉目標"), Message::Goal(goal::Action::Dismiss), p));
+        }
+        Some(line.into())
     }
 
     fn capabilities(&self) -> Element<'_, Message> {
@@ -1462,6 +1628,79 @@ mod composer_focus_tests {
     }
 
     #[test]
+    fn shift_insert_pastes_only_in_an_available_composer() {
+        use iced::advanced::{clipboard, mouse, renderer::Headless, widget::operation::focusable};
+        use iced::keyboard::{self, Key, Modifiers, key::{Code, Named, Physical}};
+        use iced_runtime::{UserInterface, user_interface::Cache};
+
+        struct Draft;
+        impl clipboard::Clipboard for Draft {
+            fn read(&self, _: clipboard::Kind) -> Option<String> { Some("draft".into()) }
+            fn write(&mut self, _: clipboard::Kind, _: String) {}
+        }
+
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let chat = app.library.as_ref().unwrap().create_session(None, Some("Paste")).unwrap();
+            app.open_gateway_chat(chat.clone());
+            let mut renderer = iced::futures::executor::block_on(
+                iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+            ).unwrap();
+            for (picking, modifiers, paste) in [
+                (false, Modifiers::SHIFT, true),
+                (false, Modifiers::empty(), false),
+                (false, Modifiers::SHIFT | Modifiers::CTRL, false),
+                (true, Modifiers::SHIFT, false),
+            ] {
+                app.draft_files.picking = picking.then(|| (chat.id.clone(), app.run_id));
+                let mut ui = UserInterface::build(app.composer_view(), iced::Size::new(900., 180.), Cache::new(), &mut renderer);
+                ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(crate::COMPOSER_ID)));
+                let insert = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Insert), modified_key: Key::Named(Named::Insert),
+                    physical_key: Physical::Code(Code::Insert), location: keyboard::Location::Standard,
+                    modifiers, text: None, repeat: false,
+                });
+                let mut messages = Vec::new();
+                let _ = ui.update(&[insert], mouse::Cursor::Unavailable, &mut renderer, &mut Draft, &mut messages);
+                assert_eq!(messages.iter().any(|m| matches!(m,
+                    Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(text))) if text.as_str() == "draft"
+                )), paste, "picking={picking}, modifiers={modifiers:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn holding_enter_on_attach_cannot_accept_a_composer_suggestion() {
+        use iced::advanced::{clipboard, mouse, renderer::Headless, widget::operation::focusable};
+        use iced::keyboard::{self, Key, key::{Code, Named, Physical}};
+        use iced_runtime::{UserInterface, user_interface::Cache};
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let chat = app.library.as_ref().unwrap().create_session(None, Some("Pending picker")).unwrap();
+            app.open_gateway_chat(chat.clone());
+            app.composer = text_editor::Content::with_text("look at @");
+            assert!(!crate::slash::items(&app).is_empty());
+            let mut renderer = iced::futures::executor::block_on(
+                iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+            ).unwrap();
+            for picking in [true, false] {
+                app.draft_files.picking = picking.then(|| (chat.id.clone(), app.run_id));
+                let mut ui = UserInterface::build(app.composer_view(), iced::Size::new(900., 180.), Cache::new(), &mut renderer);
+                ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(crate::COMPOSER_ID)));
+                let enter = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+                    physical_key: Physical::Code(Code::Enter), location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(), text: None, repeat: true,
+                });
+                let mut messages = Vec::new();
+                let _ = ui.update(&[enter], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+                assert!(!messages.iter().any(|m| matches!(m, Message::Send | Message::Edit(_))));
+                assert_eq!(messages.iter().any(|m| matches!(m, Message::Slash(crate::slash::Action::Accept))), !picking);
+            }
+        });
+    }
+
+    #[test]
     fn only_the_focused_composer_handles_ime_commit_and_enter() {
         crate::interaction_tests::isolated_ui_test(|| {
             use iced::advanced::{clipboard, input_method, mouse, renderer::Headless, widget::operation::focusable};
@@ -1545,3 +1784,7 @@ impl<'a> markdown::Viewer<'a, Message> for Reply {
 #[cfg(test)]
 #[path = "tool_summary_view_tests.rs"]
 mod tool_summary_view_tests;
+
+#[cfg(test)]
+#[path = "transcript_tests.rs"]
+mod transcript_tests;

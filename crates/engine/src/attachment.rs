@@ -12,6 +12,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+pub(crate) mod audio;
+pub use audio::MAX_CLIP_SECONDS;
+
 pub const MAX_ATTACHMENTS: usize = 8;
 pub const MAX_ATTACHMENT_BYTES: u64 = 4 * 1024 * 1024;
 // Including one extra byte lets the read detect growth after the metadata check.
@@ -25,6 +28,9 @@ pub struct Attachment {
     digest: String,
     pub media_type: String,
     bytes: usize,
+    /// Playing time of an audio clip, rounded up to a whole second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seconds: Option<u32>,
 }
 
 fn hash(data: &[u8]) -> String {
@@ -49,10 +55,14 @@ fn media_type(data: &[u8]) -> Result<&'static str> {
     if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
         return Ok("image/webp");
     }
-    ensure!(
-        !data.contains(&0) && std::str::from_utf8(data).is_ok(),
-        "Choose a UTF-8 text file, PNG, JPEG, GIF or WebP image"
-    );
+    let text = !data.contains(&0) && std::str::from_utf8(data).is_ok();
+    match audio::probe(data) {
+        Some(Ok(clip)) => return Ok(clip.media_type),
+        // Text that happens to begin like a tag is still text.
+        Some(Err(error)) if !text => return Err(error),
+        _ => {}
+    }
+    ensure!(text, "Choose a UTF-8 text file, a PNG, JPEG, GIF or WebP image, or a WAV or MP3 clip");
     ensure!(
         data.len() <= MAX_TEXT,
         "Text attachments must be 128 KiB or smaller"
@@ -85,6 +95,12 @@ fn blob_dir(session: &Path) -> Result<PathBuf> {
 impl Attachment {
     pub fn byte_len(&self) -> usize { self.bytes }
 
+    /// A WAV or MP3 clip, sent to models that accept audio.
+    pub fn is_audio(&self) -> bool { self.media_type.starts_with("audio/") }
+
+    /// Playing time of an attached clip, when its header was read at capture.
+    pub fn clip_seconds(&self) -> Option<u32> { self.seconds }
+
     pub fn content_digest(&self) -> &str { &self.digest }
 
     /// Where this attachment's blob lives (or will live once captured),
@@ -93,12 +109,23 @@ impl Attachment {
         session.join("attachments").join(&self.digest)
     }
 
-    /// Retained request size: about four bytes per text token, or a fixed image allowance.
+    /// Retained request size: about four bytes per text token, ten tokens per second of audio
+    /// (OpenAI's audio guide: about 600 a minute), or a fixed image allowance.
     pub fn estimated_tokens(&self) -> usize {
-        if self.media_type == "text/plain" { self.bytes.div_ceil(4) } else { crate::context::IMAGE_TOKENS }
+        match (self.media_type.as_str(), self.seconds) {
+            ("text/plain", _) => self.bytes.div_ceil(4),
+            (_, Some(seconds)) => seconds as usize * 10,
+            _ => crate::context::IMAGE_TOKENS,
+        }
     }
 
     pub fn capture(session: &Path, selected: &Path) -> Result<Self> {
+        let (name, data) = Self::read_selected(selected)?;
+        Self::capture_bytes(session, name, &data)
+    }
+
+    /// Apply native file and size checks before an optional renderer sees the selection.
+    pub fn read_selected(selected: &Path) -> Result<(String, Vec<u8>)> {
         ensure!(fs::metadata(selected)?.is_file(), "Select a regular file");
         let file = fs::File::open(selected).context("Could not read the selected file")?;
         let meta = file.metadata()?;
@@ -120,7 +147,7 @@ impl Attachment {
             data.len() as u64 <= MAX_ATTACHMENT_BYTES,
             "Attachment grew past 4 MiB while reading"
         );
-        Self::capture_bytes(session, name, &data)
+        Ok((name, data))
     }
 
     pub fn capture_data_url(session: &Path, name: String, url: &str) -> Result<Self> {
@@ -168,6 +195,7 @@ impl Attachment {
         Ok(Self {
             name,
             digest: hash(data),
+            seconds: clip_seconds(&media_type, data),
             media_type,
             bytes: data.len(),
         })
@@ -203,13 +231,17 @@ impl Attachment {
         Ok(Self {
             name,
             digest: key,
+            seconds: clip_seconds(&media_type, data),
             media_type,
             bytes: data.len(),
         })
     }
 
     pub fn data(&self, session: &Path) -> Result<Vec<u8>> {
-        self.read_verified(session, media_type)
+        let data = self.read_verified(session, media_type)?;
+        // A clip's length is read from its bytes, never taken from the reference.
+        ensure!(clip_seconds(&self.media_type, &data) == self.seconds, "The saved attachment has changed");
+        Ok(data)
     }
 
     pub(crate) fn tool_data(&self, session: &Path) -> Result<Vec<u8>> {
@@ -274,11 +306,36 @@ impl Attachment {
                 let source = std::str::from_utf8(&data)?;
                 content
                     .push(json!({"type":"text","text":format!("Attached file {label}\n{source}")}));
+            } else if file.is_audio() {
+                let format = if file.media_type == "audio/wav" { "wav" } else { "mp3" };
+                content.push(json!({"type":"input_audio","input_audio":{"data":STANDARD.encode(data),"format":format}}));
             } else {
                 content.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}", file.media_type, STANDARD.encode(data))}}));
             }
         }
         Ok(Value::Array(content))
+    }
+}
+
+fn clip_seconds(media_type: &str, data: &[u8]) -> Option<u32> {
+    let clip = media_type.starts_with("audio/").then(|| audio::probe(data)).flatten()?;
+    clip.ok().map(|clip| clip.seconds)
+}
+
+/// Whether a request message carries an attached audio clip.
+pub(crate) fn has_audio(message: &Value) -> bool {
+    message["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "input_audio"))
+}
+
+/// Replace every attached clip with a line saying why it was left out. A route that cannot take
+/// audio is told so in the clip's place; the clip is never dropped without a trace.
+pub(crate) fn omit_audio(messages: &mut [Value], reason: &str) {
+    for message in messages {
+        for part in message["content"].as_array_mut().into_iter().flatten() {
+            if part["type"] == "input_audio" {
+                *part = json!({"type":"text","text":format!("[audio omitted: {reason}]")});
+            }
+        }
     }
 }
 
@@ -305,6 +362,8 @@ pub(crate) fn anthropic_user_content(content: &Value) -> Result<Vec<Value>> {
             let (media,data)=p["image_url"]["url"].as_str().and_then(|s|s.strip_prefix("data:")).and_then(|s|s.split_once(";base64,")).context("Invalid image attachment")?;
             Ok(json!({"type":"image","source":{"type":"base64","media_type":media,"data":data}}))
         }
+        // A route on this protocol has its clips replaced before the request is built.
+        Some("input_audio") => bail!("This model's API does not accept audio"),
         _=>bail!("Unsupported attachment content"),
     }).collect()
 }
@@ -328,6 +387,82 @@ mod tests {
         fs::write(dir.path().join("attachments").join(&a.digest), "modified").unwrap();
         assert!(a.data(dir.path()).is_err());
     }
+    #[test]
+    fn a_clip_is_captured_measured_and_sent_as_it_was_attached() {
+        use audio::fixtures::{mp3, wav};
+        let dir = tempfile::tempdir().unwrap();
+        let recording = dir.path().join("memo.wav");
+        fs::write(&recording, wav(3, 8000)).unwrap();
+        let from_file = Attachment::capture(dir.path(), &recording).unwrap();
+        let from_bytes = Attachment::capture_bytes(dir.path(), "song.mp3".into(), &mp3(39)).unwrap();
+        assert_eq!((from_file.media_type.as_str(), from_file.clip_seconds(), from_file.estimated_tokens()), ("audio/wav", Some(3), 30));
+        assert_eq!((from_bytes.media_type.as_str(), from_bytes.clip_seconds()), ("audio/mpeg", Some(2)));
+        assert_eq!(Attachment::preview_bytes("song.mp3".into(), &mp3(39)).unwrap(), from_bytes);
+
+        let content = Attachment::user_content(dir.path(), "Listen", &[from_file.clone(), from_bytes]).unwrap();
+        assert_eq!(content[1], json!({"type":"input_audio","input_audio":{"data":STANDARD.encode(wav(3, 8000)),"format":"wav"}}));
+        assert_eq!(content[2]["input_audio"]["format"], "mp3");
+        assert_eq!(
+            anthropic_user_content(&content).unwrap_err().to_string(),
+            "This model's API does not accept audio"
+        );
+
+        // Damaged, compressed, empty and overlong clips are refused at capture and leave no blob.
+        let saved = || fs::read_dir(dir.path().join("attachments")).unwrap().count();
+        let before = saved();
+        let mut compressed = wav(1, 8000);
+        compressed[20] = 2;
+        let long = wav(MAX_CLIP_SECONDS + 1, 100);
+        for (name, data) in [("cut.wav", &wav(1, 8000)[..40]), ("adpcm.wav", &compressed), ("long.wav", &long), ("noise.mp3", &[&mp3(2)[..], &[0x55; 4000]].concat())] {
+            assert!(Attachment::capture_bytes(dir.path(), name.into(), data).is_err(), "{name}");
+            assert!(Attachment::preview_bytes(name.into(), data).is_err(), "{name}");
+        }
+        assert_eq!(saved(), before);
+        // Text that begins like an MP3 tag is still a text file.
+        let notes = Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"ID3 tags are described below").unwrap();
+        assert_eq!((notes.media_type.as_str(), notes.clip_seconds()), ("text/plain", None));
+        assert!(!notes.is_audio());
+        assert_eq!(notes.estimated_tokens(), 7);
+        // Neither valid UTF-8 with a NUL nor invalid UTF-8 without a NUL is a text fallback.
+        for binary in [b"ID3\0".as_slice(), b"ID3\xff"] {
+            assert_eq!(media_type(binary).unwrap_err().to_string(), "This MP3 file is damaged");
+        }
+    }
+
+    #[test]
+    fn omitting_a_clip_preserves_other_parts_and_clears_the_audio_requirement() {
+        let text = json!({"type": "text", "text": "Describe the recording"});
+        let clip = json!({"type": "input_audio", "input_audio": {"format": "mp3", "data": "AAAA"}});
+        let mut messages = [json!({"role": "user", "content": [text, clip]})];
+        assert!(has_audio(&messages[0]));
+        omit_audio(&mut messages, "text only");
+        assert!(!has_audio(&messages[0]));
+        assert_eq!(messages[0]["content"], json!([
+            text, {"type": "text", "text": "[audio omitted: text only]"}
+        ]));
+    }
+
+    #[test]
+    fn a_clip_reference_cannot_lie_about_its_length_or_reach_another_session() {
+        use audio::fixtures::wav;
+        let (ours, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let clip = Attachment::capture_bytes(ours.path(), "memo.wav".into(), &wav(3, 8000)).unwrap();
+        clip.validate_snapshot(ours.path()).unwrap();
+        for seconds in [None, Some(0), Some(1), Some(u32::MAX)] {
+            let forged = Attachment { seconds, ..clip.clone() };
+            assert!(forged.data(ours.path()).is_err(), "{seconds:?}");
+            assert!(Attachment::user_content(ours.path(), "", &[forged]).is_err());
+        }
+        let renamed = Attachment { media_type: "audio/mpeg".into(), ..clip.clone() };
+        assert!(renamed.data(ours.path()).is_err());
+        // The reference names a snapshot in its own session only.
+        assert!(clip.data(theirs.path()).is_err());
+        assert!(Attachment::user_content(theirs.path(), "", std::slice::from_ref(&clip)).is_err());
+        // A snapshot swapped for a different clip is noticed.
+        fs::write(clip.blob_path(ours.path()), wav(9, 8000)).unwrap();
+        assert!(clip.data(ours.path()).is_err());
+    }
+
     #[test]
     fn image_is_sent_in_the_selected_providers_wire_format() {
         let dir = tempfile::tempdir().unwrap();

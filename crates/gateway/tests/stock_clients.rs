@@ -261,6 +261,19 @@ async fn published_password_login_and_tickets_are_bound_to_profile_purpose_and_a
     let login_cookie = cookie(&login);
     assert_eq!(value(login).await["next"], "/mercury/");
 
+    let page = client.get(format!("{base}/")).header("host", HOST)
+        .header("cookie", &login_cookie).send().await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+    let policy = page.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_owned();
+    let html = page.text().await.unwrap();
+    let nonce = policy.split("script-src 'nonce-").nth(1).unwrap().split('\'').next().unwrap();
+    assert!(!nonce.is_empty());
+    assert!(html.contains(&format!("<script nonce=\"{nonce}\">")));
+    assert!(html.contains(&format!("<style nonce=\"{nonce}\">")));
+    assert!(html.contains("api/sessions") && html.contains("before_cursor"));
+    assert!(!html.contains("__NONCE__"));
+
     let identity = value(
         client
             .get(format!("{base}/api/auth/me"))
@@ -564,6 +577,12 @@ async fn stock_history_pages_are_read_only_and_use_canonical_rows() {
     );
     assert_eq!(mercury_engine::conversation_json(&summary.directory).unwrap(), original);
 
+    // Native mobile history and commands work without an inbound adapter.
+    assert_eq!(
+        client.get(format!("{base}/v1/models")).bearer_auth(gateway.token())
+            .send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
     let ticket = value(
         client
             .post(format!("{base}/api/auth/ws-ticket"))
@@ -598,6 +617,41 @@ async fn stock_history_pages_are_read_only_and_use_canonical_rows() {
         snapshot["result"]["messages"][2]["message_id"],
         latest["messages"][1]["message_id"]
     );
+    // Mobile uses the same ticket and legacy socket for history and commands.
+    for (method, params) in [
+        ("profiles.list", json!({})),
+        ("projects.tree", json!({})),
+        ("commands.catalog", json!({"session_id":id})),
+        ("complete.slash", json!({"session_id":id,"text":"/sta"})),
+        ("slash.exec", json!({"session_id":id,"command":"/status"})),
+        ("slash.exec", json!({"session_id":id,"command":"/reset"})),
+    ] {
+        let frame = json!({"jsonrpc":"2.0","id":2,"method":method,"params":params});
+        socket.send(Message::Text(frame.to_string().into())).await.unwrap();
+        let reply: Value = timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = socket.next().await.unwrap().unwrap();
+                let response: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if response["id"] == 2 { break response; }
+            }
+        }).await.unwrap();
+        if params["command"] == "/reset" {
+            assert!(reply.get("error").is_some(), "{reply}");
+            continue;
+        }
+        assert!(reply.get("error").is_none(), "{method}: {reply}");
+        let result = &reply["result"];
+        match method {
+            "profiles.list" => assert_eq!(result["profiles"].as_array().unwrap().len(), 1),
+            "projects.tree" => assert!(result["projects"].is_array()),
+            "commands.catalog" => {
+                assert!(result["skills"].is_object());
+                assert!(result["commands"].get("/status").is_some(), "{result}");
+            }
+            "complete.slash" => assert_eq!(result["items"][0]["text"], "/status"),
+            _ => assert!(result.to_string().contains("Idle"), "{result}"),
+        }
+    }
     socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }

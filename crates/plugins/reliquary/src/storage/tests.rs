@@ -131,6 +131,22 @@ fn persistent_native_profiles_keep_distinct_rel_ids_when_sharing_owners_and_rena
         a.knowledge_scope(Some(&unscoped)),
         RelDependencyScope::PrimaryOnly
     );
+    let (owner, _) = a.route(&unscoped).unwrap();
+    let personal = a.ego_authority.as_ref().unwrap().ego_context_with_options(
+        Some(owner),
+        phy,
+        "",
+        None,
+        EgoContextOptions {
+            budget: 400,
+            identity: EgoIdentityPolicy::Exclude,
+            dependencies: a.knowledge_scope(Some(&unscoped)),
+        },
+        str::len,
+    ).unwrap();
+    assert!(personal.standing_context.contains("Agent A pin"));
+    assert!(!personal.standing_context.contains("Shared project pin"));
+    assert!(!personal.standing_context.contains("Agent B pin"));
     drop(a);
     rename_profile(&catalog, "agent-a", "agent-renamed").unwrap();
     let renamed = Library::open(catalog.profile_path("agent-renamed").unwrap()).unwrap();
@@ -658,7 +674,7 @@ async fn check_native_ego_request(persistent_agent: bool) {
         "memory_persistent_agent":persistent_agent,
         "mcp_tools":false,"clock_tools":false,"terminal_tools":false,"file_tools":false,"skill_tools":false,
     });
-    ProfileSettings::update(&home, options.as_object().unwrap()).unwrap();
+    ProfileSettings::update(&library, options.as_object().unwrap()).unwrap();
     fs::write(home.join("SOUL.md"), "Mercury fallback persona.").unwrap();
     let notes = home.join("memories");
     fs::create_dir_all(&notes).unwrap();
@@ -670,7 +686,7 @@ async fn check_native_ego_request(persistent_agent: bool) {
     if persistent_agent {
         // The durable topology remains an agent even if the current toggle is off.
         ProfileSettings::update(
-            &home,
+            &library,
             json!({"memory_persistent_agent":false}).as_object().unwrap(),
         )
         .unwrap();

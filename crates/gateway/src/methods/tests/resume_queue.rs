@@ -91,6 +91,18 @@ async fn resume_queue_releases_the_parked_fifo() {
     };
     db.execute_batch("DROP TRIGGER reject_resumed_claim;").unwrap();
 
+    let mut other = peer(false);
+    other.principal = Some(Principal::scoped(gateway.shared.profile_id.clone(), SessionGrant {
+        actor: "other".into(), sessions: [sid.clone()].into(), operations: [SessionOperation::Control].into(),
+    }));
+    let live = gateway.shared.session(&sid).await.unwrap();
+    other.subscribe(&live, &sid);
+    let error = gateway.shared.resume_queue(&json!({"session_id":sid}), &other).await.unwrap_err();
+    assert_eq!(error.data["reason"], "permission_denied");
+    assert_eq!(lock(&live.view).generation, failed_generation);
+    assert!(lock(&live.view).queued_claim_failure().is_some());
+    drop(live);
+
     let handle = call("prompt.resume_queue", json!({"session_id":sid})).await.unwrap();
     assert_eq!(handle["ref"]["session_id"], sid.as_str());
     assert_eq!(handle["ref"]["profile_id"], gateway.shared.profile_id.as_str());
@@ -181,6 +193,12 @@ async fn resume_queue_expands_legacy_group_rounds_in_order() {
         assert_eq!(members.len(), 4);
         assert_eq!(members.iter().map(|member| member.name.as_str()).collect::<Vec<_>>(),
             vec![first.name.as_str(), second.name.as_str(), first.name.as_str(), second.name.as_str()]);
+        let first_id = library.bot_registration(&first.name).unwrap();
+        let second_id = library.bot_registration(&second.name).unwrap();
+        assert_eq!(members[0].registration_id.as_ref(), Some(&first_id));
+        assert_eq!(members[1].registration_id.as_ref(), Some(&second_id));
+        assert_eq!(members[0].registration_id, members[2].registration_id);
+        assert_eq!(members[1].registration_id, members[3].registration_id);
         assert_eq!(members[0].round, members[1].round);
         assert_eq!(members[2].round, members[3].round);
         assert_ne!(members[0].round, members[2].round);

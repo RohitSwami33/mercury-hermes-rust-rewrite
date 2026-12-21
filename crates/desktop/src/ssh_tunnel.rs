@@ -24,13 +24,12 @@ impl Drop for Guard {
         if let Ok(mut forward) = self.forward.lock() && let Some(mut child) = forward.take() { let _ = child.kill(); let _ = child.wait(); }
         // A fixture owns nothing on the remote side, so it runs no ssh command when it goes.
         if self.files.is_empty() { return; }
-        // The token is worth nothing once its server is gone, and neither is the log.
-        // The PID file is written on the remote side before the reply: a reply lost on the way back
-        // still lets the server be stopped.
-        let pid = self.remote_pid.lock().ok().and_then(|pid| pid.clone());
-        let kill = pid.map(|pid| format!("kill {pid} 2>/dev/null; ")).unwrap_or_default();
-        let _ = run(&self.ssh, &format!("{kill}[ -f \"{files}.pid\" ] && kill \"$(cat \"{files}.pid\")\" 2>/dev/null; \
-            rm -f \"{files}.token\" \"{files}.log\" \"{files}.pid\"; true", files = self.files), None);
+        // Only consult the remote pid file if the launch reply was lost.
+        // Even a remembered pid can be reused after the original agent exits.
+        let known = self.remote_pid.lock().ok().and_then(|pid| pid.clone());
+        let pid = known.or_else(|| run(&self.ssh, &format!("cat \"{}.pid\"", self.files), None).ok());
+        let command = cleanup_command(&self.files, pid.as_deref().map(str::trim));
+        let _ = run(&self.ssh, &command, None);
     }
 }
 
@@ -100,10 +99,17 @@ fn run(ssh: &Ssh, script: &str, stdin: Option<&str>) -> Result<String, String> {
 }
 
 /// The 32-hex ownership id for this machine's connections (stable per library).
-fn ownership_id(root: &Path) -> String {
+fn ownership_id(root: &Path) -> Result<String, String> {
     let path = root.join("ssh-ownership-id");
-    if let Ok(id) = std::fs::read_to_string(&path) && id.trim().len() == 32 && id.trim().bytes().all(|b| b.is_ascii_hexdigit()) { return id.trim().to_owned(); }
-    let id = hex(16); let _ = std::fs::write(&path, &id); id
+    let _lock = super::credential_files::lock(&path)?;
+    if let Ok(id) = std::fs::read_to_string(&path)
+        && id.trim().len() == 32 && id.trim().bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Ok(id.trim().to_owned());
+    }
+    let id = hex(16);
+    super::credential_files::replace(&path, id.as_bytes())?;
+    Ok(id)
 }
 
 /// The port in a serve log's ready line (READY_RE).
@@ -123,8 +129,25 @@ fn startup_port(log: &str, now: Instant, deadline: Instant) -> Result<Option<u16
 }
 
 fn check_pid(pid: &str) -> Result<(), String> {
-    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) { return Err(tr("The remote agent did not start.").into()); }
+    if !pid.parse::<i32>().is_ok_and(|value| value > 1 && value.to_string() == pid) {
+        return Err(tr("The remote agent did not start.").into());
+    }
     Ok(())
+}
+
+/// The final arguments of our isolated serve identify both the store and
+/// this particular launch. If the remote host cannot confirm them, leave
+/// the process alone. Only the per-launch files are ours to remove.
+fn cleanup_command(files: &str, pid: Option<&str>) -> String {
+    let nonce = files.rsplit('/').next().unwrap_or_default();
+    let stop = match pid.filter(|pid| check_pid(pid).is_ok()) {
+        Some(pid) => format!(
+            "case \"$(ps -ww -p {pid} -o command= 2>/dev/null)\" in \
+             *\" --ssh-session-token-file {files}.token --ssh-owner-nonce {nonce}\") kill {pid} 2>/dev/null ;; esac; "
+        ),
+        None => String::new(),
+    };
+    format!("{stop}rm -f \"{files}.token\" \"{files}.log\" \"{files}.pid\"; true")
 }
 
 /// The detached launch on the far side. Split out so the profile flag and its
@@ -136,7 +159,7 @@ fn serve_command(agent: &str, profile: &str, dir: &str, nonce: &str) -> String {
 
 /// Start the remote serve and the local forward. Blocking: run off the UI thread.
 pub(super) fn connect(root: &Path, ssh: Ssh) -> Result<Tunnel, String> {
-    let oid = ownership_id(root);
+    let oid = ownership_id(root)?;
     let nonce = hex(8);
     let token = hex(32);
     let dir = format!("$HOME/.hermes/desktop-ssh/{oid}");
@@ -182,6 +205,10 @@ impl std::fmt::Debug for Tunnel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Tunnel([redacted])") }
 }
 impl Tunnel {
+    pub(super) fn matches(&self, ssh: &Ssh) -> bool {
+        &self._guard.ssh == ssh
+    }
+
     /// Close the forward and stop the serve we started (only that pid).
     pub fn close(self) { drop(self) }
 
@@ -217,6 +244,31 @@ mod tests {
         assert_eq!(String::from_utf8(echoed.stdout).unwrap(), path);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn only_the_last_tunnel_handle_closes_its_local_forward() {
+        use std::{io::Read, os::{fd::OwnedFd, unix::net::UnixStream}};
+
+        let tunnel = Tunnel::fixture("http://127.0.0.1:3012", Ssh::default());
+        // A concurrent fork can briefly inherit a pipe reader before exec. Check
+        // the forward's echo and EOF instead of racing it with a second write.
+        let (mut stream, peer) = UnixStream::pair().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let child = Command::new("cat")
+            .stdin(OwnedFd::from(peer.try_clone().unwrap()))
+            .stdout(OwnedFd::from(peer))
+            .spawn().unwrap();
+        *tunnel._guard.forward.lock().unwrap() = Some(child);
+        let second = tunnel.clone();
+        tunnel.close();
+        stream.write_all(b"active").unwrap();
+        let mut echo = [0; 6];
+        stream.read_exact(&mut echo).unwrap();
+        assert_eq!(&echo, b"active");
+        second.close();
+        assert_eq!(stream.read(&mut echo).unwrap(), 0);
+    }
+
     /// Keeps the test's host key out of the user's own known_hosts.
     pub(super) static KNOWN_HOSTS: OnceLock<std::path::PathBuf> = OnceLock::new();
 
@@ -237,7 +289,7 @@ mod tests {
         fs::create_dir(at("home")).unwrap();
         // Stands in for `hermes serve`: announces a port this test listens on, and stays up.
         let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        fs::write(at("custom agent"), format!("#!/bin/sh\necho \"$@\" > \"$HOME/args\"\necho HERMES_BACKEND_READY port={}\nexec sleep 300\n", remote.local_addr().unwrap().port())).unwrap();
+        fs::write(at("custom agent"), format!("#!/bin/sh\necho \"$@\" > \"$HOME/args\"\necho HERMES_BACKEND_READY port={}\nwhile :; do sleep 1; done\n", remote.local_addr().unwrap().port())).unwrap();
         fs::set_permissions(at("custom agent"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(at("command"), format!("#!/bin/sh\nexport HOME='{}'\nexec /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n", at("home").display())).unwrap();
         fs::set_permissions(at("command"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -280,7 +332,7 @@ mod tests {
             }
         }).await.expect("SSH did not forward the test payload within 10 seconds");
         assert_eq!(&got, b"hello");
-        let folder = at("home").join(".hermes/desktop-ssh").join(ownership_id(dir.path()));
+        let folder = at("home").join(".hermes/desktop-ssh").join(ownership_id(dir.path()).unwrap());
         let files = || fs::read_dir(&folder).unwrap().flatten().collect::<Vec<_>>();
         let token = files().into_iter().find(|f| f.path().extension().is_some_and(|e| e == "token")).unwrap();
         assert_eq!(token.metadata().unwrap().permissions().mode() & 0o777, 0o600);
@@ -315,6 +367,80 @@ mod tests {
         }
         let hostile = format!("-p {} ", quoted("work; echo hi"));
         assert!(serve_command("agent", &hostile, "$D", &hex(16)).contains("-p 'work; echo hi' serve"), "a shell metacharacter stays inside the quoted argument");
+    }
+
+    #[test]
+    fn concurrent_tunnels_share_one_ownership_id_only_in_the_same_store() {
+        let store = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let ids = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4).map(|_| scope.spawn(|| ownership_id(store.path()).unwrap())).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert!(ids.iter().all(|id| id == &ids[0]));
+        assert_ne!(ids[0], ownership_id(other.path()).unwrap());
+        for bad in ["f".repeat(31), "g".repeat(32), "f".repeat(33)] {
+            std::fs::write(store.path().join("ssh-ownership-id"), &bad).unwrap();
+            let repaired = ownership_id(store.path()).unwrap();
+            assert_eq!(repaired.len(), 32);
+            assert_ne!(repaired, bad);
+        }
+        assert!(ownership_id(&store.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn a_lost_launch_reply_only_accepts_canonical_process_ids() {
+        for invalid in ["", "-2", "0", "1", "01", "+23", "99999999999999999999", "3 4"] {
+            assert!(check_pid(invalid).is_err());
+            assert!(!cleanup_command("store/nonce", Some(invalid)).contains("kill "));
+        }
+        assert!(!cleanup_command("store/nonce", None).contains("kill "));
+        assert!(cleanup_command("store/nonce", Some("2")).contains("kill 2 "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_checks_both_ownership_arguments_before_stopping_a_process() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap().join("remote home");
+        fs::create_dir_all(home.join("one")).unwrap();
+        fs::create_dir_all(home.join("two")).unwrap();
+        let files = "$HOME/one/topic";
+        struct Fixture(Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        }
+        let service = |store: &str, nonce: &str| {
+            Fixture(Command::new("sh")
+                .args(["-c", "read -r finish", "fixture", "--ssh-session-token-file"])
+                .arg(home.join(store).join("topic.token"))
+                .args(["--ssh-owner-nonce", nonce])
+                .stdin(Stdio::piped()).spawn().unwrap())
+        };
+        let cleanup = |child: &Child| {
+            let command = cleanup_command(files, Some(&child.id().to_string()));
+            assert!(Command::new("sh").arg("-c").arg(command).env("HOME", &home).status().unwrap().success());
+        };
+        let mut independent = service("two", "topic");
+        let mut different = service("one", "newer");
+        let mut ours = service("one", "topic");
+        for file in ["one/topic.token", "one/topic.pid", "one/topic.log", "two/topic.token"] {
+            fs::write(home.join(file), "fixture").unwrap();
+        }
+        // A stale reply can contain a pid now used by another service.
+        cleanup(&independent.0);
+        cleanup(&different.0);
+        cleanup(&ours.0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ours.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the owned process should have stopped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(independent.0.try_wait().unwrap().is_none());
+        assert!(different.0.try_wait().unwrap().is_none());
+        assert_eq!(fs::read_dir(home.join("one")).unwrap().count(), 0);
+        assert!(home.join("two/topic.token").is_file());
     }
 
     #[test]

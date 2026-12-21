@@ -1,5 +1,6 @@
 //! Native gateway contract for messaging adapters.
 mod acknowledgements;
+mod approval_card;
 mod approvals;
 mod channel_models;
 pub mod commands;
@@ -25,6 +26,7 @@ mod stock;
 pub mod storage;
 mod store;
 mod system_audio;
+pub mod tables;
 mod timed;
 mod transport;
 mod types;
@@ -51,7 +53,9 @@ pub use intake::*;
 pub use observations::ConnectionObservation;
 pub use policy::*;
 pub use profile::*;
-pub use quotes::{QuoteHydration, QuoteLookup, QuoteReference, ScrollbackQuote, ScrollbackReference};
+pub use quotes::{
+    QuoteAuthor, QuoteHydration, QuoteLookup, QuoteReference, ScrollbackQuote, ScrollbackReference,
+};
 pub use receiver::ReceiverItem;
 pub use repair::*;
 pub use media::{ArtifactFetch, AttachmentManifest, AudioService, MediaPurpose, MediaRead, MediaSource};

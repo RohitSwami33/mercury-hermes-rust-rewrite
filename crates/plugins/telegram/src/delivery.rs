@@ -7,8 +7,8 @@ use super::{
 use mercury_gateway_core::messaging::{
     ActorKind, Advance, Command, Control, DeliveryBody, DeliveryIntent, DeliveryPart,
     DeliveryResult, Disposition, Effect, EffectOperation, GatewayError, InboundBody, InboundEvent,
-    Ingress, InvocationOutcome, Message, ModelMenuButton, PreparationFailure, Prompt, Response,
-    RetryScope, Room, RoomKind, SendAttempt, Sender, SpokenReplyMode,
+    Ingress, InvocationOutcome, Message, ModelMenuButton, PreparationFailure, Prompt, PromptText,
+    Response, RetryScope, Room, RoomKind, SendAttempt, Sender, SpokenReplyMode,
     runtime::{blocking, db, now},
     storage, voice_codec,
 };
@@ -39,6 +39,11 @@ CREATE INDEX IF NOT EXISTS messaging_telegram_prompt_message
 ";
 
 const MAX_TEXT: usize = 4_000;
+/// A prompt's plain text is sent in one message of at most `MAX_TEXT` units.
+pub(super) const PROMPT_TEXT: PromptText = PromptText {
+    limit: MAX_TEXT,
+    escaped: false,
+};
 const MAX_PARTS: usize = 128;
 const RETIRED_PROMPT_MS: i64 = 24 * 60 * 60 * 1_000;
 const VOICE_PART: &str = "telegram-voice-";
@@ -170,8 +175,24 @@ fn voice_for(ingress: &Ingress, intent: &DeliveryIntent) -> Result<bool, Gateway
 /// Split on Unicode boundaries and keep code fenced in independently rendered messages.
 fn split(text: &str) -> Vec<String> {
     let mut pieces = Pieces::default();
-    for line in text.split_inclusive('\n') {
-        pieces.add_line(line);
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        if pieces.fence.is_none()
+            && let Some(table) =
+                mercury_gateway_core::messaging::tables::take(line, &mut lines, MAX_TEXT)
+        {
+            // More than MAX_PARTS nonempty blocks will reject the whole plan.
+            for (index, block) in table.take(MAX_PARTS + 1).enumerate() {
+                if !pieces.part.is_empty()
+                    && (index != 0 || pieces.size + block.encode_utf16().count() > MAX_TEXT)
+                {
+                    pieces.break_piece();
+                }
+                pieces.add_text(&block);
+            }
+        } else {
+            pieces.add_line(line);
+        }
     }
     pieces.finish()
 }
@@ -329,12 +350,28 @@ fn positive_id(value: &str) -> Option<i64> {
     (id > 0 && id.to_string() == value).then_some(id)
 }
 
+// A rich-text downgrade cannot repair a deleted topic or reply target.
+// Preserve the destination and let the outbox settle this exact part.
+fn missing_target(error: &Error) -> bool {
+    if error.kind != ErrorKind::Rejected { return false; }
+    let message = error.message.to_ascii_lowercase();
+    ["message thread not found", "message to be replied not found", "message to reply not found",
+        "reply_message_not_found", "topic_closed", "topic_deleted", "topic_id_invalid"]
+        .iter().any(|reason| message.contains(reason))
+}
+
+fn can_downgrade(method: &Method, error: &Error) -> bool {
+    error.kind == ErrorKind::Rejected && !missing_target(error)
+        && (matches!(method, Method::SendRichMessage) || error.message.contains("parse entities"))
+}
+
 fn failure(error: Error, editing: bool, uploading: bool) -> DeliveryResult {
     match error.kind {
         ErrorKind::RateLimited => DeliveryResult::Retryable {
             after: Duration::from_secs(error.retry_after.unwrap_or(3)),
             scope: RetryScope::Account,
         },
+        ErrorKind::Rejected if missing_target(&error) => DeliveryResult::Rejected,
         ErrorKind::Rejected if editing && error.message.contains("message is not modified") => {
             DeliveryResult::Uncertain
         }
@@ -568,11 +605,7 @@ pub(super) async fn send(
             .await
     };
     if let Some(plain) = plain_fallback
-        && result.as_ref().is_err_and(|error| {
-            error.kind == ErrorKind::Rejected
-                && (matches!(method, Method::SendRichMessage)
-                    || error.message.contains("parse entities"))
-        })
+        && result.as_ref().is_err_and(|error| can_downgrade(&method, error))
         && ingress.recheck_send(&attempt).await.is_ok()
     {
         let plain_method = if editing {
@@ -640,8 +673,12 @@ fn prompt_options(prompt: &Prompt) -> (&str, Vec<(&str, Response)>) {
             text,
             allow_session,
             allow_persistent,
+            deny_only,
         } => {
-            let mut choices = vec![("Approve once", Response::Approve)];
+            let mut choices = Vec::new();
+            if !*deny_only {
+                choices.push(("Approve once", Response::Approve));
+            }
             if *allow_session {
                 choices.push(("Approve for this session", Response::ApproveForSession));
             }
@@ -959,6 +996,61 @@ pub(super) async fn callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_targets_do_not_use_format_or_edit_fallbacks() {
+        let rejected = |message: &str| Error {
+            kind: ErrorKind::Rejected,
+            message: message.into(),
+            retry_after: None,
+        };
+        let unsupported = rejected("Bad Request: rich messages unsupported");
+        assert!(can_downgrade(&Method::SendRichMessage, &unsupported));
+        assert!(!can_downgrade(&Method::EditMessageText, &unsupported));
+        assert!(can_downgrade(&Method::EditMessageText, &rejected("can't parse entities")));
+        assert_eq!(failure(unsupported, true, false), DeliveryResult::EditNotPublished);
+
+        let lost = rejected("Bad Request: message thread not found");
+        assert!(!can_downgrade(&Method::SendRichMessage, &lost));
+        assert_eq!(failure(lost, true, false), DeliveryResult::Rejected);
+    }
+
+    #[test]
+    fn a_deny_only_card_offers_deny_alone() {
+        let responses = |prompt: &Prompt| -> Vec<Response> {
+            prompt_options(prompt).1.into_iter().map(|(_, response)| response).collect()
+        };
+        let approval = |deny_only| Prompt::Approval {
+            text: "card".into(),
+            allow_session: false,
+            allow_persistent: false,
+            deny_only,
+        };
+        assert_eq!(responses(&approval(false)), [Response::Approve, Response::Deny]);
+        assert_eq!(responses(&approval(true)), [Response::Deny]);
+        let text = "x".repeat(PROMPT_TEXT.limit);
+        assert_eq!(bounded(&text, MAX_TEXT), text);
+    }
+
+    #[test]
+    fn the_adapter_declares_the_prompt_limit_its_delivery_keeps() {
+        let adapter = crate::settings::configure(std::path::Path::new(""), json!({"bot_id":42})).unwrap().factory;
+        let declared = adapter.descriptor().capabilities.prompt_text;
+        assert_eq!((declared.limit, declared.escaped), (4_000, false));
+    }
+
+    #[test]
+    fn table_segments_preserve_cells_and_retry_identity() {
+        mercury_gateway_core::messaging::test_support::check_table_delivery(
+            MAX_TEXT,
+            Room {
+                kind: RoomKind::Group,
+                chat: "-301".into(),
+                thread: Some("thread:302".into()),
+            },
+            prepare,
+        );
+    }
 
     #[test]
     fn a_code_block_split_across_pieces_stays_code_in_each() {

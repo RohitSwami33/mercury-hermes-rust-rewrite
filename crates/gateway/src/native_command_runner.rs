@@ -68,6 +68,29 @@ fn model_selection(args: &str) -> Result<(&str, Option<&str>), RpcError> {
     Ok((model, Some(provider)))
 }
 
+/// The loop, goal or subgoal command a native slash line names, with the note
+/// a control verb owes the operator when it ignored trailing words.
+fn loop_invocation(
+    action: Action,
+    args: &str,
+) -> Option<Result<(super::session_loop::LoopCommand, Option<String>), String>> {
+    match action {
+        Action::Loop => Some(parse_loop_command(args).map(|command| (command, None))),
+        Action::Goal => Some(parse_goal_command(args).map(|goal| (goal.command, goal.note))),
+        Action::Subgoal => Some(parse_subgoal_command(args).map(|command| (command, None))),
+        _ => None,
+    }
+}
+
+/// Append the note a control verb owes the operator to its reply.
+fn with_note(mut result: Value, note: Option<String>) -> Value {
+    if let Some(note) = note {
+        let output = result["output"].as_str().unwrap_or_default();
+        result["output"] = json!(format!("{output}\n{note}"));
+    }
+    result
+}
+
 impl Shared {
     /// Run an inner dispatch on a dedicated large-stack thread. Polling
     /// it inline (`Box::pin(...).await`) stacks every nesting level
@@ -114,20 +137,19 @@ impl Shared {
         session: Option<Arc<LiveSession>>,
     ) -> RpcResult {
         let args = args.trim();
-        let loop_command = match action {
-            Action::Loop => Some(parse_loop_command(args)),
-            Action::Goal => Some(parse_goal_command(args)),
-            Action::Subgoal => Some(parse_subgoal_command(args)),
-            _ => None,
-        };
-        if let Some(command) = loop_command {
-            let command = command.map_err(RpcError::invalid)?;
+        if let Some(command) = loop_invocation(action, args) {
+            let (command, note) = command.map_err(RpcError::invalid)?;
             let session =
                 session.ok_or_else(|| RpcError::invalid("An attached conversation is required"))?;
             let result = self
-                .control_session_loop(session, command, optional_string(params, "request_id")?)
+                .control_session_loop(
+                    session,
+                    command,
+                    optional_string(params, "request_id")?,
+                    None,
+                )
                 .await?;
-            return Ok(reply(action, args, result));
+            return Ok(reply(action, args, with_note(result, note)));
         }
         if matches!(action, Action::Learn | Action::Refine) {
             let session =
@@ -201,7 +223,7 @@ impl Shared {
             | Action::ApprovalManual
             | Action::ApprovalSmart
             | Action::ApprovalOff => {
-                let root = self.library.root().to_owned();
+                let profile = self.library.clone();
                 let mode = match action {
                     Action::ApprovalManual => Some("manual"),
                     Action::ApprovalSmart => Some("smart"),
@@ -212,9 +234,9 @@ impl Shared {
                     if let Some(mode) = mode {
                         let mut patch = serde_json::Map::new();
                         patch.insert("approval_mode".into(), json!(mode));
-                        ProfileSettings::update(&root, &patch)
+                        ProfileSettings::update(&profile, &patch)
                     } else {
-                        ProfileSettings::load(&root)
+                        ProfileSettings::load(profile.root())
                     }
                 })
                 .await

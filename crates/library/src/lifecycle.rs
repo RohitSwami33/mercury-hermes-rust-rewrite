@@ -24,7 +24,8 @@ pub struct SessionQuery {
     /// Leave out native chats with no messages, as the original sidebar does.
     pub hide_empty: bool,
     /// Admit chats hidden by `session.set_hidden`. The default list leaves them
-    /// out; their owners can still open them by id.
+    /// out; their owners can still open them by id. The archived-only view always
+    /// includes them, so an archived hidden chat stays recoverable.
     pub include_hidden: bool,
 }
 
@@ -60,6 +61,32 @@ pub struct MemoryDeletionSource {
     /// A gateway-owned protected source operation that must survive removal of the transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected: Option<serde_json::Value>,
+}
+
+/// A caller's last word on a chat, asked inside the catalog write that would
+/// archive or remove it.
+pub type DeletionGuard = dyn Fn(&SessionSummary) -> bool + Send + Sync;
+
+/// What `Library::archive_for_deletion` found in its catalog write.
+#[derive(Debug)]
+pub enum DeletionArchive {
+    /// The chat is gone, active, or no longer passes the caller's check.
+    /// Nothing changed.
+    Refused,
+    /// The chat was archived already.
+    Kept,
+    /// This call archived the chat.
+    Set(SessionSummary),
+}
+
+/// Where `Library::delete_archived_guarded` stopped.
+#[derive(Debug)]
+pub enum GuardedDeletion {
+    /// The chat no longer passes the caller's check. Nothing changed.
+    Refused,
+    /// The catalog no longer lists the chat. `cleanup` is the file removal
+    /// that follows the commit, which a later deletion retries.
+    Committed { cleanup: Result<()> },
 }
 
 /// Whether the chat was ever bound to profile memory. One that cannot be read counts as bound.
@@ -106,6 +133,41 @@ impl Library {
     }
 
     pub fn delete_archived_with_memory(&self, id: &str, protected: Option<serde_json::Value>) -> Result<()> {
+        match self.delete_archived_guarded(id, protected, &|_| true)? {
+            GuardedDeletion::Committed { cleanup } => cleanup,
+            GuardedDeletion::Refused => Ok(()),
+        }
+    }
+
+    /// Archive a chat for the deletion that follows, only while `eligible`
+    /// holds for the stored record and the chat is not the active one. The
+    /// check and the flag share one catalog write, so a chat selected or
+    /// pinned a moment earlier is refused instead of losing its marker here.
+    pub fn archive_for_deletion(&self, id: &str, eligible: &DeletionGuard) -> Result<DeletionArchive> {
+        self.with_catalog(true, |catalog| {
+            let active = catalog.active_session.as_deref() == Some(id);
+            // A row whose folder cannot be read is not a missing chat.
+            if catalog.unavailable.iter().any(|(_, record)| record.id == id) {
+                return Err(missing_session(catalog, id));
+            }
+            let Some(record) = catalog.sessions.iter_mut().find(|record| record.id == id) else {
+                return Ok(DeletionArchive::Refused);
+            };
+            if active || !eligible(&self.summary(record)) {
+                return Ok(DeletionArchive::Refused);
+            }
+            if record.archived {
+                return Ok(DeletionArchive::Kept);
+            }
+            record.archived = true;
+            Ok(DeletionArchive::Set(self.summary(record)))
+        })
+    }
+
+    /// `delete_archived_with_memory` behind a caller's check that runs inside
+    /// the catalog write removing the chat. `Committed` means that write
+    /// removed the row. An error means nothing was removed.
+    pub fn delete_archived_guarded(&self, id: &str, protected: Option<serde_json::Value>, eligible: &DeletionGuard) -> Result<GuardedDeletion> {
         let directory=self.session_dir(id)?;
         let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(directory.join("session.lock"))?;
         lock.try_lock_exclusive().context("Close the conversation before deleting it")?;
@@ -115,8 +177,11 @@ impl Library {
             "Use the authenticated gateway to delete a conversation with a protected memory source");
         let bound = has_memory_binding(&directory);
         let roster = self.roster_audience(id)?;
-        self.with_catalog(true,|catalog|{
+        let removed = self.with_catalog(true,|catalog|{
             let record=find_session(catalog,id)?;
+            if !eligible(&self.summary(record)) {
+                return Ok(false);
+            }
             ensure!(record.archived && catalog.active_session.as_deref()!=Some(id),"Only archived, inactive conversations can be deleted here");
             catalog.sessions.retain(|s|s.id!=id);
             catalog.pinned_order.retain(|p|p!=id);
@@ -127,9 +192,13 @@ impl Library {
                     catalog.memory_deletion_sources.insert(id.to_owned(), MemoryDeletionSource { roster, protected });
                 }
             }
-            Ok(())
+            Ok(true)
         })?;
-        self.finish_deletions()
+        Ok(if removed {
+            GuardedDeletion::Committed { cleanup: self.finish_deletions() }
+        } else {
+            GuardedDeletion::Refused
+        })
     }
     /// Deletion commits leave this receipt even after session file cleanup. Reliquary recorded the
     /// copy's owner before staging it, so an interrupted copy can be removed without the chat.
@@ -186,7 +255,9 @@ impl Library {
             if query.project_id.as_deref().is_some_and(|id| session.project_id.as_deref() != Some(id)) { return false; }
             if matches!(query.archive, ArchiveFilter::Active) && session.archived { return false; }
             if matches!(query.archive, ArchiveFilter::Archived) && !session.archived { return false; }
-            if !query.include_hidden && session.hidden { return false; }
+            // Archived is the recovery view: a chat that is both hidden and archived would
+            // otherwise be unreachable from every listing.
+            if !query.include_hidden && session.hidden && !matches!(query.archive, ArchiveFilter::Archived) { return false; }
             if query.pinned.is_some_and(|pinned| session.pinned != pinned) { return false; }
             if session.bot.is_some() { return false; }
             if query.hide_empty && session.last_active.is_none() && matches!(session.source, SessionSource::Native) { return false; }
@@ -319,62 +390,94 @@ impl Library {
     }
 
     /// Like [`Self::move_session_workspace`], but the destination folder must
-    /// still belong to `expected_project_id` when the catalog write happens.
-    /// Member authorization resolves that project before an await; checking
-    /// again under the catalog lock closes the window where the project was
-    /// deleted and recreated (new id) in between and would otherwise inherit
-    /// the old scope's authorization.
+    /// still belong to the project authorized before the move.
     pub fn move_session_workspace_checked(
         &self,
         id: &str,
         cwd: &Path,
         expected_project_id: &str,
     ) -> Result<SessionSummary> {
-        self.move_session_workspace_inner(id, cwd, Some(Some(expected_project_id.to_owned())))
+        self.move_session_workspace_inner(id, cwd, Some(expected_project_id))
     }
 
     fn move_session_workspace_inner(
         &self,
         id: &str,
         cwd: &Path,
-        expected_project_id: Option<Option<String>>,
+        expected_project_id: Option<&str>,
     ) -> Result<SessionSummary> {
         let cwd = fs::canonicalize(cwd).context("The workspace must be an existing folder")?;
-        ensure!(cwd.is_dir(), "The workspace must be an existing folder");
-        self.with_catalog(true, |catalog| {
-            find_session(catalog, id)?;
-            let existing = catalog
-                .projects
-                .iter()
-                .find(|project| project.folder_list().iter().any(|folder| folder.path == cwd))
-                .map(|project| project.id.clone());
-            if let Some(expected) = &expected_project_id {
-                ensure!(
-                    existing.as_deref() == expected.as_deref(),
-                    "The destination project changed; retry the move"
-                );
+        self.with_catalog(true, |catalog| self.assign_workspace(catalog, id, cwd, expected_project_id))
+    }
+
+    /// Commit an already resolved workspace and the caller's settings under one
+    /// catalog lock. The caller holds the conversation writer. `save` must only
+    /// touch that chat's settings and return an undo operation for a database
+    /// failure. Neither callback may re-enter the catalog.
+    pub fn move_session_workspace_at<Undo: FnOnce() -> Result<()>>(
+        &self,
+        id: &str,
+        cwd: &Path,
+        expected_project_id: Option<&str>,
+        revision: Option<i64>,
+        save: impl FnOnce() -> Result<Undo>,
+    ) -> Result<SessionSummary> {
+        self.holding_catalog(|| {
+            ensure!(db::document_revision(&self.root, CATALOG)? == revision,
+                "The project catalog changed. Refresh before moving this chat.");
+            let current = fs::canonicalize(cwd).context("The workspace must be an existing folder")?;
+            ensure!(current == cwd, "The workspace changed while moving this chat");
+            let mut undo = None;
+            let result = self.locked_catalog(true, |catalog| {
+                let moved = self.assign_workspace(catalog, id, cwd.to_owned(), expected_project_id)?;
+                undo = Some(save()?);
+                Ok(moved)
+            });
+            if let (Err(error), Some(restore)) = (&result, undo) {
+                restore().with_context(|| format!("Could not restore settings after a catalog failure: {error:#}"))?;
             }
-            let project_id = match existing {
-                Some(project_id) => project_id,
-                None => {
-                    let name = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy().into_owned();
-                    let project = Project {
-                        id: new_id("project"),
-                        name,
-                        path: cwd.clone(),
-                        archived: false,
-                        folders: vec![ProjectFolder {
-                            path: cwd.clone(), label: None, is_primary: true, added_at: Some(now()),
-                        }],
-                    };
-                    catalog.projects.push(project.clone());
-                    project.id
-                }
-            };
-            let record = find_session_mut(catalog, id)?;
-            record.project_id = Some(project_id);
-            Ok(self.summary(record))
+            result
         })
+    }
+
+    fn assign_workspace(
+        &self,
+        catalog: &mut Catalog,
+        id: &str,
+        cwd: PathBuf,
+        expected_project_id: Option<&str>,
+    ) -> Result<SessionSummary> {
+        ensure!(cwd.is_dir(), "The workspace must be an existing folder");
+        find_session(catalog, id)?;
+        let existing = catalog
+            .projects
+            .iter()
+            .find(|project| project.folder_list().iter().any(|folder| folder.path == cwd))
+            .map(|project| project.id.clone());
+        if let Some(expected) = expected_project_id {
+            ensure!(existing.as_deref() == Some(expected), "The destination project changed. Retry the move.");
+        }
+        let project_id = match existing {
+            Some(project_id) => project_id,
+            None => {
+                let name = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy().into_owned();
+                let project = Project {
+                    id: new_id("project"),
+                    name,
+                    path: cwd.clone(),
+                    archived: false,
+                    folders: vec![ProjectFolder {
+                        path: cwd, label: None, is_primary: true, added_at: Some(now()),
+                    }],
+                };
+                let id = project.id.clone();
+                catalog.projects.push(project);
+                id
+            }
+        };
+        let record = find_session_mut(catalog, id)?;
+        record.project_id = Some(project_id);
+        Ok(self.summary(record))
     }
 
     /// Rebuild the derived index for every currently visible catalog session.
@@ -706,6 +809,24 @@ mod tests {
     }
 
     #[test]
+    fn the_archived_view_recovers_a_hidden_chat_that_other_listings_leave_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let chat = library.create_session(None, Some("Recover me")).unwrap();
+        library.set_archived(&chat.id, true).unwrap();
+        library.set_hidden(&chat.id, true).unwrap();
+        let ids = |query: &SessionQuery| library.list_sessions(query).unwrap().into_iter().map(|s| s.id).collect::<Vec<_>>();
+        // Active and all-chat listings still keep hidden rows out.
+        assert!(ids(&SessionQuery::default()).is_empty());
+        assert!(ids(&SessionQuery { archive: ArchiveFilter::All, ..Default::default() }).is_empty());
+        // The archived view is the recovery surface for a chat that is hidden and archived.
+        assert_eq!(ids(&SessionQuery { archive: ArchiveFilter::Archived, ..Default::default() }), [chat.id.clone()]);
+        assert_eq!(ids(&SessionQuery { archive: ArchiveFilter::Archived, include_hidden: true, ..Default::default() }), [chat.id.clone()]);
+        let reopened = Library::open(temp.path()).unwrap();
+        assert_eq!(reopened.list_sessions(&SessionQuery { archive: ArchiveFilter::Archived, ..Default::default() }).unwrap().len(), 1);
+    }
+
+    #[test]
     fn an_exact_id_wins_over_a_title_and_an_active_chat_wins_over_an_archive() {
         let temp = tempfile::tempdir().unwrap();
         let library = Library::open(temp.path()).unwrap();
@@ -741,6 +862,66 @@ mod tests {
         assert_eq!(reopened.workspace_for_session(&chat.id).unwrap(), Some(fs::canonicalize(&folder).unwrap()));
         assert!(library.move_session_workspace("unknown", &folder).is_err());
         assert!(library.move_session_workspace(&chat.id, &temp.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn checked_workspace_writes_fence_stale_changes_and_undo_a_failed_database_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let chat = library.create_session(None, None).unwrap();
+        let dir = root.path().canonicalize().unwrap().join("dest");
+        fs::create_dir(&dir).unwrap();
+        let revision = library.catalog_revision();
+        let project = library.create_project(&dir, Some("Active"), false).unwrap();
+        let never = || -> Result<fn() -> Result<()>> { panic!("settings must not be touched") };
+        assert!(library.move_session_workspace_at(&chat.id, &dir, None, revision, never).is_err());
+        let revision = library.catalog_revision();
+        assert!(library.move_session_workspace_at(&chat.id, &dir, Some("other"), revision, never).is_err());
+        // A canonical Windows path has a verbatim prefix that normalizes ".." during join.
+        let noncanonical = root.path().join("dest").join("..").join("dest");
+        assert_ne!(noncanonical, dir);
+        assert_eq!(noncanonical.canonicalize().unwrap(), dir);
+        let error = library.move_session_workspace_at(&chat.id, &noncanonical, None, revision, never).unwrap_err();
+        assert!(error.to_string().contains("changed while moving"));
+        let missing = dir.join("missing");
+        let error = library.move_session_workspace_at(&chat.id, &missing, None, revision, never).unwrap_err();
+        assert!(error.to_string().contains("existing folder"));
+        let fail = || -> Result<fn() -> Result<()>> { bail!("settings failure") };
+        let error = library.move_session_workspace_at(&chat.id, &dir, None, revision, fail).unwrap_err();
+        assert!(error.to_string().contains("settings failure"));
+        assert_eq!(library.catalog_revision(), revision);
+        let state = std::cell::Cell::new("old");
+        db::open(library.root()).unwrap().execute_batch(
+            "CREATE TRIGGER refuse_move BEFORE UPDATE ON documents WHEN new.name='catalog'
+             BEGIN SELECT RAISE(ABORT, 'test failure'); END;"
+        ).unwrap();
+        let error = library.move_session_workspace_at(&chat.id, &dir, Some(&project.id), revision, || {
+            state.set("new");
+            Ok(|| {
+                assert_eq!(state.replace("restored"), "new");
+                Ok(())
+            })
+        }).unwrap_err();
+        assert!(format!("{error:#}").contains("test failure"));
+        assert_eq!(state.get(), "restored");
+        assert_eq!(library.session(&chat.id).unwrap().project_id, None);
+    }
+
+    #[test]
+    fn guarded_workspace_write_returns_the_committed_project() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let chat = library.create_session(None, None).unwrap();
+        let path = root.path().canonicalize().unwrap().join("new");
+        fs::create_dir(&path).unwrap();
+        let saved = std::cell::Cell::new(false);
+        let moved = library.move_session_workspace_at(&chat.id, &path, None, library.catalog_revision(), || {
+            saved.set(true);
+            Ok(|| panic!("a committed move must keep its settings"))
+        }).unwrap();
+        assert!(saved.get());
+        assert_eq!(moved.project_id, library.session(&chat.id).unwrap().project_id);
+        assert_eq!(library.workspace_for_session(&chat.id).unwrap().unwrap(), path);
     }
 
     #[test]

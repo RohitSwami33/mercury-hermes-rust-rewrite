@@ -1,0 +1,12 @@
+[package]
+name = "mercury-video-plugin"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+tempfile = "3"
+tokio.workspace = true
+tokio-util.workspace = true

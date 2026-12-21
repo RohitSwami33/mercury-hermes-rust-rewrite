@@ -29,6 +29,7 @@ pub enum Action {
     SearchSessions,
     PinSession,
     ArchiveSession,
+    UndoArchive,
     OpenFolder,
     Palette,
     Settings,
@@ -128,6 +129,7 @@ const ACTIONS: &[Spec] = &[
         Session,
         &[]
     ),
+    spec!(UndoArchive, "session.undoArchive", "Undo archive", Session, &["mod+z"]),
     spec!(
         OpenFolder,
         "workspace.openFolder",
@@ -631,6 +633,9 @@ fn with_modifiers(base: &str, modifiers: keyboard::Modifiers) -> String {
     parts.join("+")
 }
 fn allowed_in_input(action: Action, combo: &str) -> bool {
+    if action == Action::UndoArchive {
+        return false;
+    }
     let mut parts = combo.split('+').collect::<Vec<_>>();
     let Some(base) = parts.pop() else {
         return false;

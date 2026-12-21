@@ -10,14 +10,39 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+#[cfg(feature = "video-frames")]
+mod video;
+#[cfg(test)]
+#[cfg(feature = "video-frames")]
+mod video_tests;
+
+#[cfg(feature = "video-frames")]
+use {
+    crate::{Mercury, Message, Screen, connections},
+    iced::Task,
+    mercury_engine::{CancellationToken, MAX_ATTACHMENTS},
+    mercury_video_plugin::Storyboard,
+    uuid::Uuid,
+    video::Request,
+};
+
+#[derive(Clone)]
+pub(super) enum Selection {
+    File(Attachment),
+    #[cfg(feature = "pdf-pages")]
+    Pages(Vec<(Attachment, std::sync::Arc<[u8]>)>),
+}
+
 #[derive(Clone)]
 pub(super) enum Action {
     Choose,
+    #[cfg(feature = "video-frames")]
+    VideoReady(Request, Result<Storyboard, String>),
     Selected(String, u64, u64, Result<Option<PathBuf>, String>),
     Drop(PathBuf),
     /// A clipboard image: `Drop` plus removing the temporary copy the paste wrote.
     Pasted(PathBuf),
-    Captured(String, u64, u64, Result<Attachment, String>),
+    Captured(String, u64, u64, Result<Selection, String>),
     Remove(usize),
 }
 impl std::fmt::Debug for Action {
@@ -30,6 +55,10 @@ impl std::fmt::Debug for Action {
 pub(super) struct DraftFiles {
     pub(super) files: Vec<Attachment>,
     pub(super) pending: usize,
+    #[cfg(feature = "video-frames")]
+    previews: std::collections::HashMap<String, iced::widget::image::Handle>,
+    #[cfg(feature = "video-frames")]
+    pub(super) video: Option<(uuid::Uuid, tokio_util::sync::DropGuard)>,
     /// Prevent a picker or drop from starting a capture before the archive reply arrives.
     pub(super) archive_pending: Option<(String, u64)>,
     /// A file picker open for this chat. Archiving waits for it, so its choice is never dropped.
@@ -53,7 +82,12 @@ impl DraftFiles {
         }
         let files: Vec<Attachment> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         Attachment::validate_set(&files).map_err(|e| e.to_string())?;
-        Ok(Self { files, ..Self::default() })
+        Ok(Self {
+            #[cfg(feature = "video-frames")]
+            previews: video::previews(directory, &files),
+            files,
+            ..Self::default()
+        })
     }
     pub(super) fn picking(&self, owner: &str, epoch: u64) -> bool { held_for(&self.picking, owner, epoch) }
     pub(super) fn archiving(&self, owner: &str, epoch: u64) -> bool { held_for(&self.archive_pending, owner, epoch) }
@@ -66,12 +100,41 @@ impl DraftFiles {
             .map_err(|e| e.to_string())?;
         temp.persist(dir.join("draft-attachments.json"))
             .map_err(|e| e.to_string())?;
+        #[cfg(feature = "video-frames")]
+        self.previews.retain(|id, _| files.iter().any(|f| f.content_digest() == id));
         self.files = files;
         Ok(())
     }
+    fn append(&mut self, dir: &Path, selection: Selection) -> Result<(), String> {
+        let batch = match selection {
+            Selection::File(file) => vec![file],
+            #[cfg(feature = "pdf-pages")]
+            Selection::Pages(pages) => document::admit(dir, &self.files, pages).map_err(|e| format!("{e:#}"))?,
+        };
+        let mut files = self.files.clone();
+        for file in batch {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+        if files != self.files {
+            self.replace(dir, files)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn view(&self) -> Element<'_, Action> {
         let mut list = column![].spacing(2);
         for (index, file) in self.files.iter().enumerate() {
+            #[cfg(feature = "video-frames")]
+            if let Some(handle) = self.previews.get(file.content_digest()) {
+                use iced::widget::{image, tooltip};
+                list = list.push(tooltip(
+                    image(handle.clone()).height(66),
+                    image(handle.clone()).width(380),
+                    tooltip::Position::Top,
+                ));
+            }
             list = list.push(
                 row![
                     text(&file.name).size(12),
@@ -86,6 +149,11 @@ impl DraftFiles {
         }
         if self.pending > 0 {
             list = list.push(text(tr("Adding attachment…")).size(11));
+        }
+        #[cfg(feature = "video-frames")]
+        if !self.previews.is_empty() {
+            use iced::widget::{container, scrollable};
+            return container(scrollable(list)).max_height(148).into();
         }
         list.into()
     }
@@ -115,7 +183,51 @@ pub(super) fn choose() -> Result<Option<PathBuf>, String> {
     crate::picker::choose(tr("Attach a file"),false)
 }
 
+async fn capture_selection(
+    directory: PathBuf, path: PathBuf, existing: Vec<Attachment>,
+) -> anyhow::Result<Selection> {
+    #[cfg(feature = "pdf-pages")]
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) {
+        return document::capture(path, existing).await;
+    }
+    #[cfg(not(feature = "pdf-pages"))]
+    let _ = existing;
+    tokio::task::spawn_blocking(move || Attachment::capture(&directory, &path).map(Selection::File)).await?
+}
+
+#[cfg(feature = "pdf-pages")]
+mod document;
+
 impl super::Mercury {
+    pub(super) fn picking_file(&self) -> bool {
+        self.current.as_ref().is_some_and(|chat| self.draft_files.picking(&chat.id, self.run_id))
+    }
+
+    pub(super) fn can_attach_file(&self) -> bool {
+        self.screen == super::Screen::Chat && !self.onboarding.open && self.current.as_ref().is_some_and(|chat| {
+            !self.draft_files.picking(&chat.id, self.run_id) && !self.draft_files.archiving(&chat.id, self.run_id)
+        })
+    }
+
+    fn selected_file(
+        &mut self,
+        owner: String,
+        epoch: u64,
+        draft: u64,
+        result: Result<Option<PathBuf>, String>,
+    ) -> iced::Task<super::Message> {
+        if self.current.as_ref().is_none_or(|chat| chat.id != owner) || epoch != self.run_id || draft != self.draft_epoch {
+            return iced::Task::none();
+        }
+        self.draft_files.picking = None;
+        match result {
+            Ok(Some(path)) => return self.attachment_action(Action::Drop(path)),
+            Err(e) => self.error(e),
+            Ok(None) => {}
+        }
+        iced::Task::none()
+    }
+
     pub(super) fn attachment_action(&mut self, action: Action) -> iced::Task<super::Message> {
         use super::Message;
         use iced::Task;
@@ -135,6 +247,10 @@ impl super::Mercury {
             return Task::none();
         }
         match action {
+            #[cfg(feature = "video-frames")]
+            Action::Drop(path) if video::is_mp4(&path) => return start_video(self, path),
+            #[cfg(feature = "video-frames")]
+            Action::VideoReady(request, result) => finish_video(self, request, result),
             Action::Choose => {
                 self.attach_menu = false;
                 // One picker at a time: a second would replace the marker that holds archiving.
@@ -152,15 +268,7 @@ impl super::Mercury {
                 );
             }
             Action::Selected(owner, original_epoch, original_draft, result) => {
-                if owner != id || original_epoch != epoch || original_draft != self.draft_epoch {
-                    return Task::none();
-                }
-                self.draft_files.picking = None;
-                match result {
-                    Ok(Some(path)) => return self.attachment_action(Action::Drop(path)),
-                    Err(e) => self.error(e),
-                    Ok(None) => {}
-                }
+                return self.selected_file(owner, original_epoch, original_draft, result);
             }
             Action::Drop(path) => {
                 if self.screen != super::Screen::Chat {
@@ -172,14 +280,10 @@ impl super::Mercury {
                 }
                 self.draft_files.pending += 1;
                 let draft = self.draft_epoch;
+                let existing = self.draft_files.files.clone();
                 return Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || {
-                            Attachment::capture(&directory, &path).map_err(|e| format!("{e:#}"))
-                        })
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r)
+                        capture_selection(directory, path, existing).await.map_err(|e| format!("{e:#}"))
                     },
                     move |result| Message::Attachment(Action::Captured(id.clone(), epoch, draft, result)),
                 );
@@ -201,7 +305,7 @@ impl super::Mercury {
                         tokio::task::spawn_blocking(move || {
                             let captured = Attachment::capture(&directory, &path).map_err(|e| format!("{e:#}"));
                             let _ = std::fs::remove_file(&path);
-                            captured
+                            captured.map(Selection::File)
                         })
                         .await
                         .map_err(|e| e.to_string())
@@ -216,13 +320,9 @@ impl super::Mercury {
                 }
                 self.draft_files.pending = self.draft_files.pending.saturating_sub(1);
                 match result {
-                    Ok(file) => {
-                        let mut files = self.draft_files.files.clone();
-                        if !files.contains(&file) {
-                            files.push(file);
-                            if let Err(e) = self.draft_files.replace(&directory, files) {
-                                self.error(e);
-                            }
+                    Ok(batch) => {
+                        if let Err(e) = self.draft_files.append(&directory, batch) {
+                            self.error(e);
                         }
                     }
                     Err(e) => self.error(e),
@@ -241,6 +341,121 @@ impl super::Mercury {
         Task::none()
     }
 }
+
+#[cfg(feature = "video-frames")]
+fn admit_video(
+    draft: &mut DraftFiles,
+    directory: &Path,
+    sheet: Storyboard,
+) -> anyhow::Result<()> {
+    let name = format!("video-{}-frames-no-audio.jpg", sheet.frames);
+    let preview = Attachment::preview_bytes(name.clone(), &sheet.jpeg)?;
+    let mut files = draft.files.clone();
+    let duplicate = files.contains(&preview);
+    if !duplicate {
+        Attachment::validate_group(files.iter().chain(std::iter::once(&preview)))?;
+    }
+    // Recapture duplicates too. This repairs missing or damaged blobs.
+    let file = Attachment::capture_bytes(directory, name, &sheet.jpeg)?;
+    if !duplicate {
+        files.push(file);
+        draft
+            .replace(directory, files)
+            .map_err(anyhow::Error::msg)?;
+    }
+    draft.previews.insert(
+        preview.content_digest().to_owned(),
+        iced::widget::image::Handle::from_bytes(sheet.jpeg.to_vec()),
+    );
+    Ok(())
+}
+
+#[cfg(feature = "video-frames")]
+fn video_eligible(app: &Mercury) -> bool {
+    app.connections.config.mode == connections::Mode::Local
+        && !app.chat.is_remote()
+        && matches!(
+            app.models.selected_image_support(&app.config),
+            Some((_, true))
+        )
+}
+
+#[cfg(feature = "video-frames")]
+fn start_video(app: &mut Mercury, path: PathBuf) -> Task<Message> {
+    let Some(chat) = app.current.as_ref() else {
+        return Task::none();
+    };
+    if app.screen != Screen::Chat {
+        return Task::none();
+    }
+    if !video_eligible(app) {
+        app.error(tr("Select a local gateway and a model with confirmed image support before attaching an MP4."));
+        return Task::none();
+    }
+    if app.draft_files.video.is_some() {
+        app.note(tr("Wait for the current video preview to finish."));
+        return Task::none();
+    }
+    if app.draft_files.files.len() + app.draft_files.pending >= MAX_ATTACHMENTS {
+        app.error(tr("Attach up to eight files per message"));
+        return Task::none();
+    }
+    let request = Request {
+        job: Uuid::new_v4(),
+        session: chat.id.clone(),
+        epoch: app.run_id,
+        draft: app.draft_epoch,
+        owner: app.catalog_owner(),
+        model: app.config.model.clone(),
+        group: app.models.options.provider_group.clone(),
+    };
+    let cancel = CancellationToken::new();
+    app.draft_files.pending += 1;
+    app.draft_files.video = Some((request.job, cancel.clone().drop_guard()));
+    Task::perform(
+        async move { video::prepare(path, cancel).await.map_err(|e| format!("{e:#}")) },
+        move |result| Message::Attachment(Action::VideoReady(request.clone(), result)),
+    )
+}
+
+#[cfg(feature = "video-frames")]
+fn finish_video(app: &mut Mercury, request: Request, result: Result<Storyboard, String>) {
+    if !app
+        .draft_files
+        .video
+        .as_ref()
+        .is_some_and(|(id, _)| *id == request.job)
+    {
+        return;
+    }
+    app.draft_files.video = None;
+    app.draft_files.pending = app.draft_files.pending.saturating_sub(1);
+    let Some(chat) = app.current.as_ref() else {
+        return;
+    };
+    if chat.id != request.session || app.run_id != request.epoch || app.draft_epoch != request.draft
+    {
+        return;
+    }
+    if !video_eligible(app)
+        || app.catalog_owner() != request.owner
+        || app.config.model != request.model
+        || app.models.options.provider_group != request.group
+    {
+        app.error(tr("The model changed. Attach the video again."));
+        return;
+    }
+    let directory = chat.directory.clone();
+    match result.and_then(|sheet| {
+        admit_video(&mut app.draft_files, &directory, sheet).map_err(|e| format!("{e:#}"))
+    }) {
+        Ok(()) => app.note(tr(
+            "Attached sampled frames from the first 12 seconds. Audio and later footage are omitted.",
+        )),
+        Err(error) => app.error(error),
+    }
+}
+
 pub(super) fn drop_event(
     event: iced::Event,
     _status: iced::event::Status,
@@ -268,6 +483,70 @@ mod tests {
         summary
     }
 
+    #[tokio::test]
+    async fn a_file_selection_still_captures_ordinary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        fs::write(&path, "hello").unwrap();
+        let file = capture_selection(dir.path().to_owned(), path, Vec::new()).await.unwrap();
+        let mut draft = DraftFiles::default();
+        draft.append(dir.path(), file).unwrap();
+        let files = draft.files;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "note.txt");
+        files[0].validate_snapshot(dir.path()).unwrap();
+    }
+
+    #[cfg(feature = "pdf-pages")]
+    #[tokio::test]
+    async fn a_broken_pdf_is_never_attached_as_the_original_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.PDF");
+        fs::write(&path, b"%PDF-incomplete").unwrap();
+        let original = Attachment::preview_bytes("broken.PDF".into(), b"%PDF-incomplete").unwrap();
+        assert!(capture_selection(dir.path().to_owned(), path, vec![]).await.is_err());
+        assert!(!original.blob_path(dir.path()).exists());
+    }
+
+    #[cfg(feature = "pdf-pages")]
+    #[test]
+    fn a_page_batch_is_published_once_in_document_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut draft = DraftFiles::default();
+        let pages = (1..=2).map(|n| {
+            let bytes = [b"\x89PNG\r\n\x1a\n".as_slice(), &[n]].concat();
+            let file = Attachment::preview_bytes(format!("doc.pdf.page-{n}.png"), &bytes).unwrap();
+            (file, bytes.into())
+        }).collect();
+        let selection = Selection::Pages(pages);
+        draft.append(dir.path(), selection.clone()).unwrap();
+        draft.append(dir.path(), selection).unwrap();
+        let saved = DraftFiles::load(dir.path()).unwrap();
+        assert_eq!(saved.files, draft.files);
+        assert_eq!(saved.files.len(), 2);
+        for (i, file) in saved.files.iter().enumerate() {
+            assert_eq!(file.name, format!("doc.pdf.page-{}.png", i + 1));
+            assert_eq!(file.data(dir.path()).unwrap()[8], (i + 1) as u8);
+        }
+    }
+
+    #[cfg(feature = "pdf-pages")]
+    #[test]
+    fn a_batch_that_no_longer_fits_leaves_the_saved_draft_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |n| Attachment::capture_bytes(dir.path(), format!("{n}.txt"), b"hello").unwrap();
+        let mut draft = DraftFiles::default();
+        let previous: Vec<_> = (0..7).map(file).collect();
+        draft.replace(dir.path(), previous.clone()).unwrap();
+        let bytes = b"\x89PNG\r\n\x1a\nfixture";
+        let page = |n| Attachment::preview_bytes(format!("{n}.png"), bytes).unwrap();
+        let pages = (7..9).map(|n| (page(n), std::sync::Arc::from(bytes.as_slice()))).collect();
+        assert!(draft.append(dir.path(), Selection::Pages(pages)).is_err());
+        assert!(!page(7).blob_path(dir.path()).exists());
+        assert_eq!(draft.files, previous);
+        assert_eq!(DraftFiles::load(dir.path()).unwrap().files, previous);
+    }
+
     #[test]
     fn archiving_the_current_chat_waits_for_its_loading_attachment() {
         crate::interaction_tests::isolated_ui_test(|| {
@@ -288,7 +567,7 @@ mod tests {
             assert!(!app.library.as_ref().unwrap().session(&chat.id).unwrap().archived);
 
             let file = Attachment::capture(&chat.directory, &path).unwrap();
-            let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, app.draft_epoch, Ok(file.clone())));
+            let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, app.draft_epoch, Ok(Selection::File(file.clone()))));
             assert_eq!(app.draft_files.pending, 0);
             assert_eq!(DraftFiles::load(&chat.directory).unwrap().files, vec![file.clone()]);
 
@@ -399,7 +678,7 @@ mod tests {
             let capture = app.attachment_action(Action::Selected(chat.id.clone(), epoch, app.draft_epoch, Ok(Some(path.clone()))));
             assert!(iced_runtime::task::into_stream(capture).is_some(), "the first choice is captured without picking again");
             let file = Attachment::capture(&chat.directory, &path).unwrap();
-            let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, app.draft_epoch, Ok(file.clone())));
+            let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, app.draft_epoch, Ok(Selection::File(file.clone()))));
             assert_eq!(DraftFiles::load(&chat.directory).unwrap().files, vec![file]);
 
             let archive = app.update_inner(Message::ArchiveSession(chat.id.clone(), true));
@@ -424,8 +703,78 @@ mod tests {
             let capture = app.attachment_action(Action::Selected(chat.id.clone(), epoch, app.draft_epoch, Ok(Some(path.clone()))));
             assert!(iced_runtime::task::into_stream(capture).is_some(), "the one picker's choice is captured");
             let file = Attachment::capture(&chat.directory, &path).unwrap();
-            let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, app.draft_epoch, Ok(file.clone())));
+            let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, app.draft_epoch, Ok(Selection::File(file.clone()))));
             assert_eq!(DraftFiles::load(&chat.directory).unwrap().files, vec![file]);
+        });
+    }
+
+    #[test]
+    fn attachment_availability_keeps_draft_and_parked_commands_independent() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            open_chat(&mut app, "Palette context");
+            assert!(!app.palette_context().can_attach);
+            app.onboarding.open = false;
+            app.composer = text_editor::Content::with_text("   ");
+            assert!(!app.palette_context().composer_has_text);
+            app.composer = text_editor::Content::with_text("Unsaved draft");
+            app.chat.pending_queue.push(crate::chat_view::Queued {
+                id: "pending".into(), status: "queued".into(), text: "Later".into(), generation: 0,
+            });
+            let context = app.palette_context();
+            assert!(context.can_attach && context.composer_has_text);
+            assert!(!context.terminal_visible);
+            app.right_pane = Some(crate::RightPane::Terminal);
+            assert!(app.palette_context().terminal_visible);
+            assert!(!context.queued);
+            app.chat.pending_queue[0].status = "parked".into();
+            assert!(app.palette_context().queued);
+        });
+    }
+
+    #[test]
+    fn keyboard_file_selection_uses_the_current_draft_and_cancel_keeps_it() {
+        use crate::commands::{Command, Message as Palette};
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let chat = open_chat(&mut app, "Keyboard attachment");
+            app.onboarding.open = true;
+            assert!(!app.palette_context().can_attach);
+            app.onboarding.open = false;
+            app.draft_files.archive_pending = Some((chat.id.clone(), app.run_id));
+            assert!(!app.palette_context().can_attach);
+            app.draft_files.archive_pending = None;
+            app.composer = text_editor::Content::with_text("Unsaved draft");
+            let _ = app.update(Message::OpenCommands);
+            let _ = app.update(Message::Commands(Palette::Query("attach file".into())));
+            assert_eq!(app.commands.selected_command(), Some(Command::AttachFile));
+            use iced::keyboard::{self, Key, key::{Named, NativeCode, Physical}};
+            let enter = keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+                physical_key: Physical::Unidentified(NativeCode::Unidentified),
+                location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(),
+                text: None, repeat: false,
+            };
+            let _ = app.dispatch_keyboard(enter.clone(), iced::event::Status::Captured);
+            assert!(app.commands.is_open(), "an IME may own Enter");
+            // Dropping the task keeps the native picker closed in this fixture.
+            let _ = app.dispatch_keyboard(enter, iced::event::Status::Ignored);
+            assert!(!app.commands.is_open());
+            assert!(app.draft_files.picking(&chat.id, app.run_id));
+            assert!(!app.palette_context().can_attach);
+            // A held Enter reaches the focused editor before the native picker opens.
+            let _ = app.update(Message::Send);
+            assert_eq!(app.composer.text(), "Unsaved draft");
+            assert!(app.chat.tasks.is_empty());
+            let _ = app.attachment_action(Action::Selected(chat.id.clone(), app.run_id, app.draft_epoch, Ok(None)));
+            assert!(app.palette_context().can_attach);
+            assert_eq!(app.composer.text(), "Unsaved draft");
+
+            let _ = app.update(Message::OpenCommands);
+            app.screen = crate::Screen::Provider;
+            let _ = app.update(Message::Commands(Palette::Choose(Command::AttachFile)));
+            assert!(app.commands.is_open());
+            assert!(!app.draft_files.picking(&chat.id, app.run_id));
         });
     }
 
@@ -466,7 +815,7 @@ mod tests {
             let capture = app.attachment_action(Action::Drop(path.clone()));
             assert!(iced_runtime::task::into_stream(capture).is_some(), "a failed archive releases the draft");
             let file = Attachment::capture(&chat.directory, &path).unwrap();
-            let _ = app.attachment_action(Action::Captured(chat.id, epoch, app.draft_epoch, Ok(file.clone())));
+            let _ = app.attachment_action(Action::Captured(chat.id, epoch, app.draft_epoch, Ok(Selection::File(file.clone()))));
             assert_eq!(app.draft_files.pending, 0);
             assert_eq!(DraftFiles::load(&chat.directory).unwrap().files, vec![file]);
         });
@@ -495,11 +844,11 @@ mod tests {
             }
             let file = Attachment::capture(&next.directory, &path).unwrap();
             for (owner, capture_epoch) in [(first.id.clone(), epoch), (next.id.clone(), old_epoch)] {
-                let _ = app.attachment_action(Action::Captured(owner, capture_epoch, app.draft_epoch, Ok(file.clone())));
+                let _ = app.attachment_action(Action::Captured(owner, capture_epoch, app.draft_epoch, Ok(Selection::File(file.clone()))));
                 assert_eq!(app.draft_files.pending, 1);
                 assert!(app.draft_files.files.is_empty());
             }
-            let _ = app.attachment_action(Action::Captured(next.id.clone(), epoch, app.draft_epoch, Ok(file.clone())));
+            let _ = app.attachment_action(Action::Captured(next.id.clone(), epoch, app.draft_epoch, Ok(Selection::File(file.clone()))));
             assert_eq!(app.draft_files.pending, 0);
             assert_eq!(DraftFiles::load(&next.directory).unwrap().files, vec![file]);
 
@@ -576,7 +925,7 @@ mod tests {
                 assert!(app.draft_files.picking(&chat.id, epoch), "the new picker stays open");
             }
             let file = Attachment::capture(&chat.directory, &path).unwrap();
-            let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, draft, Ok(file)));
+            let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, draft, Ok(Selection::File(file))));
             assert_eq!(app.draft_files.pending, 0, "the old capture cannot count against the new draft");
             assert!(app.draft_files.files.is_empty(), "and cannot join it");
         });

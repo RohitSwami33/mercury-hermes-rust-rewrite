@@ -86,6 +86,8 @@ pub struct RouteClassification {
     pub tools: Option<bool>,
     pub reasoning: Option<bool>,
     pub images: Option<bool>,
+    pub pdf: Option<bool>,
+    pub audio: Option<bool>,
     pub structured_output: Option<bool>,
     pub context_window: Option<u64>,
 }
@@ -95,19 +97,28 @@ pub struct RouteClassification {
 pub struct RequiredCapabilities {
     pub tools: bool,
     pub images: bool,
+    pub pdf: bool,
+    /// The request carries an attached audio clip.
+    pub audio: bool,
     pub reasoning: bool,
     pub structured_output: bool,
 }
 
 impl RequiredCapabilities {
     /// Rejects a cataloged model only when it explicitly advertises `Some(false)` for a
-    /// required capability; uncataloged (`None`) capabilities remain eligible.
+    /// required capability. Audio and PDF input require a positive catalog entry.
     pub fn check_model(&self, model: &Model) -> Result<(), &'static str> {
         if self.tools && model.supports_tools == Some(false) {
             return Err("model does not advertise tool calling");
         }
         if self.images && model.supports_vision == Some(false) {
             return Err("model does not advertise image input");
+        }
+        if self.pdf && model.supports_pdf != Some(true) {
+            return Err("model does not advertise PDF input");
+        }
+        if self.audio && model.supports_audio != Some(true) {
+            return Err("model does not advertise audio input");
         }
         if self.reasoning && model.supports_reasoning == Some(false) {
             return Err("model does not advertise reasoning");
@@ -117,6 +128,22 @@ impl RequiredCapabilities {
         }
         Ok(())
     }
+
+    /// Checks a fallback against its catalog entry. A route whose catalog does not list the model
+    /// stays eligible for requests without audio or PDF input.
+    fn check_route(&self, model: Option<&Model>) -> Result<(), &'static str> {
+        match model {
+            Some(model) => self.check_model(model),
+            None if self.pdf => Err("model does not advertise PDF input"),
+            None if self.audio => Err("model does not advertise audio input"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Whether the request carries a clip this profile sends as audio, so a fallback has to accept it.
+pub(crate) fn sends_audio(provider: &Provider, messages: &[serde_json::Value]) -> bool {
+    provider.options().audio_input != crate::settings::AudioInput::Text && messages.iter().any(crate::attachment::has_audio)
 }
 
 pub(crate) fn classify_route(provider: &Provider) -> RouteClassification {
@@ -148,6 +175,8 @@ pub(crate) fn classify_route(provider: &Provider) -> RouteClassification {
         tools: model.as_ref().and_then(|m| m.supports_tools),
         reasoning: model.as_ref().and_then(|m| m.supports_reasoning),
         images: model.as_ref().and_then(|m| m.supports_vision),
+        pdf: model.as_ref().and_then(|m| m.supports_pdf),
+        audio: model.as_ref().and_then(|m| m.supports_audio),
         structured_output: model.as_ref().and_then(|m| m.supports_structured_output),
         context_window: model.as_ref().and_then(|m| m.context_length),
     }
@@ -457,6 +486,7 @@ fn fallback_options(
             .flatten(),
         session_id: base.session_id.clone(),
         cache_tier: base.cache_tier,
+        audio_input: base.audio_input,
         ..Default::default()
     };
     if !proxy {
@@ -508,6 +538,14 @@ impl Chain {
 
     pub(crate) fn set_images(&mut self, images: bool) {
         self.required.images = images;
+    }
+
+    pub(crate) fn set_pdf(&mut self, pdf: bool) {
+        self.required.pdf = pdf;
+    }
+
+    pub(crate) fn set_audio(&mut self, audio: bool) {
+        self.required.audio = audio;
     }
 
     pub(crate) fn has_next(&self) -> bool {
@@ -609,9 +647,7 @@ impl Chain {
                 self.skipped.push(format!("{label}: {reason}"));
                 continue;
             }
-            if let Some(meta) = &model_meta
-                && let Err(reason) = self.required.check_model(meta)
-            {
+            if let Err(reason) = self.required.check_route(model_meta.as_ref()) {
                 self.skipped.push(format!("{label}: {reason}"));
                 continue;
             }
@@ -640,7 +676,7 @@ impl Chain {
                 continue;
             }
             if seen.insert(identity) {
-                return Some(provider);
+                return Some(provider.with_fallback_pdf(model_meta.and_then(|model| model.supports_pdf)));
             }
         }
         None
@@ -700,12 +736,32 @@ mod route_selection_tests {
     }
 
     #[test]
+    fn a_fallback_needs_audio_only_when_the_request_will_send_a_clip() {
+        use crate::settings::AudioInput::{Auto, Native, Text};
+        use serde_json::json;
+
+        let messages = [
+            json!({"role": "user", "content": [{"type": "text", "text": "Listen"}]}),
+            json!({"role": "user", "content": [{"type": "input_audio", "input_audio": {"format": "mp3", "data": "AAAA"}}]}),
+        ];
+        for (audio_input, expected) in [(Auto, true), (Native, true), (Text, false)] {
+            let provider = Provider::new_with_options(
+                Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() },
+                GenerationOptions { audio_input, ..Default::default() },
+            ).unwrap();
+            assert!(!sends_audio(&provider, &messages[..1]));
+            assert_eq!(sends_audio(&provider, &messages), expected);
+        }
+    }
+
+    #[test]
     fn fallback_options_keep_the_session_and_only_fill_native_routes_for_direct_providers() {
         let base = GenerationOptions {
             session_id: "ses_fallback".into(),
             cache_tier: crate::prompt_cache::Tier::OneHour,
             max_output_tokens: Some(321),
             reasoning_effort: Some("high".into()),
+            audio_input: crate::settings::AudioInput::Text,
             ..Default::default()
         };
         let native = crate::models::NativeRoute {
@@ -726,6 +782,9 @@ mod route_selection_tests {
         assert_eq!(direct.api_protocol.as_deref(), Some("responses"));
         assert_eq!(direct.api_base_url.as_deref(), Some("https://native.example/v1"));
         assert_eq!(direct.reasoning_effort, None);
+        // The profile's choice about clips follows the turn to every fallback.
+        assert_eq!(proxy.audio_input, crate::settings::AudioInput::Text);
+        assert_eq!(direct.audio_input, crate::settings::AudioInput::Text);
     }
 
     #[test]
@@ -776,6 +835,22 @@ mod route_selection_tests {
         assert_eq!(provider.endpoint().path(), "/provider/v1/messages");
         assert_eq!(provider.options().api_protocol.as_deref(), Some("messages"));
         assert!(!provider.options().zdr, "the fallback keeps the endpoint's ZDR posture");
+    }
+
+    #[test]
+    fn pdf_fallback_requires_document_input_independently_of_vision() {
+        let mut chain = Chain::new(Config::default(), GenerationOptions::default(), Vec::new());
+        chain.set_pdf(true);
+        let refused = Err("model does not advertise PDF input");
+        assert_eq!(chain.required.check_route(None), refused);
+        for supports_pdf in [None, Some(false)] {
+            let images = Model { supports_vision: Some(true), supports_pdf, ..Default::default() };
+            assert_eq!(chain.required.check_route(Some(&images)), refused);
+        }
+        let pdf = Model { supports_vision: Some(false), supports_pdf: Some(true), ..Default::default() };
+        assert!(chain.required.check_route(Some(&pdf)).is_ok());
+        chain.set_pdf(false);
+        assert!(chain.required.check_route(None).is_ok());
     }
 
     #[test]
@@ -841,7 +916,7 @@ mod route_selection_tests {
         assert!(RequiredCapabilities { reasoning: true, ..Default::default() }.check_model(&text_only).is_err());
         assert!(RequiredCapabilities { structured_output: true, ..Default::default() }.check_model(&text_only).is_err());
         let uncataloged = Model { id: "custom".into(), ..Default::default() };
-        assert!(RequiredCapabilities { tools: true, images: true, reasoning: true, structured_output: true }.check_model(&uncataloged).is_ok());
+        assert!(RequiredCapabilities { tools: true, images: true, pdf: false, audio: false, reasoning: true, structured_output: true }.check_model(&uncataloged).is_ok());
 
         let mut chain = Chain::new(Config::default(), GenerationOptions::default(), Vec::new());
         assert!(chain.required.check_model(&text_only).is_ok());
@@ -853,6 +928,18 @@ mod route_selection_tests {
         assert_eq!(chain.required.check_model(&text_only), Err("model does not advertise image input"));
         chain.set_images(false);
         assert!(chain.required.check_model(&text_only).is_ok());
+        // A clip moves only to a model whose catalog entry lists audio: unknown is not enough.
+        chain.set_audio(true);
+        assert_eq!(chain.required.check_model(&uncataloged), Err("model does not advertise audio input"));
+        assert_eq!(chain.required.check_model(&text_only), Err("model does not advertise audio input"));
+        let hears = Model { id: "hears".into(), supports_audio: Some(true), ..Default::default() };
+        assert!(chain.required.check_model(&hears).is_ok());
+        // Nor is a route whose catalog has no entry for the model at all.
+        assert_eq!(chain.required.check_route(None), Err("model does not advertise audio input"));
+        assert!(chain.required.check_route(Some(&hears)).is_ok());
+        chain.set_audio(false);
+        assert!(chain.required.check_route(None).is_ok());
+        assert!(chain.required.check_model(&uncataloged).is_ok());
 
         // Candidate policy checks free_only (fail-closed for unknown pricing), saved ZDR under
         // data_collection=deny, upstream OpenRouter `only` vs local allowlists, and ignore.

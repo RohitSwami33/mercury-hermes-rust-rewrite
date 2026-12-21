@@ -1,5 +1,93 @@
 use super::*;
 
+// Legacy startup probes are served before a native session exists. Keep the
+// discovery list and the profile handler on the same transport rules.
+const LEGACY_PROBES: &[&str] = &["onboarding.state", "setup.runtime_check", "setup.status"];
+const LOCAL_WRITES: &[&str] = &["cron.submit", "cron.cancel", "image.attach"];
+const MEMBER_WRITES: &[&str] = &[
+    "session.archive", "session.branch_stored", "session.delete", "session.save",
+    "session.set_hidden", "session.workspace.move", "terminal.resize", "llm.oneshot",
+];
+
+impl Peer {
+    fn profile_write_allowed(&self, method: &str) -> bool {
+        self.local_native || (self.member.is_some() && MEMBER_WRITES.contains(&method))
+    }
+
+    /// A method with a permitted read and restricted actions stays visible.
+    /// Dispatch still checks the action, profile, session and current grants.
+    pub(crate) fn advertises(&self, method: &str) -> bool {
+        match method {
+            "provider.set" | "model.save_key" | "model.disconnect" => self.provider_admin,
+            "cron.chat" | "cron.trigger" | "prompt.resume_queue" | "prompt.resume_parked"
+            | "prompt.resolve_unknown" => self.canonical,
+            "shell.exec" | "memory.providers" | "memory.provider.set" | "plugins.memory.sync" => {
+                self.local_native
+            }
+            name if name.starts_with("messaging.") || name.starts_with("telegram.") => {
+                self.local_native
+            }
+            name if !METHODS.contains(&name) => true,
+            name if !self.canonical => Shared::legacy_profile_read(name, &Value::Null, self),
+            name if PRIVATE.contains(&name) || LOCAL_WRITES.contains(&name) => {
+                self.profile_write_allowed(name)
+            }
+            _ => true,
+        }
+    }
+}
+
+fn mutates_plugins(method: &str, params: &Value) -> bool {
+    let action = crate::teams::actions::trimmed_action(params, "action")
+        .filter(|action| !action.is_empty())
+        .unwrap_or("list");
+    method == "plugins.manage"
+        && matches!(
+            action,
+            "toggle" | "install" | "install_desktop" | "remove_desktop" | "update" | "remove"
+                | "settings" | "update_all" | "auto_update"
+        )
+}
+
+/// Which stored sessions one `session.prune` request selects.
+#[derive(Clone, Copy)]
+pub(super) enum PruneMode {
+    /// `ids`: the named chats, whatever their state.
+    Named,
+    /// `filters.older_than_days`: archived chats last used before the cutoff.
+    OlderThan(chrono::DateTime<chrono::Utc>),
+    /// `never_active_days`: never-used chats created before the cutoff.
+    NeverActive(chrono::DateTime<chrono::Utc>),
+    /// `empty`: native drafts nobody has sent a message in.
+    Empty,
+}
+
+impl PruneMode {
+    /// Whether the stored row is still one this mode deletes. Asked for the
+    /// listing and again inside the catalog writes of each deletion.
+    fn selects(self, summary: &mercury_library::SessionSummary) -> bool {
+        let before = |stamp: &str, cutoff| {
+            chrono::DateTime::parse_from_rfc3339(stamp).is_ok_and(|time| time.with_timezone(&chrono::Utc) < cutoff)
+        };
+        match self {
+            Self::Named => true,
+            Self::OlderThan(cutoff) => summary.archived && !summary.pinned && before(summary.recency(), cutoff),
+            Self::NeverActive(cutoff) => {
+                summary.last_active.is_none() && !summary.pinned && before(&summary.created_at, cutoff)
+            }
+            Self::Empty => summary.is_empty_draft() && !summary.pinned,
+        }
+    }
+}
+
+/// What a prune did to its candidates, in order.
+#[derive(Default)]
+pub(super) struct Pruned {
+    pub(super) deleted: Vec<String>,
+    /// Candidates that stopped being eligible before their deletion.
+    pub(super) spared: Vec<String>,
+}
+
 impl Shared {
     async fn model_catalog_options(&self, params: &Value, peer: &Peer) -> RpcResult {
         use futures_util::{StreamExt, stream};
@@ -197,14 +285,32 @@ impl Shared {
         blocking(move || Ok(verification_document(root, sid, turns, profile_root))).await
     }
 
-    /// Delete one stored session through the catalog path `session.delete`
-    /// uses (archive first: the library deletes archived chats only).
-    async fn prune_delete(self: &Arc<Self>, id: &str, peer: &Peer) -> std::result::Result<(), RpcError> {
-        if self.library.session(id).is_ok_and(|summary| !summary.archived) {
-            self.catalog_edit("catalog.session.set", &json!({"session_id":id,"archived":true}), peer).await?;
+    /// Delete the candidates in order and stop at the first failure. Earlier
+    /// deletions are permanent, so the error carries exactly what committed.
+    pub(super) async fn prune_each(self: &Arc<Self>, candidates: &[String], mode: PruneMode, peer: &Peer) -> std::result::Result<Pruned, RpcError> {
+        let eligible: Arc<mercury_library::DeletionGuard> = Arc::new(move |summary| mode.selects(summary));
+        let mut pruned = Pruned::default();
+        for (index, id) in candidates.iter().enumerate() {
+            let failure = match self.delete_if(id, eligible.clone(), peer).await {
+                Ok(true) => { pruned.deleted.push(id.clone()); continue }
+                Ok(false) => { pruned.spared.push(id.clone()); continue }
+                Err(failure) => failure,
+            };
+            if failure.committed {
+                pruned.deleted.push(id.clone());
+            }
+            let mut error = failure.error;
+            error.message = format!("Session prune stopped at {id}: {}", error.message);
+            if !error.data.is_object() {
+                error.data = json!({});
+            }
+            error.data["prune"] = json!({
+                "deleted":pruned.deleted.len(),"deleted_ids":pruned.deleted,"skipped_ids":pruned.spared,"failed_id":id,
+                "left_archived":failure.left_archived,"not_attempted":candidates.len() - index - 1,
+            });
+            return Err(error);
         }
-        self.catalog_edit("catalog.session.delete", &json!({"session_id":id}), peer).await?;
-        Ok(())
+        Ok(pruned)
     }
 
     /// `session.prune`: delete stored sessions in exactly one upstream mode
@@ -218,8 +324,8 @@ impl Shared {
             value.and_then(Value::as_f64).filter(|days| days.is_finite() && *days >= 0.0 && *days <= 365_000.0)
                 .ok_or_else(|| RpcError::invalid(format!("{field} must be a nonnegative number of days")))
         }
-        fn stamp(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-            chrono::DateTime::parse_from_rfc3339(value).ok().map(|time| time.with_timezone(&chrono::Utc))
+        fn cutoff(days: f64) -> chrono::DateTime<chrono::Utc> {
+            chrono::Utc::now() - chrono::Duration::seconds((days * 86_400.0) as i64)
         }
         if params.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(), "filters" | "never_active_days" | "ids" | "empty" | "dry_run"))) {
             return Err(RpcError::invalid("session.prune accepts only filters, never_active_days, ids, empty, or dry_run"));
@@ -235,8 +341,6 @@ impl Shared {
         }
         let modes = filters.is_some() as u32 + never_active.is_some() as u32 + ids.is_some() as u32
             + empty.is_some_and(|value| value.as_bool() == Some(true)) as u32;
-        let ids_mode = ids.is_some();
-        let never_active_mode = never_active.is_some();
         if modes != 1 {
             return Err(RpcError::invalid("session.prune requires exactly one of filters, never_active_days, ids, or empty"));
         }
@@ -251,7 +355,7 @@ impl Shared {
             })
         };
         let library = self.library.clone();
-        let (summaries, active_id) = blocking(move || {
+        let (mut summaries, active_id) = blocking(move || {
             // ArchiveFilter::All: the default Active view hides prune's targets.
             let summaries = library.list_sessions(&mercury_library::SessionQuery {
                 archive: mercury_library::ArchiveFilter::All,
@@ -260,72 +364,105 @@ impl Shared {
             let active = library.active_session()?.map(|summary| summary.id);
             Ok((summaries, active))
         }).await?;
-        let live = |id: &str| busy.contains(id) || active_id.as_deref() == Some(id);
-        // (candidates to delete, busy candidates skipped, named ids skipped)
-        let (candidates, skipped, skipped_ids): (Vec<String>, usize, Vec<String>) = if let Some(ids) = ids {
+        let mut requested: Vec<&str> = Vec::new();
+        let mode = if let Some(ids) = ids {
             let named = ids.as_array().ok_or_else(|| RpcError::invalid("ids must be an array"))?;
             if named.len() > 500 || named.iter().any(|id| !id.as_str().is_some_and(|id| !id.is_empty())) {
                 return Err(RpcError::invalid("ids must hold at most 500 nonempty session ids"));
             }
-            let mut candidates = Vec::new();
-            let mut skipped_ids = Vec::new();
             for id in named.iter().filter_map(Value::as_str) {
-                if candidates.contains(&id.to_owned()) || skipped_ids.contains(&id.to_owned()) { continue; }
-                if summaries.iter().any(|summary| summary.id == id) && !live(id) {
-                    candidates.push(id.to_owned());
-                } else {
-                    skipped_ids.push(id.to_owned());
+                if !requested.contains(&id) {
+                    requested.push(id);
                 }
             }
-            (candidates, 0, skipped_ids)
+            // Deletion follows the request's order, not the catalog's.
+            let place = |id: &str| requested.iter().position(|named| *named == id);
+            summaries.retain(|summary| place(&summary.id).is_some());
+            summaries.sort_by_key(|summary| place(&summary.id));
+            PruneMode::Named
         } else if let Some(filters) = filters {
             let filters = filters.as_object().ok_or_else(|| RpcError::invalid("filters must be an object"))?;
             if filters.keys().any(|key| key != "older_than_days") {
                 return Err(RpcError::invalid("session.prune filters accepts only older_than_days in the Rust gateway"));
             }
-            let cutoff = chrono::Utc::now() - chrono::Duration::seconds((days(filters.get("older_than_days"), "filters.older_than_days")? * 86_400.0) as i64);
-            let matches = |summary: &mercury_library::SessionSummary| {
-                summary.archived && !summary.pinned && active_id.as_deref() != Some(summary.id.as_str())
-                    && stamp(summary.recency()).is_some_and(|time| time < cutoff)
-            };
-            let skipped = summaries.iter().filter(|summary| matches(summary) && busy.contains(&summary.id)).count();
-            (summaries.iter().filter(|summary| matches(summary) && !busy.contains(&summary.id)).map(|summary| summary.id.clone()).collect(), skipped, Vec::new())
+            PruneMode::OlderThan(cutoff(days(filters.get("older_than_days"), "filters.older_than_days")?))
         } else if let Some(never_active) = never_active {
-            let cutoff = chrono::Utc::now() - chrono::Duration::seconds((days(Some(never_active), "never_active_days")? * 86_400.0) as i64);
-            let matches = |summary: &mercury_library::SessionSummary| {
-                summary.last_active.is_none() && !summary.pinned && active_id.as_deref() != Some(summary.id.as_str())
-                    && stamp(&summary.created_at).is_some_and(|time| time < cutoff)
-            };
-            let skipped = summaries.iter().filter(|summary| matches(summary) && busy.contains(&summary.id)).count();
-            (summaries.iter().filter(|summary| matches(summary) && !busy.contains(&summary.id)).map(|summary| summary.id.clone()).collect(), skipped, Vec::new())
+            PruneMode::NeverActive(cutoff(days(Some(never_active), "never_active_days")?))
         } else {
-            let matches = |summary: &mercury_library::SessionSummary| {
-                summary.is_empty_draft() && !summary.pinned && active_id.as_deref() != Some(summary.id.as_str())
-            };
-            let skipped = summaries.iter().filter(|summary| matches(summary) && busy.contains(&summary.id)).count();
-            (summaries.iter().filter(|summary| matches(summary) && !busy.contains(&summary.id)).map(|summary| summary.id.clone()).collect(), skipped, Vec::new())
+            PruneMode::Empty
         };
-        if !dry_run {
-            for id in &candidates {
-                self.prune_delete(id, peer).await?;
+        // The active chat is nobody's candidate. A running or attached match is skipped.
+        let (waiting, candidates): (Vec<String>, Vec<String>) = summaries.iter()
+            .filter(|summary| active_id.as_deref() != Some(summary.id.as_str()) && mode.selects(summary))
+            .map(|summary| summary.id.clone())
+            .partition(|id| busy.contains(id));
+        let named = matches!(mode, PruneMode::Named);
+        let pruned = if dry_run {
+            Pruned { deleted: candidates, spared: Vec::new() }
+        } else {
+            self.prune_each(&candidates, mode, peer).await?
+        };
+        let deleted = pruned.deleted.len();
+        let mut result = if named {
+            // Every named chat that was not deleted: unknown, active, busy, or spared.
+            requested.retain(|id| !pruned.deleted.iter().any(|deleted| deleted == id));
+            json!({"deleted":deleted,"skipped_ids":requested})
+        } else {
+            let skipped = waiting.len() + pruned.spared.len();
+            match mode {
+                PruneMode::NeverActive(_) => {
+                    let evicted = pruned.deleted.iter().filter(|id| idle.contains(*id)).count();
+                    json!({"deleted":deleted,"routing_deleted":evicted,"skipped":skipped})
+                }
+                _ => json!({"deleted":deleted,"skipped":skipped}),
             }
-        }
-        let deleted = candidates.len();
-        let mode_result = if ids_mode {
-            json!({"deleted":deleted,"skipped_ids":skipped_ids})
-        } else if never_active_mode {
-            let evicted = candidates.iter().filter(|id| idle.contains(*id)).count();
-            json!({"deleted":deleted,"routing_deleted":evicted,"skipped":skipped})
-        } else {
-            json!({"deleted":deleted,"skipped":skipped})
         };
-        Ok(if dry_run {
-            let mut result = mode_result;
+        if dry_run {
             result["dry_run"] = json!(true);
-            result
-        } else {
-            mode_result
-        })
+        }
+        Ok(result)
+    }
+
+    fn legacy_profile_read(method: &str, params: &Value, peer: &Peer) -> bool {
+        if crate::slash_commands::legacy_chat_commands(peer)
+            && (matches!(method, "complete.slash" | "command.complete" | "command.resolve" | "command.dispatch")
+                || (method == "session.compress" && params["action"].is_null()))
+        {
+            return true;
+        }
+        // Stock Desktop probes readiness on its legacy connection before opening a chat.
+        let startup_read = LEGACY_PROBES.contains(&method);
+        // Token-authenticated stock clients open the agent and its saved
+        // sessions before they have a native chat. Keep writes native-only.
+        let stock_read = peer.stock_profile_reader()
+            && (matches!(method, "projects.tree" | "projects.list" | "projects.get"
+                | "profiles.list" | "profiles.describe" | "complete.slash" | "command.complete"
+                | "command.resolve" | "command.dispatch"
+                | "projects.project_sessions" | "session.most_recent" | "model.options"
+                | "plugins.list" | "mcp.servers.list" | "cron.status")
+                || (matches!(method, "plugins.manage" | "cron.manage")
+                    && (params["action"].is_null() || params["action"] == "list")));
+        let discovery = method == "profiles.list" && peer.legacy_owner(crate::permissions::SocketAuth::DirectLocalToken);
+        startup_read || stock_read || discovery
+    }
+
+    fn check_profile_control(method: &str, params: &Value, peer: &Peer) -> Result<(), RpcError> {
+        if !peer.canonical && !Self::legacy_profile_read(method, params, peer) {
+            return Err(RpcError::unsupported("A native session is required"));
+        }
+        // Writes need the private local client, like `cron.manage` changes. Upstream
+        // `cron.status` and the observatory form of `cron.recover` only read admitted
+        // work, so they stay open to any canonical peer; the boot scan settles runs.
+        let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
+            || mutates_plugins(method, params)
+            || LOCAL_WRITES.contains(&method)
+            || (method == "cron.recover"
+                && params.get("job_id").is_none_or(|value| value.is_null())
+                && params.get("request_id").is_none_or(|value| value.is_null()));
+        if (changes || PRIVATE.contains(&method)) && !peer.profile_write_allowed(method) {
+            return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
+        }
+        Ok(())
     }
 
     pub(crate) async fn profile_method(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
@@ -334,34 +471,7 @@ impl Shared {
         if !METHODS.contains(&method) {
             return Err(unknown());
         }
-        // Stock Desktop probes readiness on its legacy connection before opening a chat.
-        let startup_read = matches!(method, "onboarding.state" | "setup.runtime_check" | "setup.status");
-        if !peer.canonical && !startup_read {
-            return Err(RpcError::unsupported("A native session is required"));
-        }
-        // Writes need the private local client, like `cron.manage` changes. Upstream
-        // `cron.status` and the observatory form of `cron.recover` only read admitted
-        // work, so they stay open to any canonical peer; the boot scan settles runs.
-        let plugins_manage_action = crate::teams::actions::trimmed_action(params, "action")
-            .filter(|action| !action.is_empty())
-            .unwrap_or("list");
-        let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
-            || (method == "plugins.manage"
-                && matches!(
-                    plugins_manage_action,
-                    "toggle" | "install" | "install_desktop" | "remove_desktop" | "update" | "remove"
-                        | "settings" | "update_all" | "auto_update"
-                ))
-            || matches!(method, "cron.submit" | "cron.cancel" | "image.attach")
-            || (method == "cron.recover"
-                && params.get("job_id").is_none_or(|value| value.is_null())
-                && params.get("request_id").is_none_or(|value| value.is_null()));
-        if !peer.local_native
-            && (changes || PRIVATE.contains(&method))
-            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.branch_stored" | "session.delete" | "session.save" | "session.set_hidden" | "session.workspace.move" | "terminal.resize" | "llm.oneshot"))
-        {
-            return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
-        }
+        Self::check_profile_control(method, params, peer)?;
         let library = self.library.clone();
         match method {
             "session.search" => {
@@ -498,7 +608,7 @@ impl Shared {
                 // bot_mode_protocol: true — the engine injects the roster
                 // protocol section + message_agent tool into canonical Bot
                 // Chat sessions (gateway marks them at open; engine gate).
-                let hosted = !self.mount.is_empty();
+                let hosted = !self.mount.is_empty() || !peer.canonical;
                 let profiles = blocking(move || {
                     if hosted { Ok(vec![library.current_profile()]) } else { library.registry()?.profiles() }
                 }).await?;
@@ -516,7 +626,7 @@ impl Shared {
             }
             "profiles.describe" => {
                 let requested = optional_string(params, "name")?;
-                let hosted = !self.mount.is_empty();
+                let hosted = !self.mount.is_empty() || !peer.canonical;
                 if hosted && requested.is_some_and(|name| name != self.profile_name && name != self.profile_id && name != "current") {
                     return Err(RpcError::new(4403, "permission_denied", "This authority describes its own profile"));
                 }
@@ -592,33 +702,30 @@ impl Shared {
                     (cleaned("disabled_skills"), cleaned("enabled_toolsets"), cleaned("enabled_mcp_servers"));
                 blocking(move || {
                     let home = profile_asset_home(&library, hosted, &requested)?;
+                    let profile = if home == library.root() { library } else { Library::open(&home)? };
                     let mut applied = serde_json::Map::new();
                     // No local ui_meta or description store serves a reader, so those
                     // sections report not applied instead of landing in an unread file.
                     if has_ui_meta { applied.insert("ui_meta".to_owned(), json!(false)); }
                     if let Some(text) = &soul {
-                        let saved = if hosted {
-                            library.set_profile_soul("default", text, None)
-                        } else {
-                            library.registry().and_then(|registry| registry.set_profile_soul(&requested, text, None))
-                        };
+                        let saved = profile.set_profile_soul("default", text, profile.identity());
                         applied.insert("soul".to_owned(), json!(saved.is_ok()));
                     }
                     if has_description { applied.insert("description".to_owned(), json!(false)); }
                     if let Some(model) = &pin_model {
                         // No provider-name pin or expensive-model guard exists locally, so a
                         // pin writes the model alone and never asks for confirmation.
-                        applied.insert("model".to_owned(), json!(pin_profile_model(&home, model).is_ok()));
+                        applied.insert("model".to_owned(), json!(profile.with_profile_write(|root| pin_profile_model(root, model)).is_ok()));
                     }
                     if let Some(wanted) = &disabled_skills {
-                        let landed = (|| -> Result<bool> {
-                            for id in skill_catalog::status(&home)?.installed {
-                                skill_catalog::enable(&home, &id, !wanted.contains(&id))?;
+                        let landed = profile.with_profile_write(|home| {
+                            for id in skill_catalog::status(home)?.installed {
+                                skill_catalog::enable(home, &id, !wanted.contains(&id))?;
                             }
-                            let now = skill_catalog::status(&home)?;
+                            let now = skill_catalog::status(home)?;
                             Ok(now.disabled.iter().filter(|id| now.installed.contains(*id)).collect::<std::collections::BTreeSet<_>>()
                                 == wanted.iter().filter(|id| now.installed.contains(*id)).collect::<std::collections::BTreeSet<_>>())
-                        })();
+                        });
                         applied.insert("skills".to_owned(), json!(landed.unwrap_or(false)));
                     }
                     if let Some(wanted) = &enabled_toolsets {
@@ -632,7 +739,7 @@ impl Shared {
                             for key in ["file_tools", "terminal_tools", "skill_tools", "memory_tool", "clock_tools"] {
                                 changes.insert(key.to_owned(), json!(keys.contains(key)));
                             }
-                            ProfileSettings::update(&home, &changes)?;
+                            ProfileSettings::update(&profile, &changes)?;
                             Ok(())
                         })();
                         applied.insert("toolsets".to_owned(), json!(saved.is_ok()));
@@ -647,7 +754,7 @@ impl Shared {
                             ensure!(wanted.iter().all(|name| known.contains(name)), "Unknown MCP server");
                             let mut changes = serde_json::Map::new();
                             changes.insert("mcp_tools".to_owned(), json!(!wanted.is_empty()));
-                            ProfileSettings::update(&home, &changes)?;
+                            ProfileSettings::update(&profile, &changes)?;
                             Ok(())
                         })();
                         applied.insert("mcp_servers".to_owned(), json!(saved.is_ok()));
@@ -656,14 +763,7 @@ impl Shared {
                     Ok(json!({"ok":ok,"applied":applied}))
                 }).await
             }
-            "projects.list" => {
-                let (mut projects, mut active) = blocking(move || Ok((library.projects()?, library.selected_project()?))).await?;
-                if let Some(actor) = peer.member {
-                    projects.retain(|project| self.member_views_project(&actor, &project.id));
-                    active = active.filter(|project| projects.iter().any(|shown| shown.id == project.id));
-                }
-                Ok(json!({"projects":projects.iter().map(project).collect::<Vec<_>>(),"active_id":active.map(|p| p.id)}))
-            }
+            "projects.list" => self.projects_list(params, peer).await,
             "projects.get" => {
                 let id = required_string(params, "id")?.to_owned();
                 let found = blocking(move || library.projects()).await?.into_iter().find(|p| p.id == id);
@@ -723,13 +823,13 @@ impl Shared {
                 Ok(json!({"active_id":id}))
             }
             "projects.for_cwd" => {
-                let cwd = optional_string(params, "cwd")?.unwrap_or_default().to_owned();
-                let folder = cwd.clone();
-                let found = blocking(move || {
-                    let folder = Path::new(&folder).canonicalize().unwrap_or_else(|_| folder.into());
-                    Ok(library.projects()?.into_iter().filter(|p| p.folder_list().iter().any(|f| folder.starts_with(&f.path)))
-                        .max_by_key(|p| p.folder_list().iter().filter(|f| folder.starts_with(&f.path)).map(|f| f.path.as_os_str().len()).max().unwrap_or(0)))
-                }).await?;
+                let cwd = optional_string(params, "cwd")?.unwrap_or_default();
+                let folder = if peer.member.is_some() {
+                    normalize_cwd(cwd).map_err(|_| crate::teams::denied())?
+                } else {
+                    PathBuf::from(cwd)
+                };
+                let found = self.visible_project_for_folder(folder, peer).await?;
                 Ok(json!({"project":found.as_ref().map(project),"cwd":cwd}))
             }
             "projects.archive" => {
@@ -878,8 +978,7 @@ impl Shared {
                     changes.insert(key.to_owned(), json!(enable));
                     changed.push(name.clone());
                 }
-                let root = library.root().to_owned();
-                let updated = tokio::task::spawn_blocking(move || ProfileSettings::update(&root, &changes))
+                let updated = tokio::task::spawn_blocking(move || ProfileSettings::update(&library, &changes))
                     .await.map_err(|_| RpcError::internal("Tools update failed"))?
                     .map_err(|error| RpcError::invalid(error.to_string()))?;
                 missing_servers.sort();
@@ -921,18 +1020,9 @@ impl Shared {
                     .flat_map(|(plugin, _)| plugin.servers.iter()).filter(|kind| *kind != "python").collect::<Vec<_>>()}))
             }
             "mcp.catalog" => Ok(mcp::catalog()),
-            "mcp.servers.add" => {
-                let root = library.root().to_owned();
-                mcp::add(root, params).await
-            }
-            "mcp.servers.remove" => {
-                let root = library.root().to_owned();
-                mcp::remove(root, params).await
-            }
-            "mcp.servers.set_api_key" => {
-                let root = library.root().to_owned();
-                mcp::set_api_key(root, params).await
-            }
+            "mcp.servers.add" => mcp::add(library, params).await,
+            "mcp.servers.remove" => mcp::remove(library, params).await,
+            "mcp.servers.set_api_key" => mcp::set_api_key(library, params).await,
             "mcp.servers.oauth.start" => {
                 let root = library.root().to_owned();
                 mcp::oauth_start(self.mcp_oauth_flows.clone(), root, params).await
@@ -1172,9 +1262,8 @@ impl Shared {
                 // writing back a stale whole-map copy would drop sibling keys
                 // another client saved in the meantime.
                 let cleared = value.is_null();
-                let root = library.root().to_owned();
                 let key_for_update = key.clone();
-                let updated = tokio::task::spawn_blocking(move || ProfileSettings::update_dotted(&root, &key_for_update, value))
+                let updated = tokio::task::spawn_blocking(move || ProfileSettings::update_dotted(&library, &key_for_update, value))
                     .await.map_err(|_| RpcError::internal("Config update failed"))?
                     .map_err(|error| RpcError::invalid(error.to_string()))?;
                 let serialized = serde_json::to_value(updated).map_err(RpcError::internal)?;
@@ -1230,9 +1319,9 @@ impl Shared {
             "subagent.interrupt" => self.subagent_interrupt(params, peer).await,
             "subagent.steer" => self.subagent_steer(params, peer).await,
             "subagent.tail" => self.subagent_tail(params, peer).await,
-            "image.attach" => self.native_image_attach(params, peer).await,
-            "image.attach_bytes" => self.native_image_attach_bytes(params, peer).await,
-            "image.detach" => self.native_image_detach(params, peer).await,
+            "image.attach" | "image.attach_bytes" | "image.detach" | "media.attach" | "media.attach_bytes" => {
+                self.staging_method(method, params, peer).await
+            }
             "rollback.list" | "rollback.diff" | "rollback.restore" | "rollback.session_diff" => {
                 self.workspace_recovery(method, params, peer).await
             }
@@ -1249,6 +1338,7 @@ impl Shared {
             "complete.slash" => self.complete_slash(params, peer).await,
             "command.dispatch" => self.command_dispatch(params, peer).await,
             "command.resolve" => self.command_resolve(params, peer).await,
+            "memory.notes" => self.manage_notes(params).await,
             "skill.curator.consolidate" => self.consolidate_skills(params).await,
             "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject"
             | "skill.rollback" | "skill.curator.configure" | "skill.curator.pause" | "skill.curator.pin" | "skill.curator.restore"
@@ -1280,7 +1370,7 @@ impl Shared {
                 *previous = current;
                 Ok(json!({"updated":updated}))
             }
-            "reload.mcp" => Ok(json!({"status":"reloaded","message":"MCP servers are connected for each turn"})),
+            "reload.mcp" => self.reload_mcp(library.root().to_owned(), params, peer).await,
             "spawn_tree.save" => {
                 // Contract SpawnTreeSaveParams: a nonempty subagents list plus
                 // optional session metadata, persisted exactly as upstream writes it.
@@ -1552,7 +1642,7 @@ impl Shared {
         }
     }
 
-    async fn refresh_session_context(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+    pub(super) async fn refresh_session_context(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
         let _catalog_order = self.catalog_edits.lock().await;
@@ -1569,7 +1659,11 @@ impl Shared {
     }
 
     async fn compress_session(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
-        let session = self.attached(params, peer).await?;
+        let session = if peer.canonical {
+            self.attached(params, peer).await?
+        } else {
+            self.command_chat(params, peer).await?
+        };
         let _foreground = self.skill_foreground();
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
         let (revision, generation, route) = {
@@ -1594,7 +1688,10 @@ impl Shared {
         options.provider_group.clone_from(&selected.0);
         options.fill_native_route(&selected.1);
         options.session_id = engine.opencode_session_id();
-        let changed = mercury_engine::compress_history_with_plugin(
+        // An opted-in subscription seals the conversation itself. Every other route, and any
+        // sealing failure, keeps the local summary.
+        let sealed = engine.seal_history(&mut history, config.clone(), options.clone()).await.unwrap_or(false);
+        let changed = sealed || mercury_engine::compress_history_with_plugin(
             &mut history, config.clone(), self.library.root(), &session.dir, options, self.optimization_plugin,
         ).await.map_err(RpcError::internal)?;
         if changed {
@@ -1623,7 +1720,12 @@ impl Shared {
             view.revision += 1;
         }
         let through = history.active_summary().map_or(0, |summary| summary.through);
-        Ok(json!({"status":if changed {"compressed"} else {"noop"},"compressed":changed,"removed":0,"before_messages":before,"after_messages":before - through,
-            "summary":{"noop":!changed,"headline":if changed {format!("Summarized {through} earlier messages")} else {"Nothing to summarize".into()}}}))
+        let headline = match (sealed, changed) {
+            (true, _) => "Saved a subscription checkpoint".into(),
+            (false, true) => format!("Summarized {through} earlier messages"),
+            (false, false) => "Nothing to summarize".into(),
+        };
+        Ok(json!({"status":if changed {"compressed"} else {"noop"},"compressed":changed,"checkpoint":sealed,"removed":0,"before_messages":before,"after_messages":before - through,
+            "summary":{"noop":!changed,"headline":headline}}))
     }
 }

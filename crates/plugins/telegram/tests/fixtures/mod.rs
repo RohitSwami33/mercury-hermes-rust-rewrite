@@ -34,6 +34,7 @@ pub(super) struct BotApi {
     next_message: i64,
     pub(super) poll_conflict: bool,
     pub(super) lose_send: Option<i64>,
+    pub(super) reject_rich: Option<(usize, &'static str)>,
     pub(super) files: BTreeMap<String, Vec<u8>>,
     sent: BTreeMap<i64, Value>,
 }
@@ -192,6 +193,11 @@ async fn bot_api(
         ),
         "getUpdates" => answer(json!(api.batches.pop_front().unwrap_or_default())),
         "sendMessage" | "sendRichMessage" | "editMessageText" | "editMessageReplyMarkup" => {
+            if method == "sendRichMessage" && let Some((part, reason)) = api.reject_rich
+                && api.calls.iter().filter(|(name, _)| name == &method).count() == part + 1
+            {
+                return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error_code":400,"description":reason})));
+            }
             let chat = body["chat_id"].as_i64().unwrap();
             if method == "sendMessage" && api.lose_send.take_if(|id| *id == chat).is_some() {
                 return (StatusCode::BAD_GATEWAY, Json(json!({})));

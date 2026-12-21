@@ -7,7 +7,7 @@ use crate::ui;
 use chrono::Utc;
 use mercury_engine::{
     Config,
-    cron::{self, Draft, Job, Run, Store},
+    cron::{self, Draft, InboxItem, Job, Run, Store},
 };
 use iced::widget::text as text_widget;
 use iced::{
@@ -38,6 +38,7 @@ pub enum Action {
     Edit(String),
     EditorClose,
     Save,
+    SavePaused,
     Name(String),
     Script(String),
     NoAgent(bool),
@@ -61,6 +62,8 @@ pub enum Action {
     DeleteConfirm,
     Stop(String),
     ShowRun(String),
+    /// Inbox page: open/close, open an item, follow its run, load the next page.
+    InboxView(bool), InboxSelect(String), InboxRun(String, String), InboxMore,
     Opened(u64, Result<Store, String>),
     Loaded(u64, Result<Data, String>),
     Saved(u64, Result<Job, String>),
@@ -91,6 +94,10 @@ pub struct Data {
     runs: BTreeMap<String, Vec<Run>>,
     live: Vec<Run>,
     selected: Option<String>,
+    inbox: Vec<InboxItem>,
+    inbox_unread: usize,
+    inbox_total: usize,
+    inbox_next: Option<usize>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frequency {
@@ -168,6 +175,9 @@ impl fmt::Display for Choice {
 }
 struct Editor {
     id: Option<String>,
+    /// Names this new routine for Save paused. It is made on the first attempt and kept for
+    /// every retry, so a save whose result was lost never creates a second routine.
+    draft_key: Option<String>,
     draft: Draft,
     prompt: text_editor::Content,
     frequency: Frequency,
@@ -196,6 +206,12 @@ pub struct Scheduled {
     templates: bool,
     template: Option<(usize, BTreeMap<String, String>)>,
     template_query: String,
+    /// The profile Inbox window: results delivered here (newest first), unread and total counts,
+    /// the offset of the first result the window does not cover, how many results it should cover
+    /// (one page more per request), and whether the Inbox shows in place of Routines.
+    inbox: Vec<InboxItem>, inbox_unread: usize, inbox_total: usize, inbox_next: Option<usize>, inbox_wanted: usize, inbox_open: bool,
+    /// The Inbox item whose output is open, by item id.
+    inbox_selected: Option<String>,
 }
 impl Scheduled {
     pub fn new() -> Self {
@@ -220,6 +236,8 @@ impl Scheduled {
             templates: false,
             template: None,
             template_query: String::new(),
+            inbox: vec![], inbox_unread: 0, inbox_total: 0, inbox_next: None, inbox_wanted: cron::INBOX_LIST_LIMIT, inbox_open: false,
+            inbox_selected: None,
         }
     }
     pub fn reset(&mut self, profile: Option<PathBuf>, workspace: Option<PathBuf>) -> Task<Action> {
@@ -234,6 +252,8 @@ impl Scheduled {
         self.jobs.clear();
         self.runs.clear();
         self.selected = None;
+        self.inbox.clear(); self.inbox_unread = 0; self.inbox_total = 0; self.inbox_next = None;
+        self.inbox_wanted = cron::INBOX_LIST_LIMIT; self.inbox_selected = None; self.inbox_open = false;
         self.editor = None;
         self.error = None;
         self.busy = false;
@@ -253,6 +273,50 @@ impl Scheduled {
                 .unwrap_or_else(|error| Err(error.to_string()))
             },
             move |result| Action::Opened(scope, result),
+        )
+    }
+    /// Save the open editor. `paused` creates a new routine that waits for an explicit resume,
+    /// under the editor's draft key. A key held for more than a day can no longer save once, so
+    /// the editor says so and the next save starts a new draft. The store and scope are captured
+    /// here, so a profile switch during the save changes only the original profile and cannot
+    /// close the new editor.
+    fn save(&mut self, paused: bool) -> Task<Action> {
+        let (Some(store), Some(editor)) = (self.store.clone(), self.editor.as_mut()) else {
+            return Task::none();
+        };
+        let mut draft = editor.draft.clone();
+        draft.prompt = editor.prompt.text();
+        draft.model = (!editor.model.trim().is_empty()).then(|| editor.model.trim().to_owned());
+        if draft.model.is_none() {
+            draft.provider = None;
+        }
+        let id = editor.id.clone();
+        if paused && id.is_none() && editor.draft_key.take_if(|key| cron::draft_key_expired(key, Utc::now())).is_some() {
+            self.error = Some(cron::DraftExpired.to_string());
+            return Task::none();
+        }
+        let draft_key = (paused && id.is_none())
+            .then(|| editor.draft_key.get_or_insert_with(|| uuid::Uuid::now_v7().to_string()).clone());
+        draft.paused |= draft_key.is_some();
+        let profile = self.profile.clone();
+        let scope = self.scope;
+        self.busy = true;
+        self.error = None;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    super::routines::check_setup(profile.as_deref(), &draft.required_skills)?;
+                    match (id, draft_key) {
+                        (Some(id), _) => store.update(&id, draft, Utc::now()),
+                        (None, Some(key)) => store.create_paused_draft(&key, draft, Utc::now()),
+                        (None, None) => store.create(draft, Utc::now()),
+                    }
+                    .map_err(|error| format!("{error:#}"))
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+            },
+            move |result| Action::Saved(scope, result),
         )
     }
     /// Keep an unresolved manual request stable across retries and app restarts.
@@ -312,6 +376,7 @@ impl Scheduled {
         self.request = self.request.wrapping_add(1);
         let request = self.request;
         let selected = self.selected.clone();
+        let wanted = self.inbox_wanted.max(cron::INBOX_LIST_LIMIT);
         self.loading = true;
         Task::perform(
             async move {
@@ -326,12 +391,14 @@ impl Scheduled {
                     for run in history {
                         runs.entry(run.job_id.clone()).or_default().push(run);
                     }
-                    Ok(Data {
-                        jobs,
-                        runs,
-                        live,
-                        selected,
-                    })
+                    let (mut inbox, mut inbox_unread, mut inbox_total, mut offset) = (Vec::new(), 0, 0, Some(0));
+                    while let Some(at) = offset {
+                        let page = store.inbox_page(cron::INBOX_LIST_LIMIT, at).map_err(|error| format!("{error:#}"))?;
+                        (inbox_unread, inbox_total) = (page.unread_count, page.total_count); inbox.extend(page.items);
+                        offset = page.next_offset.filter(|_| inbox.len() < wanted);
+                    }
+                    let inbox_next = (inbox.len() < inbox_total).then_some(inbox.len());
+                    Ok(Data { jobs, runs, live, selected, inbox, inbox_unread, inbox_total, inbox_next })
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()))
@@ -359,6 +426,7 @@ impl Scheduled {
         )
     }
     pub fn update(&mut self, action: Action, config: Config) -> Task<Action> {
+        if let Some(task) = self.inbox_action(&action) { return task; }
         match action {
             Action::Refresh => return self.reload(),
             Action::Opened(scope, result) if scope == self.scope => {
@@ -379,6 +447,11 @@ impl Scheduled {
                         self.runs = data.runs;
                         self.live = data.live;
                         self.selected = data.selected;
+                        self.inbox = data.inbox;
+                        self.inbox_unread = data.inbox_unread;
+                        self.inbox_total = data.inbox_total;
+                        self.inbox_next = data.inbox_next;
+                        self.retain_inbox_selection();
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -389,8 +462,7 @@ impl Scheduled {
                 self.shown_run = None;
                 return self.reload();
             }
-            Action::Redraw => {}
-            Action::New => { self.templates = true; self.template = None; self.error = None; }
+            Action::New => { self.inbox_open = false; self.templates = true; self.template = None; self.error = None; }
             Action::TemplateSearch(query) => self.template_query = query,
             Action::TemplatesClose => { self.templates = false; self.template = None; self.template_query.clear(); }
             Action::TemplatePick(i) => if let Some(t) = super::routines::TEMPLATES.get(i) { self.template = Some((i, super::routines::defaults(t))); },
@@ -425,6 +497,7 @@ impl Scheduled {
                 }
                 self.editor = Some(Editor {
                     id: None,
+                    draft_key: None,
                     prompt: text_editor::Content::new(),
                     frequency: Frequency::Daily,
                     model: String::new(),
@@ -437,6 +510,7 @@ impl Scheduled {
                     let draft = job.draft();
                     self.editor = Some(Editor {
                         id: Some(id),
+                        draft_key: None,
                         prompt: text_editor::Content::with_text(&draft.prompt),
                         frequency: Frequency::for_expression(&draft.schedule),
                         model: draft.model.clone().unwrap_or_default(),
@@ -510,39 +584,8 @@ impl Scheduled {
                     };
                 }
             }
-            Action::Save if !self.busy => {
-                let (Some(store), Some(editor)) = (self.store.clone(), self.editor.as_ref()) else {
-                    return Task::none();
-                };
-                let mut draft = editor.draft.clone();
-                draft.prompt = editor.prompt.text();
-                draft.model =
-                    (!editor.model.trim().is_empty()).then(|| editor.model.trim().to_owned());
-                if draft.model.is_none() {
-                    draft.provider = None;
-                }
-                let id = editor.id.clone();
-                let profile = self.profile.clone();
-                let scope = self.scope;
-                self.busy = true;
-                self.error = None;
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            super::routines::check_setup(profile.as_deref(), &draft.required_skills)?;
-                            if let Some(id) = id {
-                                store.update(&id, draft, Utc::now())
-                            } else {
-                                store.create(draft, Utc::now())
-                            }
-                            .map_err(|error| format!("{error:#}"))
-                        })
-                        .await
-                        .unwrap_or_else(|error| Err(error.to_string()))
-                    },
-                    move |result| Action::Saved(scope, result),
-                );
-            }
+            Action::Save if !self.busy => return self.save(false),
+            Action::SavePaused if !self.busy => return self.save(true),
             Action::Saved(scope, result) if scope == self.scope => {
                 self.busy = false;
                 match result {
@@ -676,6 +719,67 @@ impl Scheduled {
         }
         // Keep the header's actions and the cards clear of the scrollbar.
         scrollable(container(col).padding(iced::Padding { right: 14.0, ..iced::Padding::ZERO })).height(Fill).into()
+    }
+
+    /// Inbox interactions stay out of `update`'s match: each answers the task its store write or
+    /// page change needs, and `None` hands the action back to the routines page.
+    fn inbox_action(&mut self, action: &Action) -> Option<Task<Action>> {
+        match action {
+            Action::InboxView(open) => { self.inbox_open = *open; if !*open { self.inbox_selected = None; } Some(Task::none()) }
+            Action::InboxMore => { self.inbox_wanted = self.inbox_wanted.saturating_add(cron::INBOX_LIST_LIMIT); Some(self.reload()) }
+            Action::InboxSelect(id) => { self.inbox_open = true; self.inbox_selected = Some(id.clone()); let id = id.clone();
+                Some(self.mutate(move |store| store.set_inbox_read(&id, true, Utc::now()).map(|_| ()).map_err(|error| format!("{error:#}")))) }
+            Action::InboxRun(job, run) if self.delete.is_none() && self.editor.is_none() && self.jobs.iter().any(|known| known.id == *job) => {
+                self.inbox_open = false;
+                self.inbox_selected = None;
+                self.templates = false;
+                self.template = None;
+                self.template_query.clear();
+                self.selected = Some(job.clone());
+                self.shown_run = Some(run.clone());
+                Some(self.reload())
+            }
+            _ => None,
+        }
+    }
+
+    /// Drop a selected Inbox item that a reload no longer carries (read elsewhere or pruned).
+    fn retain_inbox_selection(&mut self) {
+        if let Some(id) = &self.inbox_selected && !self.inbox.iter().any(|item| item.id == *id) { self.inbox_selected = None; }
+    }
+
+    /// The Inbox tab's count: unread items only, so a read result does not keep a badge.
+    fn unread_badge(&self) -> Option<String> { (self.inbox_unread > 0).then(|| self.inbox_unread.to_string()) }
+
+    /// The open Inbox item's output with the chats and run it belongs to, or the page's empty state.
+    fn inbox_stage_body(&self, dark: bool) -> Element<'_, Action> {
+        use super::portal_shell::roles;
+        let Some(item) = self.inbox_selected.as_deref().and_then(|id| self.inbox.iter().find(|item| item.id == id)) else {
+            let (title, description) = if self.loading && self.inbox.is_empty() { (tr("Loading Inbox..."), "") }
+                else if self.inbox.is_empty() { (tr("No results yet"), tr("Routines that deliver to the profile Inbox keep their results here.")) }
+                else { (tr("Pick a result"), tr("Its output and the routine that produced it open here.")) };
+            let mut empty = column![text(title).size(18).font(ui::medium()).color(roles::ink(dark, 0.92))].spacing(8).align_x(Alignment::Center).max_width(380);
+            if !description.is_empty() { empty = empty.push(text(description).size(13).color(roles::ink(dark, 0.55)).align_x(iced::alignment::Horizontal::Center)); }
+            return container(empty).center_x(Fill).center_y(Fill).height(Fill).into(); };
+        let mut actions = row![].spacing(8);
+        if let Some(result) = &item.session_id { actions = actions.push(portal_text_button("\u{eab6}", tr("Open result chat"), Some(Action::OpenRunChat(result.clone())), true, dark)); }
+        if let Some(source) = &item.routine_session_id { actions = actions.push(portal_text_button("\u{eab6}", tr("Routine chat"), Some(Action::OpenRunChat(source.clone())), false, dark)); }
+        if self.delete.is_none() && self.editor.is_none() && self.jobs.iter().any(|known| known.id == item.job_id) { actions = actions.push(portal_text_button("\u{eaf2}", tr("Show run"), Some(Action::InboxRun(item.job_id.clone(), item.run_id.clone())), false, dark)); }
+        let head = row![text(short(&item.job_name, 60)).size(22).font(ui::medium()).color(roles::ink(dark, 1.0)),
+            text(format!("{} · {}", tr("Delivered"), item.delivered_at)).size(12).color(roles::ink(dark, 0.55))].spacing(10);
+        scrollable(column![head, actions, text(tr("RESULT")).size(10).font(super::portal_shell::mono()).color(roles::ink(dark, 0.45)), text(&item.output).size(13).color(roles::ink(dark, 0.85))].spacing(10)).height(Fill).into()
+    }
+
+    /// One Inbox row: its unread dot, the routine's name, when it was delivered and its preview.
+    fn inbox_row<'a>(item: &'a InboxItem, selected: bool, dark: bool) -> Element<'a, Action> {
+        use super::portal_shell::roles;
+        let ink = super::routines::inbox_row_ink(selected, dark);
+        let dot = container(Space::new().width(7).height(7)).style(move |_| ui::panel(super::routines::inbox_dot(item.unread, dark), 4.0, None));
+        let name = text(short(&item.job_name, 32)).size(13).color(ink).font(inbox_name_font(item.unread)).width(Fill);
+        let when = text(short(&item.delivered_at, 16)).size(10).font(super::portal_shell::mono()).color(roles::ink(dark, 0.45));
+        let preview = text(short(&item.preview, 46)).size(11).color(roles::ink(dark, 0.5));
+        button(column![row![dot, name, when].spacing(10).align_y(Alignment::Center), preview].spacing(3)).padding([6, 10]).width(Fill)
+            .on_press(Action::InboxSelect(item.id.clone())).style(move |_, status| super::routines::inbox_row_style(dark, status, selected)).into()
     }
 
     pub fn view(&self) -> Element<'_, Action> {
@@ -824,6 +928,18 @@ impl Scheduled {
     /// its count, then the routines as Chats lists chats; a search once the list is long.
     pub fn portal_list(&self, dark: bool) -> Element<'_, Action> {
         use super::portal_shell::{caption, mono, roles};
+        if self.inbox_open {
+            let mut list = column![].spacing(2);
+            for item in &self.inbox {
+                list = list.push(Self::inbox_row(item, super::routines::inbox_row_selected(self.inbox_selected.as_deref(), &item.id), dark));
+            }
+            if self.inbox.is_empty() {
+                list = list.push(container(text(tr("No Inbox results yet")).size(13).color(roles::ink(dark, 0.5))).padding([8, 10]));
+            }
+            if self.inbox_next.is_some() { list = list.push(button(text(tr("Load older results")).size(12)).padding([6, 10]).width(Fill).on_press(Action::InboxMore)
+                .style(move |_, _| super::routines::inbox_more_style(dark))); }
+            return list.into();
+        }
         let mut list = column![].spacing(2);
         if self.jobs.len() >= PORTAL_SEARCH_FROM {
             list = list.push(container(text_input(tr("Search routines"), &self.search).on_input(Action::Search).size(13).padding([8, 10])
@@ -852,7 +968,9 @@ impl Scheduled {
             let chip_ink = tone(chip, dark);
             let dot = container(Space::new().width(7).height(7)).style(move |_| ui::panel(chip_ink, 4.0, None));
             let ink = if selected { roles::ink(dark, 1.0) } else { roles::ink(dark, 0.78) };
-            list = list.push(button(container(row![dot, text(short(job.title(), 30)).size(13).font(if selected { ui::medium() } else { iced::Font::DEFAULT }).color(ink).width(Fill),
+            let title = text(short(job.title(), 30)).size(13).color(ink).width(Fill);
+            let title = if selected { title.font(ui::medium()) } else { title };
+            list = list.push(button(container(row![dot, title,
                     text(tr(chip)).size(11).font(mono()).color(chip_ink)].spacing(10).align_y(Alignment::Center)).center_y(Fill))
                 .height(40).padding([0, 10]).width(Fill)
                 .on_press(Action::Select(job.id.clone()))
@@ -878,13 +996,17 @@ impl Scheduled {
     /// editor or the empty state.
     pub fn portal_stage(&self, dark: bool) -> Element<'_, Action> {
         use super::portal_shell::roles;
-        let selected = self.jobs.iter().find(|job| self.selected.as_ref() == Some(&job.id));
+        let selected = self.jobs.iter().find(|job| !self.inbox_open && self.selected.as_ref() == Some(&job.id));
         let header = match selected {
             Some(job) if self.editor.is_none() && !self.templates => self.portal_detail_header(job, dark),
             _ => {
-                let count = self.jobs.len();
-                let description = crate::tr_format!("{count} {} · Runs while the profile gateway is active; unattended approvals are denied", "{count} {} · 个人资料的网关运行时生效，无人处理的审批请求将被拒绝", "{count} {} · 設定檔的閘道執行時生效，無人處理的核准請求將被拒絕", if count == 1 { tr("routine") } else { tr("routines") });
-                super::portal_shell::page_header(tr("Routines"), Some(description),
+                let count = if self.inbox_open { self.inbox_total } else { self.jobs.len() };
+                let description = if self.inbox_open {
+                    crate::tr_format!("{count} {} · Results delivered to the profile Inbox", "{count} {} · 推送到此个人资料收件箱的结果", "{count} {} · 傳送到此設定檔收件匣的結果", if count == 1 { tr("result") } else { tr("results") })
+                } else {
+                    crate::tr_format!("{count} {} · Runs while the profile gateway is active; unattended approvals are denied", "{count} {} · 个人资料的网关运行时生效，无人处理的审批请求将被拒绝", "{count} {} · 設定檔的閘道執行時生效，無人處理的核准請求將被拒絕", if count == 1 { tr("routine") } else { tr("routines") })
+                };
+                super::portal_shell::page_header(if self.inbox_open { tr("Inbox") } else { tr("Routines") }, Some(description),
                     Some(portal_icon_button("\u{eb37}", (!self.loading).then_some(Action::Refresh), dark)), dark)
             }
         };
@@ -892,7 +1014,14 @@ impl Scheduled {
         if let Some(error) = &self.error {
             stage = stage.push(container(text(error).size(13).color(roles::danger(dark))).padding(iced::Padding { bottom: 16.0, ..iced::Padding::ZERO }));
         }
-        let body = match (self.overlay_body(), selected) {
+        stage = stage.push(container(super::portal_shell::page_tabs(vec![
+            (tr("Routines"), Some(self.jobs.len().to_string()), Some(Action::InboxView(false)), !self.inbox_open),
+            (tr("Inbox"), self.unread_badge(), Some(Action::InboxView(true)), self.inbox_open),
+        ], dark)).padding(super::routines::inbox_tabs_padding()));
+        let body = if self.inbox_open {
+            self.inbox_stage_body(dark)
+        } else {
+            match (self.overlay_body(), selected) {
             (Some(body), _) => body,
             (None, Some(job)) => scrollable(self.detail(job, true)).height(Fill).into(),
             (None, None) => {
@@ -913,6 +1042,7 @@ impl Scheduled {
                                 text_color: roles::ink(dark, 1.0), border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }));
                 }
                 container(empty).center_x(Fill).center_y(Fill).height(Fill).into()
+            }
             }
         };
         stage.push(body).into()
@@ -1105,7 +1235,8 @@ impl Scheduled {
             Some(false) => CatchUp::Skip,
         };
         let local = delivery_label("local");
-        let mut destinations = vec![local];
+        let inbox = delivery_label("inbox");
+        let mut destinations = vec![local, inbox];
         if let Some(job) = self.jobs.iter().find(|job| editor.id.as_ref() == Some(&job.id))
             && job.deliver.starts_with("channel:")
         {
@@ -1142,7 +1273,7 @@ impl Scheduled {
             .push(text(tr("Deliver to")).size(12))
             .push(
                 pick_list(destinations, Some(delivery_label(&editor.draft.deliver)), move |target| {
-                    Action::Delivery(if target == local { "local" } else { target }.to_owned())
+                    Action::Delivery(delivery_target(target, local, inbox).to_owned())
                 })
                 .text_size(12)
                 .padding(8),
@@ -1177,6 +1308,12 @@ impl Scheduled {
                     button(text(tr("Cancel")).size(12))
                         .on_press_maybe((!self.busy).then_some(Action::EditorClose))
                         .style(quiet),
+                    // A new routine can be saved without scheduling it: it waits for Resume.
+                    editor.id.is_none().then(|| {
+                        button(text(tr("Save paused")).size(12))
+                            .on_press_maybe((!self.busy).then_some(Action::SavePaused))
+                            .style(quiet)
+                    }),
                     button(
                         text(if self.busy {
                             "Saving..."
@@ -1286,8 +1423,19 @@ fn meta<'a>(label: &'a str, value: &'a str) -> Element<'a, Action> {
 }
 
 fn delivery_label(deliver: &str) -> &str {
-    match deliver { "" | "local" => tr("This desktop"), route => route }
+    match deliver { "" | "local" => tr("This desktop"), "inbox" => tr("Profile Inbox"), route => route }
 }
+
+/// The delivery route a picker label names: the two fixed choices by their label, a channel as is.
+fn delivery_target<'a>(label: &'a str, local: &str, inbox: &str) -> &'a str {
+    if label == local { "local" } else if label == inbox { "inbox" } else { label }
+}
+
+/// An unread Inbox row names its routine in the medium weight; a read one uses the regular face.
+fn inbox_name_font(unread: bool) -> iced::Font {
+    if unread { ui::medium() } else { iced::Font::default() }
+}
+
 
 #[cfg(test)]
 mod import_controls;
@@ -1328,6 +1476,14 @@ mod trigger_tests {
 
     async fn apply(scheduled: &mut Scheduled, action: Action) {
         let task = scheduled.update(action, config());
+        let mut actions = iced_runtime::task::into_stream(task).unwrap();
+        while let Some(action) = actions.next().await {
+            if let iced_runtime::Action::Output(action) = action { let _ = scheduled.update(action, config()); }
+        }
+    }
+
+    async fn apply_task(scheduled: &mut Scheduled, start: impl FnOnce(&mut Scheduled) -> Task<Action>) {
+        let task = start(scheduled);
         let mut actions = iced_runtime::task::into_stream(task).unwrap();
         while let Some(action) = actions.next().await {
             if let iced_runtime::Action::Output(action) = action { let _ = scheduled.update(action, config()); }
@@ -1460,6 +1616,116 @@ mod trigger_tests {
     }
 
     #[tokio::test]
+    async fn save_paused_creates_one_waiting_routine_and_keeps_a_failed_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(directory.path()).unwrap();
+        let mut scheduled = Scheduled::new();
+        scheduled.profile = Some(directory.path().to_owned());
+        scheduled.store = Some(Store::open_view(directory.path()).unwrap());
+        let _ = scheduled.update(Action::Scratch, config());
+
+        // A save that fails keeps the editor, its text and its draft key.
+        apply(&mut scheduled, Action::SavePaused).await;
+        assert!(scheduled.error.is_some(), "an empty prompt is refused");
+        let key = scheduled.editor.as_ref().unwrap().draft_key.clone().expect("the first attempt names the draft");
+        assert!(store.jobs().unwrap().is_empty());
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("Summarize the inbox");
+        scheduled.editor.as_mut().unwrap().draft.schedule = "* * * * *".into();
+
+        // The reply to the first save is lost: the editor is still open when the user saves again.
+        let lost = scheduled.update(Action::SavePaused, config());
+        let mut replies = iced_runtime::task::into_stream(lost).unwrap();
+        let Some(iced_runtime::Action::Output(Action::Saved(_, Ok(first)))) = replies.next().await else {
+            panic!("the first save commits");
+        };
+        scheduled.busy = false;
+        assert_eq!(scheduled.editor.as_ref().unwrap().draft_key.as_deref(), Some(key.as_str()));
+        apply(&mut scheduled, Action::SavePaused).await;
+        assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
+        assert!(scheduled.editor.is_none());
+        assert_eq!(scheduled.selected.as_deref(), Some(first.id.as_str()));
+
+        let jobs = store.jobs().unwrap();
+        assert_eq!(jobs.len(), 1, "the retry returned the routine the first attempt saved");
+        assert_eq!((jobs[0].enabled, jobs[0].state.as_str(), jobs[0].next_run_at.as_deref()), (false, "paused", None));
+        assert!(store.claim_due(Utc::now() + chrono::Duration::minutes(5)).unwrap().is_empty(), "it waits for Resume");
+
+        // Create still schedules, and an existing routine has no paused save.
+        let _ = scheduled.update(Action::Scratch, config());
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("Check the build");
+        scheduled.editor.as_mut().unwrap().model = " routine-model ".into();
+        apply(&mut scheduled, Action::Save).await;
+        let created = store.jobs().unwrap().into_iter().find(|job| job.prompt == "Check the build").unwrap();
+        assert!(created.enabled && created.next_run_at.is_some());
+        assert_eq!(created.model.as_deref(), Some("routine-model"), "a typed model is saved trimmed");
+        assert_eq!(jobs[0].model, None, "an empty model field saves none");
+        scheduled.jobs = store.jobs().unwrap();
+        let _ = scheduled.update(Action::Edit(created.id.clone()), config());
+        apply(&mut scheduled, Action::SavePaused).await;
+        let edited = store.jobs().unwrap().into_iter().find(|job| job.id == created.id).unwrap();
+        assert!(edited.enabled, "saving an existing routine keeps it scheduled");
+        assert_eq!(store.jobs().unwrap().len(), 2);
+
+        // A draft held for more than a day says so once, and the next save starts a new one.
+        let _ = scheduled.update(Action::Scratch, config());
+        let editor = scheduled.editor.as_mut().unwrap();
+        editor.prompt = text_editor::Content::with_text("Read the news");
+        let made = (Utc::now() - chrono::Duration::hours(25)).timestamp_millis();
+        editor.draft_key = Some(format!("{:08x}-{:04x}-7a52-8a0e-9c1d3f2a6b7c", made >> 16, made & 0xffff));
+        let _ = scheduled.update(Action::SavePaused, config());
+        assert!(scheduled.error.as_deref().is_some_and(|error| error.contains("waited too long")), "{:?}", scheduled.error);
+        assert!(scheduled.editor.as_ref().unwrap().draft_key.is_none());
+        assert_eq!(store.jobs().unwrap().len(), 2);
+        apply(&mut scheduled, Action::SavePaused).await;
+        assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
+        assert_eq!(store.jobs().unwrap().iter().filter(|job| job.prompt == "Read the news" && !job.enabled).count(), 1);
+
+        // The missed-run choice is part of the draft that is saved.
+        let _ = scheduled.update(Action::Scratch, config());
+        let choice = |scheduled: &Scheduled| scheduled.editor.as_ref().unwrap().draft.catch_up;
+        for (picked, saved) in [(CatchUp::Run, Some(true)), (CatchUp::Skip, Some(false)), (CatchUp::Default, None), (CatchUp::Skip, Some(false))] {
+            let _ = scheduled.update(Action::CatchUp(picked), config());
+            assert_eq!(choice(&scheduled), saved);
+        }
+
+        // While another change is in flight, neither save starts a second one.
+        let _ = scheduled.update(Action::Scratch, config());
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("Sent twice");
+        scheduled.busy = true;
+        for save in [Action::Save, Action::SavePaused] {
+            let ignored = scheduled.update(save, config());
+            assert!(iced_runtime::task::into_stream(ignored).is_none(), "a busy screen starts no save");
+        }
+        assert!(scheduled.editor.as_ref().unwrap().draft_key.is_none());
+        assert!(store.jobs().unwrap().iter().all(|job| job.prompt != "Sent twice"));
+    }
+
+    #[tokio::test]
+    async fn a_profile_switch_during_a_paused_save_changes_only_the_first_profile() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut scheduled = Scheduled::new();
+        scheduled.profile = Some(first.path().to_owned());
+        scheduled.store = Some(Store::open_view(first.path()).unwrap());
+        let _ = scheduled.update(Action::Scratch, config());
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("Summarize the inbox");
+        let saving = scheduled.update(Action::SavePaused, config());
+
+        // The user switches profile and starts another routine before the save answers.
+        apply_task(&mut scheduled, |scheduled| scheduled.reset(Some(second.path().to_owned()), None)).await;
+        let _ = scheduled.update(Action::Scratch, config());
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("Second profile draft");
+
+        let mut replies = iced_runtime::task::into_stream(saving).unwrap();
+        while let Some(reply) = replies.next().await {
+            if let iced_runtime::Action::Output(action) = reply { let _ = scheduled.update(action, config()); }
+        }
+        assert_eq!(scheduled.editor.as_ref().unwrap().prompt.text(), "Second profile draft", "the late reply leaves the new editor open");
+        assert!(scheduled.selected.is_none() && !scheduled.busy);
+        assert_eq!(Store::open_gateway(first.path()).unwrap().jobs().unwrap().len(), 1);
+        assert!(Store::open_gateway(second.path()).unwrap().jobs().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn choosing_local_delivery_changes_where_the_saved_job_sends_results() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open_gateway(directory.path()).unwrap();
@@ -1548,6 +1814,125 @@ mod trigger_tests {
         assert!(scheduled.shown_run.is_none());
         assert!(TriggerResult::from_reply(&json!({"session_id":null,"status":"completed"})).is_err());
     }
+
+    fn inbox_scheduled(root: &std::path::Path) -> Scheduled {
+        let mut scheduled = Scheduled::new();
+        scheduled.profile = Some(root.to_owned());
+        scheduled.store = Some(Store::open_view(root).unwrap());
+        scheduled
+    }
+
+    #[tokio::test]
+    async fn inbox_lists_delivered_results_and_opens_their_run_and_routine_chats() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(directory.path()).unwrap();
+        let now = Utc::now();
+        let job = store.create(Draft { name: "Morning brief".into(), prompt: "summarize".into(), deliver: "inbox".into(), paused: true, ..Draft::default() }, now).unwrap();
+        let claim = store.claim_gateway_now(&job.id, "inbox-run", now).unwrap();
+        store.bind_gateway_session(&claim.run.id, "run-chat").unwrap(); store.bind_gateway_routine(&claim.run.id, "routine-chat").unwrap();
+        store.begin(&claim, now).unwrap(); store.finish_gateway_inbox(&claim, "the brief".into(), now).unwrap();
+        let item = store.inbox_items(10).unwrap().0.remove(0);
+        let texts = |element: Element<'_, Action>| crate::interaction_tests::element_texts(element.map(crate::Message::Scheduled));
+        let mut scheduled = inbox_scheduled(directory.path());
+        refresh(&mut scheduled).await;
+        assert!(scheduled.inbox.len() == 1 && scheduled.inbox_unread == 1 && scheduled.unread_badge().as_deref() == Some("1") && !scheduled.inbox_open);
+        let _ = scheduled.update(Action::InboxView(true), config());
+        let rows = texts(scheduled.portal_list(true));
+        assert!(scheduled.inbox_open && rows.iter().any(|l| l == "Morning brief") && rows.iter().any(|l| l == "the brief"), "{rows:?}");
+        assert!(texts(scheduled.portal_stage(true)).iter().any(|l| l == "Pick a result"));
+        apply(&mut scheduled, Action::InboxSelect(item.id.clone())).await; refresh(&mut scheduled).await;
+        assert!(scheduled.inbox_open && scheduled.inbox_selected.as_deref() == Some(item.id.as_str()) && scheduled.inbox_unread == 0 && !store.inbox_items(10).unwrap().0[0].unread);
+        let detail = texts(scheduled.inbox_stage_body(true));
+        for expected in ["Morning brief", "the brief", "Open result chat", "Routine chat", "Show run"] { assert!(detail.iter().any(|l| l == expected), "{expected}: {detail:?}"); }
+        let _ = scheduled.update(Action::InboxRun("missing".into(), "run".into()), config());
+        assert!(scheduled.inbox_open, "an unknown routine leaves the Inbox open");
+        scheduled.templates = true; scheduled.template = Some((0, BTreeMap::new())); scheduled.template_query = "stale".into();
+        apply(&mut scheduled, Action::InboxRun(job.id.clone(), claim.run.id.clone())).await;
+        assert!(!scheduled.inbox_open && scheduled.selected.as_deref() == Some(job.id.as_str()) && scheduled.shown_run.as_deref() == Some(claim.run.id.as_str()));
+        assert!(!scheduled.templates && scheduled.template.is_none() && scheduled.template_query.is_empty(), "following a run drops a stale template overlay");
+        let _ = scheduled.update(Action::InboxView(true), config()); apply(&mut scheduled, Action::InboxSelect(item.id.clone())).await;
+        let _ = scheduled.update(Action::InboxView(false), config());
+        assert!(!scheduled.inbox_open && scheduled.inbox_selected.is_none(), "closing the page drops the open item");
+        store.set_inbox_read(&item.id, true, now).unwrap(); scheduled.inbox_selected = Some("gone".into()); refresh(&mut scheduled).await;
+        assert!(scheduled.inbox_selected.is_none() && scheduled.unread_badge().is_none());
+
+        // The page says what it is showing: an empty Inbox, the loaded state, its header and the New-routine tab switch.
+        let blank = tempfile::tempdir().unwrap();
+        let mut empty = inbox_scheduled(blank.path());
+        refresh(&mut empty).await; let _ = empty.update(Action::InboxView(true), config());
+        let none = texts(empty.inbox_stage_body(true));
+        assert!(none.iter().any(|l| l == "No results yet") && none.iter().any(|l| l.contains("deliver to the profile Inbox")), "{none:?}");
+        scheduled.inbox_selected = None; scheduled.loading = true;
+        assert!(texts(scheduled.inbox_stage_body(true)).iter().any(|l| l == "Pick a result"), "a loaded page does not read as loading");
+        scheduled.loading = false; scheduled.selected = Some(job.id.clone());
+        let _ = scheduled.update(Action::InboxView(true), config());
+        let stage = texts(scheduled.portal_stage(true));
+        assert_eq!(stage.iter().filter(|l| *l == "Inbox").count(), 2, "the Inbox header and its tab name it: {stage:?}");
+        assert!(stage.iter().any(|l| l.contains("1 result ·")), "the heading counts Inbox results: {stage:?}");
+        let _ = scheduled.update(Action::New, config());
+        assert!(!scheduled.inbox_open && scheduled.templates, "New routine leaves the Inbox for the template picker");
+        let _ = scheduled.update(Action::TemplatesClose, config());
+        let closed = texts(scheduled.portal_stage(true));
+        assert!(closed.iter().any(|l| l == "Morning brief"), "a selected routine keeps its detail header: {closed:?}");
+
+        // Another routine's delete confirmation or unsaved edit owns the stage: following a result must not replace it.
+        let evening = store.create(Draft { name: "Evening digest".into(), prompt: "digest".into(), paused: true, ..Draft::default() }, now).unwrap();
+        refresh(&mut scheduled).await;
+        scheduled.selected = Some(evening.id.clone());
+        let _ = scheduled.update(Action::Delete(evening.id.clone()), config());
+        let _ = scheduled.update(Action::InboxView(true), config()); apply(&mut scheduled, Action::InboxSelect(item.id.clone())).await;
+        assert!(!texts(scheduled.inbox_stage_body(true)).iter().any(|l| l == "Show run"), "follow is withheld while a delete confirmation is open");
+        let _ = scheduled.update(Action::InboxRun(job.id.clone(), claim.run.id.clone()), config());
+        assert!(scheduled.inbox_open && scheduled.delete.as_deref() == Some(evening.id.as_str()), "a delete confirmation blocks following a run");
+        let _ = scheduled.update(Action::DeleteCancel, config());
+        apply(&mut scheduled, Action::InboxRun(job.id.clone(), claim.run.id.clone())).await;
+        let shown = texts(scheduled.portal_stage(true));
+        assert!(shown.iter().any(|l| l == "Morning brief") && !shown.iter().any(|l| l == "Delete routine?"), "the detail matches the header after the confirmation closes: {shown:?}");
+        let _ = scheduled.update(Action::InboxView(true), config()); apply(&mut scheduled, Action::InboxSelect(item.id.clone())).await;
+        let _ = scheduled.update(Action::Edit(evening.id.clone()), config());
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("unsaved evening edit");
+        let _ = scheduled.update(Action::InboxRun(job.id.clone(), claim.run.id.clone()), config());
+        assert!(scheduled.inbox_open && scheduled.editor.as_ref().unwrap().prompt.text() == "unsaved evening edit", "an open editor blocks following a run and keeps its draft");
+        assert!(!texts(scheduled.inbox_stage_body(true)).iter().any(|l| l == "Show run"), "follow is withheld while an edit is open");
+        let _ = scheduled.update(Action::EditorClose, config());
+        apply(&mut scheduled, Action::InboxRun(job.id.clone(), claim.run.id.clone())).await;
+        let shown = texts(scheduled.portal_stage(true));
+        assert!(shown.iter().any(|l| l == "Morning brief") && !shown.iter().any(|l| l.contains("Evening digest")), "the detail follows the result once the editor closes: {shown:?}");
+    }
+
+    #[tokio::test]
+    async fn inbox_loads_older_pages_and_keeps_a_result_beyond_the_first_page_across_refresh() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(directory.path()).unwrap();
+        let now = Utc::now();
+        let job = store.create(Draft { name: "Digest".into(), prompt: "summarize".into(), deliver: "inbox".into(), paused: true, ..Draft::default() }, now).unwrap();
+        for i in 0..51i64 {
+            let at = now + chrono::Duration::seconds(i);
+            let claim = store.claim_gateway_now(&job.id, &format!("digest-{i:02}"), at).unwrap();
+            store.begin(&claim, at).unwrap(); store.finish_gateway_inbox(&claim, format!("output {i:02}"), at).unwrap();
+        }
+        let texts = |element: Element<'_, Action>| crate::interaction_tests::element_texts(element.map(crate::Message::Scheduled));
+        let mut scheduled = inbox_scheduled(directory.path());
+        refresh(&mut scheduled).await;
+        assert_eq!((scheduled.inbox.len(), scheduled.inbox_total, scheduled.inbox_next), (50, 51, Some(50)), "the first page names the next one");
+        for item in store.inbox_items(51).unwrap().0.iter().take(50) { store.set_inbox_read(&item.id, true, now).unwrap(); }
+        refresh(&mut scheduled).await;
+        assert_eq!((scheduled.inbox.len(), scheduled.inbox_unread, scheduled.unread_badge().as_deref()), (50, 1, Some("1")), "the unread result sits beyond the first page");
+        let _ = scheduled.update(Action::InboxView(true), config());
+        assert!(texts(scheduled.portal_list(true)).iter().any(|l| l == "Load older results"));
+        apply(&mut scheduled, Action::InboxMore).await; refresh(&mut scheduled).await;
+        assert_eq!((scheduled.inbox.len(), scheduled.inbox_total, scheduled.inbox_next), (51, 51, None), "the older page arrives");
+        assert!(!texts(scheduled.portal_list(true)).iter().any(|l| l == "Load older results"));
+        let oldest = scheduled.inbox.last().unwrap().clone();
+        assert!(oldest.output == "output 00" && oldest.unread, "the oldest result is the one that was hidden");
+        assert!(texts(scheduled.portal_stage(true)).iter().any(|l| l.contains("51 results ·")), "the heading counts Inbox results, not routines");
+        apply(&mut scheduled, Action::InboxSelect(oldest.id.clone())).await; refresh(&mut scheduled).await;
+        assert!(scheduled.inbox_selected.as_deref() == Some(oldest.id.as_str()) && scheduled.inbox_unread == 0);
+        assert!(!store.inbox_items(60).unwrap().0.iter().find(|i| i.id == oldest.id).unwrap().unread, "reading the older result persists");
+        assert!(texts(scheduled.inbox_stage_body(true)).iter().any(|l| l == "output 00"), "the older result stays open after refreshing");
+        assert_eq!(scheduled.inbox.len(), 51, "a refresh keeps the loaded window");
+    }
+
 }
 
 #[cfg(test)]
@@ -1556,7 +1941,13 @@ mod delivery_tests {
     #[test]
     fn delivery_labels_identify_the_route_saved_with_the_job() {
         assert_eq!(delivery_label("local"), "This desktop");
+        assert_eq!(delivery_label("inbox"), "Profile Inbox");
         assert_eq!(delivery_label("channel:work"), "channel:work");
+        assert_eq!(delivery_target("This desktop", "This desktop", "Profile Inbox"), "local");
+        assert_eq!(delivery_target("Profile Inbox", "This desktop", "Profile Inbox"), "inbox");
+        assert_eq!(delivery_target("channel:work", "This desktop", "Profile Inbox"), "channel:work");
+        assert_ne!(inbox_name_font(true), iced::Font::default());
+        assert_eq!(inbox_name_font(false), iced::Font::default());
     }
 }
 
