@@ -198,6 +198,8 @@ A direct local profile owner can create a hidden Mobile chat with both `hidden` 
 
 After browser sign-in, the gateway lists the current profile’s active conversations. Select a title to read the latest 50 messages. **Earlier messages** loads the preceding page, **Refresh** reloads the list and **Sign out** ends the browser session. The page uses the existing session and history endpoints under the configured mount prefix. With full-profile access, choose **New conversation** or open an existing chat and send a text message. The page streams replies and tool previews, shows the final run receipt and reloads saved history. It reconnects to the admitted run after an interruption. For an unconfirmed send, **Retry** uses the same submission ID while the text is unchanged. Editing it starts a new submission. Drafts survive switching conversations and refreshing the list in the same page. Reloading the page clears them. Respond to approval and clarification requests in Desktop.
 
+An enrolled profile owner can also [create a prompt routine for the Inbox](#profile-inbox-consumer-contract) in the browser. Use Desktop to change, pause or delete a routine.
+
 Set `webapp.public_url` in the selected profile's `config.yaml` (or set `MERCURY_DASHBOARD_PUBLIC_URL`) to the HTTPS address clients use, including a mount prefix if needed. Serve TLS directly with `--tls-cert`/`--tls-key`, or terminate it at a reverse proxy that preserves the public Host and strips the configured mount prefix. Requests from a browser must use the configured HTTPS origin. Forwarding headers do not establish an authority.
 
 Configure at least one remote credential.
@@ -254,7 +256,7 @@ These routes use the same mounted gateway, authentication, admission ledger and 
 
 `GET /v1/capabilities`, `GET /v1/skills` and `GET /v1/toolsets` report the connected profile's capabilities, enabled skill metadata and toolset settings. Capabilities include `approval_mode` and `tool_policy_enforceable` (true only in manual approval mode, when every tool can reach the approval boundary). Workspace-specific skill files stay outside the profile list.
 
-Profile operators can inspect `GET /api/jobs` and `GET /api/jobs/{id}`. A change requires the local owner token and a fresh `X-Mercury-Job-Ticket` from `OwnerConnection::job_ticket()` on the private control socket. A ticket lasts 30 seconds, works once on that profile and cannot open a WebSocket. Use the owner's local API base and refuse redirects.
+Profile operators can inspect `GET /api/jobs` and `GET /api/jobs/{id}`. A change through these job routes requires the local owner token and a fresh `X-Mercury-Job-Ticket` from `OwnerConnection::job_ticket()` on the private control socket. A ticket lasts 30 seconds, works once on that profile and cannot open a WebSocket. Use the owner's local API base and refuse redirects.
 
 | Request | Behavior |
 | --- | --- |
@@ -413,6 +415,24 @@ The caller checks the target profile and receipt support before it looks up the 
 Handoff requires a settled conversation. Busy or unknown work is reported with its admission ID so the owner can settle it before transferring. Pause or stop any armed session loop before transferring the session. A peer ticket from a retired generation loses both submit and result access. When a session returns to native ownership, include `expected_route_generation` with subsequent owner submissions over native RPC or HTTP and with `file.attach`. Stage pending files again on the current route. The conversation and its history retain the same session ID.
 
 To delegate native Submit or Control after handback, the private owner issues `OwnerConnection::mint_scoped_at_route` for a single session at its current native generation. Ordinary `mint_scoped` binds those operations to the initial generation. Read permissions are independent of route ownership. Background publishers without a generation use the initial native route. A scheduler retry can still settle an already committed result after handoff, and existing outbound deliveries continue through the outbox.
+
+`peer.cancel` uses the same request fields as `peer.result`. Queued work is cancelled durably. For a running task, read the receipt until the worker confirms interruption. A peer cannot resolve an unknown outcome.
+
+### Optional A2A v1 text tasks
+
+Build `cargo build --locked -p mercury-gateway --features a2a`. Without that feature or without inbound bindings, the gateway serves no A2A routes. No separate listener is needed.
+
+1. On the receiving profile, create a dedicated session and use `session.handoff` as above. Record the session ID and returned generation. For a time-limited grant use `room.handoff` and set `hosted_room` to `true`.
+2. Create a fresh random bearer for this route (at least 32 random bytes, hex encoded). Keep it separate from gateway sign-in. Save only the lowercase SHA-256 digest of the bearer text (without a trailing newline) in the receiver's `<profile>/a2a.json`:
+   ```json
+   {"inbound":[{"session_id":"SESSION_ID","route_generation":2,"hosted_room":false,"token_sha256":"SHA256_HEX"}]}
+   ```
+3. Put the bearer in an owner-only `worker.token` file in the sending profile. Set its `a2a.json` to `{"outbound":{"worker":{"url":"http://127.0.0.1:8765","token_file":"worker.token"}}}` using the actual receiving profile base URL, including any mount. Use HTTPS off loopback. For a reverse proxy, set the receiver's `public_url` to its full HTTPS profile base URL. Restart each changed profile.
+4. From the sending profile's private native connection, call `a2a.forward` with `{"peer":"worker","method":"Discover","params":{}}`. For a task use `{"peer":"worker","method":"SendMessage","params":{"message":{"messageId":"stable-request-1","role":"ROLE_USER","parts":[{"text":"Summarize the project"}]},"configuration":{"returnImmediately":true}}}`. Use `GetTask` or `CancelTask` with `params` set to `{"id":"TASK_ID"}` using the returned `task.id`.
+
+Independent clients can discover `/.well-known/agent-card.json` and POST JSON-RPC to `/a2a` with the route bearer. The `chat` skill accepts plain text only. Streaming, task continuation, history and push delivery are not advertised. A blocking call waits up to 12 seconds; for longer work request immediate return and poll.
+
+Use a new message ID for each turn in the same assigned context. After a disconnect or temporary session error, retry the same message ID and text; changing the text is refused. `INPUT_REQUIRED` on parked or unknown work requires native operator intervention. Resolving an unknown execution reports `FAILED`, not `CANCELED`: external effects may already have occurred. Handing the session back or expiring its hosted lease revokes both read and write access. Removing the adapter does not delete receipts.
 
 ### Hosted rooms
 
@@ -792,9 +812,18 @@ takes precedence, so recovery never submits that occurrence twice.
 
 ### Profile Inbox consumer contract
 
+To schedule a prompt, sign in with the enrolled profile owner’s account and open **Routines Inbox** → **New Inbox routine**. Enter a name, prompt and UTC schedule, then choose **Create routine**. For one run, enter `in 5m`. For daily delivery at 09:00 UTC, enter `0 9 * * *`. Recurring routines continue until paused or removed in Desktop. If confirmation is lost, **Retry creation** reuses the same request. After reloading the page, check Desktop for the routine before starting again.
+
+The browser posts `scope`, `request_id`, `name`, `prompt` and `schedule` to `POST /api/webapp/inbox/routines` under the published prefix. The gateway checks the published origin, the live owner browser session and the form’s profile and owner scope. It uses the configured profile, UTC and Inbox delivery. Scripts, channels, model overrides and extra fields are rejected. This route grants no other scheduler operations. Password sessions, team members and native tokens cannot use it.
+
+The scheduler stores the UUIDv7 request ID and a digest with the job. An identical retry returns the same `job_id` and `deliver: "inbox"` without changing the job. A changed request or deleted routine returns a conflict. A new request ID expires after 24 hours. Paused drafts and browser submissions share the existing deletion history.
+
+Open **Routines Inbox** in the signed-in browser to read scheduled results. **Show run** matches the original run ID. On gateways without exact script-run lookup, older results can show a run ID with unavailable details. The delivered output stays readable. Open the result or source conversation when supplied. **Refresh Inbox** updates the shared read state, including older pages.
+
 Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.manage` or `gateway admin routines create`) to publish completed results into the owning profile's durable Inbox in `mercury.db` without sending to external messaging channels. Explicit `channel:<route>` jobs continue to deliver only to their selected channel.
 
 - `inbox.list` accepts `limit` (1–200, default 50) and `offset` (default 0). It returns `{items, unread_count, total_count, offset, next_offset}` newest-first for the served profile. Each item includes `id`, `run_id`, `job_id`, `job_name`, `session_id` (run chat), `routine_session_id` (originating routine chat), `delivered_at`, `preview` (up to 280 characters), `output`, `unread`, and `read_at`.
+- For a result without a chat, pass its `job_id` and `run_id` to `cron.status` to filter that job's runs before the 20-row limit. A missing match returns an empty list.
 - `inbox.read` (`id`, `run_id`, or `session_id`; optional `read` boolean, default `true`) updates the profile's shared read state and returns `{id, run_id, session_id, routine_session_id, unread, read_at}`. Use the run chat's session ID to acknowledge an individual result. Identifiers outside the profile or for a shared routine chat return `not_found`.
 - Native CLI access: `mercury-gateway gateway admin inbox list` and `mercury-gateway gateway admin inbox read --params '{"id":"<run_id>","read":true}'`.
 

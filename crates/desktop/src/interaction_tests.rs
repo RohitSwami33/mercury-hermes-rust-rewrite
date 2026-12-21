@@ -21,15 +21,13 @@ pub(crate) struct Window {
 impl Window {
     pub(crate) fn new() -> Self {
         let (app, boot) = Mercury::new();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut window = Self {
-            app,
-            tx,
-            rx,
-            tasks: vec![],
-        };
+        let mut window = Self::from_app(app);
         window.schedule(boot);
         window
+    }
+    pub(crate) fn from_app(app: Mercury) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self { app, tx, rx, tasks: vec![] }
     }
     pub(crate) fn schedule(&mut self, task: Task<Message>) {
         if let Some(mut stream) = iced_runtime::task::into_stream(task) {
@@ -123,6 +121,8 @@ pub(crate) mod fixture_host;
 #[cfg(test)]
 #[path = "interaction_tests/archive_restore_tests.rs"]
 mod archive_restore;
+#[path = "interaction_tests/remote_inbox_tests.rs"]
+mod remote_inbox;
 
 fn test_root() -> PathBuf {
     let path = PathBuf::from(

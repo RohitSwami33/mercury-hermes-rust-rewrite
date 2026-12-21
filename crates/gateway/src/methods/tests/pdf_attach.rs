@@ -458,6 +458,28 @@ async fn pdf_attach_second_capture_failure_preserves_live_and_saved_attachments(
 }
 
 #[tokio::test]
+async fn pdf_attach_discovery_keeps_the_peer_adapter_local() {
+    let home = tempfile::tempdir().unwrap();
+    let mut config = GatewayConfig::new(home.path(), Config::default());
+    config.document_plugin = Some(plugin(renderer_available, render_two_pages));
+    config.peer_adapter = Some(|_, _| {
+        Ok(crate::peer_adapter::Adapter {
+            forward: Some(Box::new(|_| Box::pin(async { Ok(Value::Null) }))),
+            ..Default::default()
+        })
+    });
+    let gateway = Gateway::start(config).await.unwrap();
+    for local in [false, true] {
+        let discovery = gateway.shared.discover(&peer(local));
+        let methods = discovery["methods"].as_array().unwrap();
+        assert_eq!(methods.contains(&json!("a2a.forward")), local);
+        assert!(methods.contains(&json!("pdf.attach")));
+        assert_eq!(discovery["pdf.attach"]["max_inline_bytes"], 4 * 1024 * 1024);
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn pdf_attach_inline_limit_fits_a_real_websocket() {
     use crate::client::{ClientOptions, GatewayClient};
     let (_dir, gateway, sid, _local) =

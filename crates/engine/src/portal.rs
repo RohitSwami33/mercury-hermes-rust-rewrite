@@ -17,7 +17,25 @@ const PORTAL: &str = "https://portal.nousresearch.com";
 const CLIENT_ID: &str = "hermes-cli";
 const SCOPE: &str = "inference:invoke";
 
-fn client() -> Result<Client> { Ok(Client::builder().user_agent(concat!("Mercury/",env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?) }
+fn client() -> Result<Client> {
+    Ok(Client::builder()
+        .user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()?)
+}
+
+fn verified_portal_url(raw: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw.trim())?;
+    ensure!(
+        url.origin().ascii_serialization() == PORTAL
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "Unexpected OAuth verification origin"
+    );
+    Ok(url)
+}
 
 fn inference_url(value: &str) -> Result<&str> {
     let value = value.trim_end_matches('/');
@@ -61,7 +79,7 @@ fn cli_session() -> Option<Tokens> {
     let home = std::env::var_os("HERMES_HOME").map(PathBuf::from).or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".hermes")))?;
     let store: Value = serde_json::from_reader(File::open(home.join("auth.json")).ok()?).ok()?;
     let state = store.pointer("/providers/nous")?;
-    if state.get("portal_base_url").and_then(Value::as_str).is_some_and(|url| url.trim_end_matches('/') != PORTAL) { return None; }
+    if state.get("portal_base_url").is_some_and(|value| value.as_str().is_none_or(|url| verified_portal_url(url).is_err())) { return None; }
     // Only borrow a currently valid access token. The CLI retains ownership of its rotating refresh token.
     let token = Tokens { access_token:state["access_token"].as_str()?.into(), refresh_token:None, grant:None,
         inference_base_url:inference_url(state["inference_base_url"].as_str()?).ok()?.into(),
@@ -217,7 +235,7 @@ async fn renew_token(prev: Tokens) -> Result<Tokens> {
     let refresh = prev.refresh_token.as_deref().context("The Portal session has expired. Sign in again")?;
     let response = client()?.post(format!("{PORTAL}/api/oauth/token")).form(&[
         ("grant_type","refresh_token"),("client_id",CLIENT_ID),("refresh_token",refresh)
-    ]).send().await.context("Could not refresh the Portal session")?;
+    ]).send().await.map_err(|error| crate::privacy::redacted_request_error("Could not refresh the Portal session", error, &[refresh]))?;
     ensure!(response.status().is_success(),"Nous token refresh returned HTTP {}. Sign in again if the session expired",response.status());
     decode(&response.json().await?, Some(&prev))
 }
@@ -238,8 +256,7 @@ pub async fn begin_login() -> Result<DeviceLogin> {
     let response = client()?.post(format!("{PORTAL}/api/oauth/device/code")).form(&[("client_id",CLIENT_ID),("scope",SCOPE)]).send().await?;
     ensure!(response.status().is_success(),"Nous sign-in returned HTTP {}",response.status());
     let body: Value = response.json().await?;
-    let url = reqwest::Url::parse(body["verification_uri_complete"].as_str().or_else(||body["verification_uri"].as_str()).context("Missing Nous verification URL")?)?;
-    ensure!(url.origin().ascii_serialization() == PORTAL && url.username().is_empty() && url.password().is_none(),"Unexpected OAuth verification origin");
+    let url = verified_portal_url(body["verification_uri_complete"].as_str().or_else(||body["verification_uri"].as_str()).context("Missing Nous verification URL")?)?;
     Ok(DeviceLogin { verification_url:url.to_string(), user_code:body["user_code"].as_str().context("Missing user code")?.into(),
         device_code:body["device_code"].as_str().context("Missing device code")?.into(), expires:Instant::now()+Duration::from_secs(body["expires_in"].as_u64().unwrap_or(600).min(3600)),
         interval:body["interval"].as_u64().unwrap_or(5).clamp(1,60) })
@@ -257,7 +274,7 @@ impl DeviceLogin {
         let mut interval = self.interval;
         loop {
             sleep(Duration::from_secs(interval)).await;
-            let response = client.post(format!("{PORTAL}/api/oauth/token")).form(&[("grant_type","urn:ietf:params:oauth:grant-type:device_code"),("client_id",CLIENT_ID),("device_code",self.device_code.as_str())]).send().await?;
+            let response = client.post(format!("{PORTAL}/api/oauth/token")).form(&[("grant_type","urn:ietf:params:oauth:grant-type:device_code"),("client_id",CLIENT_ID),("device_code",self.device_code.as_str())]).send().await.map_err(|error| crate::privacy::redacted_request_error("Nous sign-in request failed", error, &[self.device_code.as_str()]))?;
             let status = response.status();
             if status.as_u16() == 429 || status.is_server_error() {
                 interval = (interval + 5).min(60); continue;
@@ -317,6 +334,106 @@ mod tests {
         crate::accounts::tests::check_oauth_client(client().unwrap()).await;
     }
 
+    #[tokio::test]
+    async fn device_login_expires_before_the_first_poll() {
+        let login = DeviceLogin {
+            verification_url: PORTAL.into(), user_code: "fixture".into(), device_code: "fixture".into(),
+            expires: Instant::now() + Duration::from_millis(20), interval: 60,
+        };
+        let error = login.finish(CancellationToken::new()).await.unwrap_err();
+        assert_eq!(error.to_string(), "Nous sign-in code expired");
+    }
+
+    #[test]
+    fn verified_portal_url_refuses_untrusted_origins_and_embedded_credentials() {
+        let valid = verified_portal_url(" https://portal.nousresearch.com/device?user_code=ABCD ").unwrap();
+        assert_eq!(valid.as_str(), "https://portal.nousresearch.com/device?user_code=ABCD");
+        for rejected in [
+            "https://portal.nousresearch.com.evil.example/device",
+            "http://portal.nousresearch.com/device",
+            "https://user@portal.nousresearch.com/device",
+            "https://:secret@portal.nousresearch.com/device",
+            "https://user:secret@portal.nousresearch.com/device",
+            "not-a-url",
+        ] {
+            assert!(verified_portal_url(rejected).is_err(), "{rejected} must be refused");
+        }
+    }
+
+    #[test]
+    fn redacted_request_error_strips_bearer_and_explicit_secrets() {
+        let error = crate::privacy::redacted_request_error(
+            "Could not refresh the Portal session",
+            "error sending request: Authorization: Bearer secret-bearer-123 token=refresh-secret-999",
+            &["refresh-secret-999"],
+        );
+        let text = format!("{error:#}");
+        assert!(text.contains("Could not refresh the Portal session"), "{text}");
+        assert!(!text.contains("secret-bearer-123"), "{text}");
+        assert!(!text.contains("refresh-secret-999"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn portal_and_account_clients_bypass_environment_proxies() {
+        if let Some(target) = std::env::var_os("MERCURY_NO_PROXY_TARGET") {
+            let target = target.to_string_lossy().into_owned();
+            let [account, minimax] = crate::accounts::tests::oauth_clients();
+            for http in [client().unwrap(), account, minimax] {
+                let response = http.get(&target).bearer_auth("secret-bearer-token").send().await.unwrap();
+                assert_eq!(response.status().as_u16(), 200);
+                assert_eq!(response.text().await.unwrap(), "direct");
+            }
+            return;
+        }
+
+        use axum::{Router, routing::get};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_clone = direct_hits.clone();
+        let target_app = Router::new().route("/check", get(move || {
+            let hits = direct_hits_clone.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                "direct"
+            }
+        }));
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/check", target_listener.local_addr().unwrap());
+        let target_server = tokio::spawn(async move { axum::serve(target_listener, target_app).await.unwrap() });
+
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_clone = proxy_hits.clone();
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+        let proxy_server = tokio::spawn(async move {
+            while let Ok((_stream, _)) = proxy_listener.accept().await {
+                proxy_hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "portal::tests::portal_and_account_clients_bypass_environment_proxies"])
+            .env("MERCURY_NO_PROXY_TARGET", &target_url)
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .await
+            .unwrap();
+        target_server.abort();
+        proxy_server.abort();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "stdout: {}\nstderr: {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 3, "all three OAuth clients must reach the target directly");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0, "no OAuth client may route credentials through an environment proxy");
+    }
+
     use serde_json::json;
     #[test] fn verifies_credential_destination_and_scope() {
         let good=json!({"access_token":"sample","refresh_token":"refresh","expires_in":3600,"scope":"inference:invoke","inference_base_url":WELCOME});
@@ -348,8 +465,27 @@ mod tests {
             assert_eq!(current_inference_endpoint().as_deref(), Some(WELCOME));
 
             token.expires_at = 0;
-            std::fs::write(path, serde_json::to_vec(&token).unwrap()).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&token).unwrap()).unwrap();
             assert_eq!(current_inference_endpoint(), None);
+
+            std::fs::write(&path, b"invalid json").unwrap();
+            let error = billing_overview().await.unwrap_err();
+            assert_eq!(error.to_string(), "Could not read the desktop Portal session");
+
+            let expiry = Utc::now() + chrono::Duration::hours(1);
+            let cli = json!({"providers":{"nous":{
+                "access_token":"cli-fixture", "refresh_token":"cli-only", "scope":SCOPE,
+                "inference_base_url":WELCOME, "expires_at":expiry.to_rfc3339()
+            }}});
+            std::fs::write(path.with_file_name("auth.json"), cli.to_string()).unwrap();
+            let borrowed = cli_session().unwrap();
+            assert_eq!(borrowed.access_token, "cli-fixture");
+            assert_eq!(borrowed.inference_base_url, WELCOME);
+            assert_eq!(borrowed.expires_at, expiry.timestamp());
+            assert_eq!(borrowed.scope, SCOPE);
+            assert!(borrowed.refresh_token.is_none());
+            std::fs::write(path.with_file_name("portal-disconnected"), b"").unwrap();
+            assert!(cli_session().is_none());
             return;
         }
 
@@ -392,7 +528,8 @@ mod tests {
 pub async fn billing_overview() -> Result<Vec<(String,String)>> {
     let token=credentials().await?;
     let mut response=client()?.get(format!("{PORTAL}/api/billing/state"))
-        .bearer_auth(&token.access_token).header("Accept","application/json").send().await?;
+        .bearer_auth(&token.access_token).header("Accept","application/json").send().await
+        .map_err(|error| crate::privacy::redacted_request_error("Could not load Portal billing", error, &[&token.access_token]))?;
     ensure!(response.status().is_success(),"Billing is unavailable (HTTP {}).",response.status());
     let mut bytes=Vec::new();
     while let Some(chunk)=response.chunk().await?{
@@ -446,7 +583,8 @@ pub async fn cloud_agents(org: Option<&str>) -> Result<CloudDiscovery> {
     let token = credentials().await.context("Sign in to Hermes Cloud first")?;
     let mut url = reqwest::Url::parse(&format!("{PORTAL}/api/agents"))?;
     if let Some(org) = org { url.query_pairs_mut().append_pair("org", org); }
-    let response = client()?.get(url).bearer_auth(&token.access_token).header("Accept", "application/json").send().await?;
+    let response = client()?.get(url).bearer_auth(&token.access_token).header("Accept", "application/json").send().await
+        .map_err(|error| crate::privacy::redacted_request_error("Could not load your cloud agents", error, &[&token.access_token]))?;
     let status = response.status();
     let bytes = response.bytes().await?;
     ensure!(bytes.len() <= 512 * 1024, "The agent list exceeded the size limit.");
