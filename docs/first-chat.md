@@ -2,9 +2,19 @@
 
 [Mercury documentation](INDEX.md) · [简体中文](first-chat.zh-CN.md) · [繁體中文](first-chat.zh-TW.md)
 
+## Try the optional guide
+
+Choose **Start guide** on the Welcome screen to walk through asking a question or attaching a file. Send a real prompt at any point. Guide replies stay in their own panel and never become chat messages. **Skip guide** hides the panel and saves your place. Open Welcome from the command palette and choose **Resume guide** to continue, or **Replay guide** after finishing.
+
+Keyboard users can open Welcome from the command palette. Press **G** to start or resume. Reopen Welcome during the guide to choose **A** or **B** for a displayed reply, or **S** to skip. These keys work only inside Welcome.
+
+The Desktop `onboarding-guide` feature includes the stock plugin. It starts off for each profile. The plugin stores the current step in `plugin-data/onboarding/progress.json`. Builds without this feature retain normal setup and chat creation.
+
 ## Choose your language
 
 Choose **简体中文**, **繁體中文** or **English** on the welcome screen or under **Settings → Appearance → Interface language**. Changes take effect immediately. The choice stays in the current library’s `appearance-preferences.json`. **System default** follows `MERCURY_LANGUAGE` at startup, then the operating system. Use `zh-Hans` for Simplified Chinese, `zh-Hant` for Traditional Chinese or `en` for English. A saved explicit choice takes priority. Without a script, Chinese locales in Taiwan, Hong Kong and Macao select Traditional Chinese. Other Chinese locales select Simplified Chinese. Other languages fall back to English.
+
+On the welcome screen, use Left and Right to change the language, then press Enter to continue. Use Left and Right to switch between light, dark and system appearance. Press Backspace to return or Enter to finish. Esc closes an open custom color picker first, then the guide. On the returning user’s guide, keys 1 through 5 open the numbered destinations.
 
 Use your usual input method. If Chinese characters appear as boxes, install a Chinese font such as Noto Sans CJK SC or TC and restart Mercury. To find commands, search the command palette in Chinese or English. Type `/压缩` or `/壓縮` in the composer to find `/compress`, then select the command. Command names, API fields, file paths and your saved conversations stay unchanged. Model replies depend on the model. You can request a specific script in your message.
 
@@ -109,6 +119,8 @@ When a turn reaches a tool requiring approval, Mercury shows **Approval required
 | Open a new session | Ctrl+N | Command+N |
 | Open the model picker | Ctrl+Shift+M | Command+Shift+M |
 | Open the command palette | Ctrl+K or Ctrl+P | Command+K or Command+P |
+
+To attach a file from a chat, open the command palette, type **Attach file**, and press Enter. Choose a file in the system dialog or press Esc to cancel. Your draft stays in the composer.
 
 In the palette, type **Routines** or **Star map** and press Enter to open that page. **Library** and **Artifacts** find the same page in either layout. You can also search for **Cron jobs** to open Routines.
 

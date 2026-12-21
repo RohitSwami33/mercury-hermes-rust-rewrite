@@ -124,6 +124,8 @@ impl Mercury {
     }
 }
 
+pub(super) mod workspace_label;
+
 /// Keep project selection and repair on the connection whose folder list was shown.
 pub(crate) mod recovery {
     use super::super::*;
@@ -250,6 +252,26 @@ pub(crate) mod recovery {
             request.check(conn)
         }
 
+        fn remember_workspace(&mut self, request: &Request, rows: &Value) {
+            self.chat.workspace_label = super::workspace_label::label(rows, &request.sid)
+                .map(|label| (request.clone(), label));
+        }
+
+        pub(crate) fn statusbar_workspace(&self) -> Option<(String, String)> {
+            if let Some((request, label)) = &self.chat.workspace_label
+                && request.connection(self).is_some()
+            {
+                let member = if self.chat.is_remote() {
+                    label.reported_project.as_deref()
+                } else {
+                    self.projects.iter().find(|p| Some(p.id.as_str()) == label.project_id.as_deref())
+                        .map(|p| p.name.as_str()).or(label.reported_project.as_deref())
+                };
+                return Some(label.display(member));
+            }
+            self.chat_project().map(|p| (p.name.clone(), tr("Change workspace").to_owned()))
+        }
+
         pub(crate) fn workspace_repair(&self) -> Option<&Repair> {
             self.chat
                 .recovery
@@ -260,6 +282,7 @@ pub(crate) mod recovery {
         pub(super) fn recover_workspace(&mut self, event: Event) -> Task<Event> {
             match event {
                 Event::Listed(request, Ok(rows)) if request.connection(self).is_some() => {
+                    self.remember_workspace(&request, &rows);
                     self.chat.recovery = Repair::from_listing(request, &rows);
                 }
                 Event::Finished(request, moved, refreshed) => {
@@ -360,6 +383,7 @@ pub(crate) mod recovery {
             if let Ok(rows) = &refreshed {
                 let workspace = &rows["workspace"];
                 if workspace["session_id"] == request.sid {
+                    self.remember_workspace(&request, rows);
                     self.chat.recovery = Repair::from_listing(request.clone(), rows);
                     self.refresh_workspace_owner(workspace);
                 }

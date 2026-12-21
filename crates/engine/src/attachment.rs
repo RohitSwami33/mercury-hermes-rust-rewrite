@@ -120,6 +120,12 @@ impl Attachment {
     }
 
     pub fn capture(session: &Path, selected: &Path) -> Result<Self> {
+        let (name, data) = Self::read_selected(selected)?;
+        Self::capture_bytes(session, name, &data)
+    }
+
+    /// Apply native file and size checks before an optional renderer sees the selection.
+    pub fn read_selected(selected: &Path) -> Result<(String, Vec<u8>)> {
         ensure!(fs::metadata(selected)?.is_file(), "Select a regular file");
         let file = fs::File::open(selected).context("Could not read the selected file")?;
         let meta = file.metadata()?;
@@ -141,7 +147,7 @@ impl Attachment {
             data.len() as u64 <= MAX_ATTACHMENT_BYTES,
             "Attachment grew past 4 MiB while reading"
         );
-        Self::capture_bytes(session, name, &data)
+        Ok((name, data))
     }
 
     pub fn capture_data_url(session: &Path, name: String, url: &str) -> Result<Self> {

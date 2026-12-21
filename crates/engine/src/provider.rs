@@ -2997,6 +2997,7 @@ impl ResponsesStream {
     fn accept(&mut self, data: &str, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<bool> {
         let event: Value = serde_json::from_str(data).map_err(|_| anyhow!("Invalid provider stream event"))?;
         let kind = event["type"].as_str().unwrap_or_default();
+        responses_reasoning::check_deadline(&event)?;
         self.has_output |= kind.starts_with("response.output_")
             || kind.starts_with("response.reasoning")
             || kind.starts_with("response.function_call_arguments")
@@ -3099,6 +3100,9 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         }
     }
     let value = serde_json::from_slice::<Value>(&data).ok();
+    if let Err(error) = responses_reasoning::check_deadline(value.as_ref().unwrap_or(&Value::Null)) {
+        return ProviderFailure::new(FailureKind::Permanent, error.to_string()).into();
+    }
     let retry_after = retry_after.with_body(value.as_ref().unwrap_or(&Value::Null));
     let reason = value.as_ref().and_then(|value| {
         value

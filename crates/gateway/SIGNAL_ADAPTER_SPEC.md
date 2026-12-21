@@ -34,6 +34,14 @@ For an ordinary message, derive the logical identity from the verified local acc
 
 Keep rate-limit retry deadlines on a verified account and any narrower retry domain. Honor Signal's documented retry evidence and pace attachment batches before leasing another publish attempt. Retry only on confirmed non-acceptance. Consume delivery, read and viewed receipts as later evidence. Associate a receipt timestamp with the reserved message identity and verify its account and sender against the recorded intended recipient. A status for one member proves nothing about other members. A matching authenticated receipt may settle that member's uncertain attempt. Keep the remaining uncertainty or verified partial outcome visible. [Hermes Signal attachment pacing](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/plugins/platforms/signal/signal_rate_limit.py) · [signal-cli receipt schema](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/json/JsonReceiptMessage.java)
 
+## Offline delivery evidence
+
+The optional `signal-delivery` gateway build feature exposes [group send result handling](../plugins/signal/src/lib.rs) through `mercury_gateway::signal_delivery`. It starts no process, registers no listener and has no account setup. Live transport remains unavailable.
+
+After the owner verifies an account, the caller must supply its original send attempt, numeric RPC ID, reserved timestamp and corresponding response. The mapper expects the exact base64 group ID and canonical `aci:<uuid>` recipients. It reads [signal-cli send results](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/util/SendMessageResultUtils.java) in the result or [error data](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/jsonrpc/SignalJsonRpcCommandHandler.java). A missing member stays uncertain. A partial refusal cannot cause an automatic resend. Only a complete set of explicit rate-limit refusals without challenges permits retry after the longest reported delay.
+
+Run `cargo test --locked -p mercury-signal-plugin --lib` for offline fixtures. The owner still needs to lease sends, persist results, recover observations after restart and pass the transport cases below.
+
 ## Implementation and acceptance
 
 | Work | Depends on | Ready when |

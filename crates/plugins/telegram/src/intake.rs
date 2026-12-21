@@ -516,10 +516,7 @@ impl Telegram {
                 .await
             {
                 Ok(Some(generation)) => generation,
-                Ok(None) => {
-                    return refuse(ingress, incoming.event, Disposition::Unsupported, advance)
-                        .await;
-                }
+                Ok(None) => return idle_control(ingress, control, incoming.event, advance).await,
                 Err(GatewayError::Forbidden) => {
                     return refuse(ingress, incoming.event, Disposition::Forbidden, advance).await;
                 }
@@ -663,6 +660,18 @@ fn webhook_secret() -> Option<String> {
         write!(token, "{byte:02x}").ok()?;
     }
     Some(token)
+}
+
+async fn idle_control(
+    ingress: &Ingress,
+    control: updates::BusyControl,
+    event: InboundEvent,
+    advance: Advance,
+) -> Result<(), GatewayError> {
+    match control {
+        updates::BusyControl::Interrupt => ingress.stop_unbound_media(event, advance).await,
+        _ => refuse(ingress, event, Disposition::Unsupported, advance).await,
+    }
 }
 
 pub(super) async fn refuse(

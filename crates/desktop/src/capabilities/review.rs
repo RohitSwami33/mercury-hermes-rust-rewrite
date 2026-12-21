@@ -135,7 +135,12 @@ pub(super) fn detail(app: &Mercury) -> Element<'_, Message> {
             .style(move |_, status| review_button(p.accent, status)),
         button(text(tr("Reject")).size(12)).padding([5, 14]).on_press(review(settle(false))).style(ui::quiet_button),
     ].spacing(8).align_y(Alignment::Center);
-    let mut col = column![back, text(open.skills.join(", ")).size(24).font(ui::medium()),
+    let title = if open.origin == Some(mercury_engine::managed_skills::ProposalOrigin::ProfileImport) {
+        crate::tr_format!("Profile import · {}", "配置导入 · {}", "設定檔匯入 · {}", open.skills.join(", "))
+    } else {
+        open.skills.join(", ")
+    };
+    let mut col = column![back, text(title).size(24).font(ui::medium()),
         text(tr("Read what Mercury wants to save. Approving makes it available in new messages; rejecting discards it.")).size(13).color(p.muted),
         actions, rule::horizontal(1)].spacing(14);
     for change in &open.changes {

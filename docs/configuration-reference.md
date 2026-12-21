@@ -69,6 +69,14 @@ In an eligible native Reliquary chat, ask the assistant to remember something an
 
 The [backend parity plan](../BACKEND_PARITY_PLAN.md) gives contributors the implementation order and acceptance checks for Mercury’s gateway, runtime, and clients.
 
+## Local video previews
+
+Build Desktop with `cargo build --locked -p mercury-desktop --features video-frames`. For the desktop launcher use the same feature on `mercury-cliproxyapi-launcher`. Install FFmpeg on PATH. Both builds leave video support off by default.
+
+In a local chat, select a model whose current catalog entry confirms image input. Attach or drop an MP4 up to 4 MiB. The [optional video plugin](../crates/plugins/video/src/lib.rs) samples up to six frames about two seconds apart from the first twelve seconds. It builds one JPEG in chronological order from left to right, then top to bottom. Short clips can yield one frame. The preview omits audio, later footage and motion between samples. Some MP4 codecs and large frames are unsupported. Decoding has a ten-second timeout.
+
+Review the image and selected model before sending. [Desktop](../crates/desktop/src/attachments/video.rs) adds the JPEG to the draft under the normal file and message limits. Preparation sends no request. The source video stays local. Sending uses the normal image route, including eligible Responses models and the configured provider policy. A model or draft change during sampling discards the result.
+
 ## Team gateways
 
 Desktop can connect to multiple gateways. Each gateway accepts its enrolled owner's OAuth login. The stock Teams plugin adds member enrollment and role-based access over General, project, Bot and Group chats. An owner must enable member admission. Grants apply to specific scopes. Host shell access and unrestricted tool execution stay outside ordinary member access. Teams works with memory disabled and can also use governed Reliquary RELs. [Gateway setup](../crates/gateway/README.md#teams-member-profiles) · [Teams and governance spec](../docs/teams-governance-spec-2026-12-02.md)
@@ -176,6 +184,39 @@ On stock Telegram, `/model` opens the endpoint and provider-group picker. `/mode
 
 For Telegram configured through the desktop's manual setup, add the allowed users who can run `/cpa` to **CLIProxyAPI operators** under **Messaging → Telegram**. The headless setup accepts the same grants through `gateway telegram configure --cpa-operator-id ID`.
 
+## Optional model runtimes
+
+| Adapter | Support |
+| --- | --- |
+| [Named mixtures](../crates/plugins/moa/src/lib.rs) | Optional Rust adapter and [one-shot runner](../crates/plugins/moa/examples/mixture.rs) for saved endpoints with structured output. No chat command or automatic startup. |
+| Codex app-server runtime | Unavailable in this adapter. |
+| Subscription proxy | Unavailable. This adapter starts no listener. |
+
+Create `moa.json` in the selected Mercury profile. Replace each example ID with a saved endpoint ID from that profile and each model with a model available there. Use reviewed presets, explicit `endpoint:<id>` targets with saved keys, and model IDs without `opencode/` or `opencode-go/` prefixes. Endpoint groups and keyless routes are excluded.
+
+```json
+{
+  "default_preset": "review",
+  "presets": {
+    "review": {
+      "reference_models": [
+        {"provider": "endpoint:first-id", "model": "first-model"},
+        {"provider": "endpoint:second-id", "model": "second-model"}
+      ],
+      "aggregator": {"provider": "endpoint:first-id", "model": "summary-model"}
+    }
+  }
+}
+```
+
+Run from the checkout. Each advisor receives the question, then the aggregator receives the question and successful answers. These requests may incur provider charges. Leave out the final name to use the default preset.
+
+```sh
+echo "Compare these alternatives" | cargo run --locked -p mercury-moa-plugin --example mixture -- /path/to/profile review
+```
+
+The runner accepts one to eight distinct advisor slots, a question up to 32 KiB and answers up to 16 KiB each. It offers no tools. It prints ordered advisor outcomes, aggregation status and the final answer as JSON. No usable advice skips aggregation. A missing final answer returns a nonzero exit code. Outcomes count logical slots. Token costs and provider retries are outside this report. Rust callers can cancel in-flight work through `Presets::run`. Cancellation cannot undo a request already accepted by the provider.
+
 ## Python plugins
 
 Mercury runs compatible Python plugins (`plugin.yaml` and `__init__.py` with `register(ctx)`) using the bundled interpreter. Check the [plugin SDK contract](../crates/engine/assets/plugin-sdk-contract.json) or `plugins.list` for supported registrations and when they take effect.
@@ -282,6 +323,10 @@ cargo run --locked -p mercury-cliproxyapi-launcher --features embedded-herdr --b
 ```
 
 To launch the desktop without the CLIProxyAPI provider, run `cargo run --locked -p mercury-desktop --bin mercury` in the same shell.
+
+For local PDF page rendering, install Poppler's `pdftoppm` on your PATH and add the optional `pdf-pages` feature to the Desktop build. For example, run `cargo run --locked -p mercury-desktop --features pdf-pages --bin mercury` or use `--features embedded-herdr,pdf-pages` with the launcher.
+
+Choose a vision model and use **Attach file** or drop a PDF on the chat. The document plugin renders pages locally as numbered PNG attachments. Check the draft before sending. The PDF must fit the 4 MiB file limit. All rendered pages must fit the available slots and byte limits together (eight files, 4 MiB each, 8 MiB combined). A missing renderer or oversized batch shows an error and leaves the draft intact. Rendering times out after 20 seconds.
 
 Run the workspace tests in the same shell after setting up Python:
 

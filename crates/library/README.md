@@ -384,6 +384,42 @@ and [transport qualification requirements](../gateway/ADAPTER_CONTRACT.md#packag
 - The gateway supports `projects.delete`. Move chats that depend on the
   project's workspace or memory before deleting it. See the [gateway API](../gateway/README.md#supported-operations).
 
+## Install a profile distribution
+
+A distribution is a directory or repository whose root holds `distribution.yaml`. `Library::install_distribution` publishes a new profile from it, and `Library::update_distribution` refreshes that profile from the source the manifest records.
+
+```rust
+# use mercury_library::Library;
+let library = Library::open("/srv/profiles")?;
+let report = library.install_distribution("github.com/acme/research-bot", Some("research"))?;
+println!("wrote {:?}, kept {:?}", report.written, report.kept);
+# Ok::<(), anyhow::Error>(())
+```
+
+| Profile-relative path | Ownership | On install | On update |
+| --- | --- | --- | --- |
+| `SOUL.md`, `mcp.json` and every other authored file | Managed | Written | Replaced |
+| `config.yaml` | Overridden | Written | Kept once the profile has one; `force_config` takes the author's copy |
+| `cron/jobs.json` | Managed | Merged by job id, stored trimmed; a newly shipped job arrives paused | Same, and each job keeps the installer's enabled or paused state and run record |
+| `skills/<category>/<name>/` | Managed | Staged as a complete folder | Refresh pristine files, retire unchanged removed files and keep local additions and edits. Refuse a collision with another installed skill before writing. |
+| `memories/`, `sessions/`, `logs/`, `workspace/`, `home/`, `backups/`, `uploads/`, `cache/`, `local/`, `plugin-data/`, `state-snapshots/` | Preserved | Never read | Never touched |
+| `.env`, `auth.json`, `accounts-oauth.json`, `.mercury-storage-key` and its `.lock`, and `state.db` / `mercury.db` with their `-wal`, `-shm` and `-journal` sidecars, at any depth | Preserved | Never read | Never touched |
+| `mercury-profile-identity.json` | Preserved | Never written: the installer mints the profile's id | Never replaced, even when the manifest claims the file |
+
+A database lookalike such as `mercury.db.notes` is an ordinary file the distribution may own. A protected name is compared without regard to case, because a case-insensitive filesystem cannot tell `CONFIG.YAML` from `config.yaml`: the same shipped name is protected under any spelling, credential stores included, and a reserved file is written under the spelling the profile already holds rather than beside it. `distribution_owned` in the manifest narrows the authored roots. An install from a directory records its canonical path as the source, so an update does not depend on the working directory the install was run from. An empty or absent list inherits `SOUL.md`, `config.yaml`, `mcp.json`, `skills`, `cron`, `distribution.yaml` and `.env.template`; every other entry under `cron/` is scheduler state and stays local. A declared root takes the spelling the distribution ships, so a manifest written on a case-insensitive filesystem that says `CONFIG.YAML` for a shipped `config.yaml` is the operator's `config.yaml` everywhere, and two shipped names for one declared root are refused.
+
+A destination is written once: a manifest that names a folder and a file inside it (`cron` beside `cron/jobs.json`) plans the file once, so the merged store is never copied over. The payload is planned and validated before the first write, so a link in the distribution or at a managed path in the profile, a shipped path where the profile holds a file (or the reverse), or a cron store that cannot be merged refuses the whole install and publishes no profile. An install finishes in a staging folder beside the profiles and is published with one move, so a refused payload can be retried from the same source.
+
+A skill update compares each file with its last distributed SHA-256 digest in the installed manifest. If both copies changed, `profile update` keeps the local file and lists its path under `review` in JSON. Compare it with the source before reconciling the copies. Copy the author's version into place and update again to accept it. A missing baseline on an older profile is treated conservatively. Forcing configuration never forces skill edits.
+
+A distribution proposes one atomic batch of up to 32 managed edits. Larger batches are refused before publication. For a matching active, unprotected managed import with the same original guide, `managed_reviews` lists pending review IDs. Inspect the diff and approve or reject it in the existing skill review UI. The active managed revision remains unchanged until approval. Local-only references stay out of the proposal. Plugin catalog documents remain with their owner. No timeline plugin is required.
+
+Retry an interrupted update from the same source. Staging stays outside discovery. If the old folder was moved aside and publication did not finish, Mercury restores it before retrying. If the new folder already landed, it stays live. The previous backup is retained under `.recovered-skill-*` for inspection. Editing a restored reference leaves that backup unchanged. An unrelated occupied backup path stops the update.
+
+The report lists profile-relative paths and job and review IDs without file contents. It never reads `.env`, and the manifest's environment requirements reach the profile as `.env.EXAMPLE`, which an existing `.env` always shadows.
+
+The manifest keeps the authored `name`, `version`, `description`, `author`, `license` and `hermes_requires` fields plus the `source` it was installed from and `installed_at`. It travels with the profile folder, so a rename and an export/import keep it. `hermes_requires` is reported and not enforced: Mercury's release line is not the upstream Hermes one, so a comparison would refuse every distribution authored for upstream.
+
 ## Run the tests
 
 Run `cargo test --locked -p mercury-library` from the repository root. The

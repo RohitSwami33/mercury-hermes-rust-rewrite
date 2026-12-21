@@ -1002,14 +1002,12 @@ async fn foreground_chat_switches_release_only_that_viewers_old_attachments() {
     gateway.shutdown().await.unwrap();
 }
 
-#[cfg(feature = "reliquary")]
 struct PortableGateway {
     process: tokio::process::Child,
     endpoint: Value,
     home: std::path::PathBuf,
 }
 
-#[cfg(feature = "reliquary")]
 impl PortableGateway {
     const TOKEN: &str = "stock-plugin-test-token-for-local-gateway";
     const IO_TIMEOUT_SECS: u64 = 60;
@@ -1045,6 +1043,7 @@ impl PortableGateway {
         client
     }
 
+    #[cfg(feature = "reliquary")]
     async fn private_request(&self, method: &str, params: Value) -> Value {
         use mercury_gateway::{client::{ClientOptions, GatewayClient}, owner};
         let control = owner::discover(&self.home).await.unwrap().unwrap();
@@ -1055,6 +1054,7 @@ impl PortableGateway {
         result
     }
 
+    #[cfg(feature = "reliquary")]
     async fn rewind(&self, session_id: &str, keep_turns: usize) -> Value {
         use mercury_gateway::{client::{ClientOptions, GatewayClient}, owner};
         let control = owner::discover(&self.home).await.unwrap().unwrap();
@@ -1073,6 +1073,7 @@ impl PortableGateway {
         changed
     }
 
+    #[cfg(feature = "reliquary")]
     async fn reconcile_memory(&self) -> Value {
         self.private_request("plugins.memory.sync", json!({})).await
     }
@@ -1866,6 +1867,9 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert!(!library.root().exists());
     assert!(store.is_dir(), "the shared store root belongs to all profiles");
 }
+
+#[path = "websocket/profile_notes.rs"]
+mod profile_notes;
 
 #[tokio::test]
 async fn disabled_memory_ignores_broken_enrollment_and_profile_notes() {
@@ -4607,6 +4611,33 @@ async fn resolving_one_unknown_member_resolves_the_whole_execution_after_restart
     }
     client.ok("prompt.submit", json!({"session_id":sid,"text":"after resolution"})).await;
     assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "complete");
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mobile_hidden_chat_keeps_active_session_and_visibility_on_retry() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::legacy(&gateway).await;
+    let visible = client.ok("session.create", json!({"title":"Visible"})).await;
+    let params = json!({"hidden":true,"follow_profile_config":true,"close_on_disconnect":false,
+        "title":"Mobile","profile":"default","request_id":"mobile-hidden"});
+    let hidden = client.ok("session.create", params.clone()).await;
+    let sid = hidden["session_id"].as_str().unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
+    assert!(library.session(sid).unwrap().hidden);
+    assert_eq!(library.active_session().unwrap().unwrap().id, visible["session_id"]);
+    assert_eq!(client.ok("session.create", params.clone()).await["session_id"], sid);
+    let conflict = json!({"title":"Mobile","request_id":"mobile-hidden"});
+    assert!(client.call("session.create", conflict).await.get("error").is_some());
+    for extra in [json!({"yolo":true}), json!({"model":"override"}), json!({"hidden":false})] {
+        let mut invalid = params.clone();
+        invalid.as_object_mut().unwrap().remove("request_id");
+        invalid.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(client.call("session.create", invalid).await.get("error").is_some());
+    }
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }

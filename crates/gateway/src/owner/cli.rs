@@ -3,6 +3,7 @@ mod chat;
 mod client;
 mod operator;
 mod skills;
+mod profile;
 mod telegram;
 mod password;
 
@@ -78,6 +79,10 @@ fn help(language: Language) -> String {
         "mercury-gateway gateway skills --help",
         language.select(" for managed skill reviews.", "", ""),
         "\n",
+        language.select("Use ", "配置发行版：", "設定發行版："),
+        "mercury-gateway profile --help",
+        language.select(" for profile distributions.", "", ""),
+        "\n",
         language.select("Use ", "无界面 Telegram：", "無介面 Telegram："),
         "mercury-gateway gateway telegram --help",
         language.select(" for headless Telegram.", "", ""),
@@ -102,6 +107,39 @@ fn help(language: Language) -> String {
     ].concat()
 }
 
+/// A one-word command that runs on its own, before the server reads its own flags.
+#[derive(Clone, Copy)]
+enum Module {
+    Client,
+    Password,
+    Skills,
+    Profile,
+    Telegram,
+}
+
+impl Module {
+    fn parse(argument: &str) -> Option<Self> {
+        match argument {
+            "client" => Some(Self::Client),
+            "password" => Some(Self::Password),
+            "skills" => Some(Self::Skills),
+            "profile" => Some(Self::Profile),
+            "telegram" => Some(Self::Telegram),
+            _ => None,
+        }
+    }
+
+    async fn run(self, args: impl Iterator<Item = String>) -> Result<()> {
+        match self {
+            Self::Client => client::run(args).await,
+            Self::Password => password::run(args).await,
+            Self::Skills => skills::run(args).await,
+            Self::Profile => profile::run(args).await,
+            Self::Telegram => telegram::run(args).await,
+        }
+    }
+}
+
 pub async fn serve(
     args: impl IntoIterator<Item = String>,
     configure_stock_plugins: impl FnOnce(&mut GatewayConfig),
@@ -121,21 +159,9 @@ pub async fn serve(
         args.next();
         return command.run(args).await;
     }
-    if args.peek().is_some_and(|argument| argument == "client") {
+    if let Some(module) = args.peek().and_then(|argument| Module::parse(argument)) {
         args.next();
-        return client::run(args).await;
-    }
-    if args.peek().is_some_and(|argument| argument == "password") {
-        args.next();
-        return password::run(args).await;
-    }
-    if args.peek().is_some_and(|argument| argument == "skills") {
-        args.next();
-        return skills::run(args).await;
-    }
-    if args.peek().is_some_and(|argument| argument == "telegram") {
-        args.next();
-        return telegram::run(args).await;
+        return module.run(args).await;
     }
     if args.peek().is_some_and(|argument| argument == "host") {
         args.next();

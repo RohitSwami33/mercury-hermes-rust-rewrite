@@ -869,7 +869,7 @@ impl Session {
             interactive_native && controls.hosted_lease_expires_at_ms.is_none(),
         ).await;
         let managed_skill_available = interactive_native && self.settings.skill_tools;
-        let memory_spec = allow_tools.then(|| self.memory.as_ref().and_then(|memory| memory.tool_spec())).flatten();
+        let memory_spec = (allow_tools && self.settings.memory_tool).then(|| self.memory.as_ref().and_then(|memory| memory.tool_spec())).flatten();
         let mut live = PromptSnapshot {
             system: String::new(), host_system: None, plugin_prompt: String::new(),
             plugin_references: Vec::new(), tools: Vec::new(), owners: Default::default(),
@@ -889,9 +889,7 @@ impl Session {
             if bot_dm {
                 prompt_snapshot::add_tools(&mut live, "bot-dm", [bot_relay::spec()]);
             }
-            if self.settings.memory_tool {
-                prompt_snapshot::add_tools(&mut live, "notes", memory_spec.iter().cloned());
-            }
+            prompt_snapshot::add_tools(&mut live, "notes", memory_spec.iter().cloned());
             if self.processes.is_some() && self.settings.terminal_tools {
                 prompt_snapshot::add_tools(&mut live, "processes", processes::specs(self.settings.checkpoints_enabled));
             }
@@ -1019,7 +1017,7 @@ impl Session {
         #[cfg(feature = "warlock")]
         let snapshot = native_warlock::refresh_catalog(snapshot, &live, &provider.failed_credentials());
         let snapshot = refresh_pinned_terminal(snapshot, &live);
-        let snapshot = prompt_snapshot::refresh_skill_access(
+        let snapshot = prompt_snapshot::refresh_profile_tools(
             snapshot, &live, memory_spec.as_ref(), &provider.failed_credentials(),
         );
         let system = snapshot.with_plugin_prompt(&snapshot.system);

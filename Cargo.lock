@@ -5601,11 +5601,14 @@ dependencies = [
  "image",
  "mercury-cliproxyapi-plugin",
  "mercury-desktop",
+ "mercury-document-plugin",
  "mercury-engine",
  "mercury-gateway",
  "mercury-library",
+ "mercury-onboarding-plugin",
  "mercury-reliquary-plugin",
  "mercury-telegram",
+ "mercury-video-plugin",
  "mundy",
  "mutants",
  "objc2 0.6.5",
@@ -5629,6 +5632,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
+ "unicode-normalization",
  "unicode-segmentation",
  "unicode-width",
  "url",
@@ -5669,6 +5673,15 @@ dependencies = [
  "tokio-util",
  "unicode-segmentation",
  "uuid",
+]
+
+[[package]]
+name = "mercury-document-plugin"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -5737,6 +5750,7 @@ dependencies = [
  "mercury-optimization-plugin",
  "mercury-pdf-plugin",
  "mercury-reliquary-plugin",
+ "mercury-signal-plugin",
  "mercury-slack-plugin",
  "mercury-teams-plugin",
  "mercury-telegram-plugin",
@@ -5836,6 +5850,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-moa-plugin"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures-util",
+ "mercury-engine",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mercury-native-speech"
 version = "0.4.0"
 dependencies = [
@@ -5846,6 +5874,15 @@ dependencies = [
  "rustfft",
  "serde_json",
  "tokenizers",
+]
+
+[[package]]
+name = "mercury-onboarding-plugin"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -5883,6 +5920,15 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "mercury-signal-plugin"
+version = "0.4.0"
+dependencies = [
+ "mercury-gateway-core",
+ "serde_json",
  "uuid",
 ]
 
@@ -5964,6 +6010,17 @@ version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mercury-video-plugin"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "image",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
