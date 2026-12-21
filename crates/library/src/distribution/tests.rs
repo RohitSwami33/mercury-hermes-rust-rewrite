@@ -1439,8 +1439,10 @@ fn a_missing_folder_is_absent_but_one_that_cannot_be_read_is_an_error() {
     let source = directory(temporary.path(), "source");
     write_files(&source, &[("skills", "not a folder\n")]);
 
-    // A folder the distribution does not ship is absent, not an error.
+    // A folder the distribution does not ship is absent, not an error - both when the folder exists
+    // without the name and when the folder itself is not there, so `read_dir` fails with NotFound.
     assert_eq!(on_disk(&source, &["missing".to_owned()]).unwrap(), None);
+    assert_eq!(on_disk(&source.join("missing"), &["config.yaml".to_owned()]).unwrap(), None);
     assert_eq!(held_name(&source.join("missing"), "config.yaml").unwrap(), None, "a folder that is not there holds no spelling");
 
     // A path that exists but cannot be read is an error: it is never taken for an absent one.
