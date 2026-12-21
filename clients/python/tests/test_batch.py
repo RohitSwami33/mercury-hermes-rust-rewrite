@@ -9,16 +9,17 @@ if str(CLIENT_ROOT) not in sys.path:
     sys.path.insert(0, str(CLIENT_ROOT))
 
 import json
+import os
 import tempfile
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from mercury_client.batch import BatchRunner
 from mercury_client.client import Event
 from mercury_client.trajectory import build_trajectory, normalize_trajectory
 
 
-from mercury_client.errors import MercuryConnectionError
+from mercury_client.errors import MercuryConnectionError, MercuryRecoveryError
 
 
 class ReplayingFakeGateway:
@@ -444,6 +445,94 @@ class TestBatchRunner(unittest.TestCase):
         self.assertEqual(res["completed_count"], 1)
         lines = [json.loads(line) for line in (out_dir / "trajectories.jsonl").read_text(encoding="utf-8").strip().splitlines()]
         self.assertEqual(lines[0]["metadata"]["model"], "gateway-batch-model")
+
+
+    def test_parked_and_interrupted_admissions_reuse_key_without_second_admission(self):
+        for initial_status in ("parked", "interrupted"):
+            with self.subTest(status=initial_status):
+                dataset_file = self.root / f"prompts_{initial_status}.jsonl"
+                dataset_file.write_text('{"prompt":"Resume admission"}\n', encoding="utf-8")
+                out_dir = self.root / f"out_{initial_status}"
+                reserved = {}
+                keys_seen = []
+                admissions = 0
+
+                def fake(prompt, auto_approve=False, idempotency_key=None, **kwargs):
+                    nonlocal admissions
+                    keys_seen.append(idempotency_key)
+                    if idempotency_key not in reserved:
+                        admissions += 1
+                        reserved[idempotency_key] = {
+                            "status": initial_status,
+                            "output": "",
+                            "error": f"{initial_status} outcome",
+                            "events": [],
+                        }
+                    return reserved[idempotency_key]
+
+                runner1 = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, auto_approve=True)
+                runner1.client.run_conversation = MagicMock(side_effect=fake)
+                runner1.run()
+                ckpt1 = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+                row_key = next(iter(ckpt1["admitted_runs"]))
+                self.assertEqual(ckpt1["admitted_runs"][row_key]["terminal"], False)
+                self.assertEqual(ckpt1["admitted_runs"][row_key]["uncertain"], True)
+
+                runner2 = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, resume=True, auto_approve=True)
+                runner2.client.run_conversation = MagicMock(side_effect=fake)
+                runner2.run()
+                self.assertEqual(len(keys_seen), 2)
+                self.assertEqual(keys_seen[0], keys_seen[1])
+                self.assertEqual(admissions, 1)
+                ckpt2 = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+                self.assertEqual(ckpt2["batch_id"], ckpt1["batch_id"])
+                self.assertEqual(ckpt2["admitted_runs"][row_key]["idempotency_key"], keys_seen[0])
+
+    def test_unreadable_checkpoint_stops_with_recovery_error_and_keeps_state(self):
+        dataset_file = self.root / "prompts_corrupt.jsonl"
+        dataset_file.write_text('{"prompt":"Persist me"}\n', encoding="utf-8")
+        out_dir = self.root / "out_corrupt"
+
+        runner1 = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, auto_approve=True)
+        runner1.client.run_conversation = MagicMock(return_value={
+            "status": "completed",
+            "output": "done",
+            "events": [],
+        })
+        runner1.run()
+
+        checkpoint = out_dir / "checkpoint.json"
+        valid_data = json.loads(checkpoint.read_text(encoding="utf-8"))
+        original_batch_id = valid_data["batch_id"]
+        truncated = checkpoint.read_bytes()[:40]
+        checkpoint.write_bytes(truncated)
+
+        runner2 = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, resume=True, auto_approve=True)
+        runner2.client.run_conversation = MagicMock(side_effect=AssertionError("must not submit work with unreadable checkpoint"))
+        with self.assertRaises(MercuryRecoveryError) as cm:
+            runner2.run()
+        self.assertIn("checkpoint", str(cm.exception).lower())
+        self.assertIsNone(runner2.batch_id)
+        self.assertEqual(checkpoint.read_bytes(), truncated)
+        self.assertEqual(list(out_dir.glob(".checkpoint.json.*.tmp")), [])
+        self.assertNotEqual(runner2.batch_id, original_batch_id)
+
+    def test_checkpoint_replaced_atomically_without_leftover_temp_files(self):
+        dataset_file = self.root / "prompts_atomic.jsonl"
+        dataset_file.write_text('{"prompt":"Atomic"}\n', encoding="utf-8")
+        out_dir = self.root / "out_atomic"
+        runner = BatchRunner(dataset_file=dataset_file, output_dir=out_dir, auto_approve=True)
+        runner.client.run_conversation = MagicMock(return_value={
+            "status": "completed",
+            "output": "done",
+            "events": [],
+        })
+        with patch("mercury_client.batch.os.replace", wraps=os.replace) as replace_mock:
+            runner.run()
+        self.assertTrue(replace_mock.called)
+        self.assertEqual(list(out_dir.glob(".checkpoint.json.*.tmp")), [])
+        data = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["batch_id"], runner.batch_id)
 
 
 

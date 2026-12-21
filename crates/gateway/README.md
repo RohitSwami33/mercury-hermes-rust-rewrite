@@ -236,7 +236,7 @@ These routes use the same mounted gateway, authentication, admission ledger and 
 
 #### Discovery and scheduled jobs
 
-`GET /v1/capabilities`, `GET /v1/skills` and `GET /v1/toolsets` report the connected profile's capabilities, enabled skill metadata and toolset settings. Workspace-specific skill files stay outside the profile list.
+`GET /v1/capabilities`, `GET /v1/skills` and `GET /v1/toolsets` report the connected profile's capabilities, enabled skill metadata and toolset settings. Capabilities include `approval_mode` and `tool_policy_enforceable` (true only in manual approval mode, when every tool can reach the approval boundary). Workspace-specific skill files stay outside the profile list.
 
 Profile operators can inspect `GET /api/jobs` and `GET /api/jobs/{id}`. A change requires the local owner token and a fresh `X-Mercury-Job-Ticket` from `OwnerConnection::job_ticket()` on the private control socket. A ticket lasts 30 seconds, works once on that profile and cannot open a WebSocket. Use the owner's local API base and refuse redirects.
 

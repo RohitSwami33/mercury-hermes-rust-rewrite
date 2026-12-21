@@ -66,6 +66,24 @@ class AIAgent:
         if self._permitted_tools is not None:
             return self._permitted_tools
 
+        if self._has_tool_policy:
+            try:
+                capabilities = self.client.get_capabilities()
+            except Exception as exc:
+                raise ValueError(
+                    "Cannot verify that this gateway enforces tool restrictions; refusing to start a run"
+                ) from exc
+            enforceable = isinstance(capabilities, dict) and (
+                capabilities.get("tool_policy_enforceable") is True
+                or capabilities.get("approval_mode") == "manual"
+            )
+            if not enforceable:
+                mode = capabilities.get("approval_mode") if isinstance(capabilities, dict) else None
+                raise ValueError(
+                    "Tool restrictions require a gateway profile in manual approval mode; "
+                    f"this gateway reports approval_mode={mode!r} and cannot enforce per-run restrictions"
+                )
+
         try:
             rows = self.client.get_toolsets()
         except Exception as exc:

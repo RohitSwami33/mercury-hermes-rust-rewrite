@@ -562,6 +562,8 @@ async fn discovery_uses_profile_preferences_and_never_publishes_skill_contents()
     assert_eq!(terminal["enabled"], false);
     let capabilities = send(get(&client, &g, "/v1/capabilities"), StatusCode::OK).await;
     assert_eq!(capabilities["run_approval"], true);
+    assert_eq!(capabilities["approval_mode"], "smart");
+    assert_eq!(capabilities["tool_policy_enforceable"], false);
     for path in [
         "/v1/skills",
         "/v1/toolsets",

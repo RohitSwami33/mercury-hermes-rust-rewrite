@@ -348,7 +348,7 @@ def test_agent_tool_restrictions_and_concurrent_jobs(gateway_exe: Path, provider
 
     # Profile A has terminal enabled
     (profile_a / "agent-settings.json").write_text(json.dumps({"approval_mode": "manual", "terminal_tools": True}), encoding="utf-8")
-    (profile_b / "agent-settings.json").write_text(json.dumps({"approval_mode": "manual", "terminal_tools": False}), encoding="utf-8")
+    (profile_b / "agent-settings.json").write_text(json.dumps({"approval_mode": "smart", "terminal_tools": False}), encoding="utf-8")
 
     token_a = "secret-token-a-0123456789abcdef0123456789abcdef"
     token_b = "secret-token-b-0123456789abcdef0123456789abcdef"
@@ -367,6 +367,19 @@ def test_agent_tool_restrictions_and_concurrent_jobs(gateway_exe: Path, provider
         res = agent.chat("read-clock")
         # When terminal was requested, agent denied approval, so execution finished without tool
         assert "Clock read successfully." not in res
+
+        # Restrictions must be rejected on a smart-mode gateway where reads can run without approval.
+        smart_agent = AIAgent(
+            base_url=info_b["http_url"],
+            api_key=token_b,
+            disabled_toolsets=["file"],
+            auto_approve=True,
+        )
+        try:
+            smart_agent.chat("read a file")
+            raise AssertionError("Expected smart-mode tool restriction rejection")
+        except ValueError as exc:
+            assert "manual" in str(exc).lower(), str(exc)
 
         # Test Concurrent Profile-Scoped Jobs with their own credentials
         print("Testing Concurrent Profile-Scoped Batch Jobs with Own Credentials...")

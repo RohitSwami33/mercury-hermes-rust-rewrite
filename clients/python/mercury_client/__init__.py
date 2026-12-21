@@ -10,6 +10,7 @@ from .errors import (
     MercuryClarificationRequired,
     MercuryConnectionError,
     MercuryError,
+    MercuryRecoveryError,
     MercuryTimeoutError,
 )
 from .trajectory import build_trajectory, normalize_trajectory
@@ -26,6 +27,7 @@ __all__ = [
     "MercuryClient",
     "MercuryConnectionError",
     "MercuryError",
+    "MercuryRecoveryError",
     "MercuryTimeoutError",
     "build_trajectory",
     "normalize_trajectory",

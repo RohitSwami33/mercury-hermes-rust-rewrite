@@ -28,6 +28,10 @@ class MercuryAPIError(MercuryError):
         super().__init__(f"Mercury API error ({status_code}): {detail}")
 
 
+class MercuryRecoveryError(MercuryError):
+    """Raised when durable batch state exists but cannot be read safely."""
+
+
 class MercuryConnectionError(MercuryError):
     """Raised when connection to the Mercury Gateway fails."""
 

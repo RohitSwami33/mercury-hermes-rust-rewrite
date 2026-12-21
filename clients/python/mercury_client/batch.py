@@ -7,12 +7,13 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 import uuid
 from typing import Any
 
 from .client import MercuryClient
-from .errors import MercuryError
+from .errors import MercuryError, MercuryRecoveryError
 from .trajectory import build_trajectory, normalize_trajectory
 
 
@@ -95,20 +96,23 @@ class BatchRunner:
         if checkpoint_file.is_file():
             try:
                 ckpt = json.loads(checkpoint_file.read_text(encoding="utf-8"))
-                if isinstance(ckpt, dict) and "token" in ckpt:
-                    # Migrate legacy checkpoints that previously serialized credentials.
-                    ckpt.pop("token", None)
-                    checkpoint_file.write_text(json.dumps(ckpt, indent=2), encoding="utf-8")
-                if isinstance(ckpt, dict):
-                    stored_batch_id = ckpt.get("batch_id")
-                    if isinstance(stored_batch_id, str) and stored_batch_id:
-                        self.batch_id = stored_batch_id
-                    admitted = ckpt.get("admitted_runs", {})
-                    self.admitted_runs = admitted if isinstance(admitted, dict) else {}
-                    if self.client.base_url == "http://127.0.0.1:8080" and ckpt.get("base_url"):
-                        self.client.base_url = ckpt["base_url"]
-            except Exception:
-                self.admitted_runs = {}
+                if not isinstance(ckpt, dict):
+                    raise ValueError("checkpoint must contain a JSON object")
+            except Exception as exc:
+                raise MercuryRecoveryError(
+                    f"Cannot recover unreadable batch checkpoint at {checkpoint_file}: {exc}"
+                ) from exc
+            if "token" in ckpt:
+                # Migrate legacy checkpoints that previously serialized credentials.
+                ckpt.pop("token", None)
+                self._write_json_atomic(checkpoint_file, ckpt)
+            stored_batch_id = ckpt.get("batch_id")
+            if isinstance(stored_batch_id, str) and stored_batch_id:
+                self.batch_id = stored_batch_id
+            admitted = ckpt.get("admitted_runs", {})
+            self.admitted_runs = admitted if isinstance(admitted, dict) else {}
+            if self.client.base_url == "http://127.0.0.1:8080" and ckpt.get("base_url"):
+                self.client.base_url = ckpt["base_url"]
 
         records_by_row: dict[int, list[dict[str, Any]]] = {}
         for batch_file in sorted(self.output_dir.glob("batch_*.jsonl")):
@@ -143,6 +147,23 @@ class BatchRunner:
     def _attempt_key(self, row_key: str, attempt: int) -> str:
         return f"mercury-batch-{self.batch_id}-{row_key}-attempt-{attempt}"
 
+    @staticmethod
+    def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(data, indent=2))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
     def _save_checkpoint(self, completed_keys: set[str], total: int) -> None:
         checkpoint_file = self.output_dir / "checkpoint.json"
         data = {
@@ -153,7 +174,7 @@ class BatchRunner:
             "total_samples": total,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
-        checkpoint_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        self._write_json_atomic(checkpoint_file, data)
 
     def run(self) -> dict[str, Any]:
         """Execute the batch run with checkpointing and trajectory output."""
@@ -250,8 +271,8 @@ class BatchRunner:
                     admitted["session_id"] = turn.get("session_id")
                     admitted["admission_id"] = turn.get("admission_id")
                     admitted["status"] = status
-                    admitted["terminal"] = status in ("completed", "failed", "cancelled", "interrupted", "parked")
-                    admitted["uncertain"] = False
+                    admitted["terminal"] = status in ("completed", "failed", "cancelled")
+                    admitted["uncertain"] = status in ("interrupted", "parked")
                     self.admitted_runs[row_key] = admitted
                 except MercuryError as exc:
                     # Outcome is uncertain: keep the same attempt key so resume can

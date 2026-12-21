@@ -123,6 +123,7 @@ print(response)
 ```
 
 > The public run API uses the target profile's configured model. Passing a non-empty `model` override to `AIAgent` or `BatchRunner` is rejected; trajectory metadata records the model actually reported by the gateway.
+> Tool restrictions (`enabled_toolsets` / `disabled_toolsets`) require the target profile to be in `manual` approval mode so every tool call reaches the approval boundary; `AIAgent` rejects policies before starting a run when the gateway reports they cannot be enforced.
 
 ---
 
@@ -172,6 +173,7 @@ data/eval_v1/
 2. **Single Retention**: Completed prompts are retained exactly once in the final `trajectories.jsonl`.
 3. **Failure Retention**: Failed prompts record the failure reason under the `"error"` key and can be retried on resume.
 4. **Reproducibility**: Passing `--normalize` replaces dynamic timestamps and run IDs with canonical placeholders, enabling exact comparison between evaluation runs.
+5. **Atomic recovery**: `checkpoint.json` is replaced atomically. An existing but unreadable checkpoint stops resume with a recovery error instead of resetting state and minting a new batch identity.
 
 ---
 

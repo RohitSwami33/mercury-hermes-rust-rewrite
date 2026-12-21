@@ -50,6 +50,7 @@ class TestAIAgent(unittest.TestCase):
             auto_approve=True,
         )
         # Permissive profile offers terminal=True and web=True
+        agent.client.get_capabilities = MagicMock(return_value={"approval_mode": "manual", "tool_policy_enforceable": True})
         agent.client.get_toolsets = MagicMock(return_value=[
             {"name": "terminal", "enabled": True},
             {"name": "web", "enabled": True},
@@ -90,6 +91,7 @@ class TestAIAgent(unittest.TestCase):
             enabled_toolsets=["restricted_tool"],
             auto_approve=True,
         )
+        agent.client.get_capabilities = MagicMock(return_value={"approval_mode": "manual", "tool_policy_enforceable": True})
         agent.client.get_toolsets = MagicMock(return_value=[
             {"name": "restricted_tool", "enabled": False},
         ])
@@ -165,6 +167,7 @@ class TestAIAgent(unittest.TestCase):
         ]
 
     def _approval_choice(self, agent, toolsets, tool_name):
+        agent.client.get_capabilities = MagicMock(return_value={"approval_mode": "manual", "tool_policy_enforceable": True})
         agent.client.get_toolsets = MagicMock(return_value=toolsets)
         agent.client.create_session = MagicMock(return_value={"id": "s-1"})
         captured = {}
@@ -207,6 +210,7 @@ class TestAIAgent(unittest.TestCase):
     def test_unresolved_tool_under_restrictions_does_not_fall_through_to_approval(self):
         toolsets = self._make_real_toolsets()
         agent = AIAgent(disabled_toolsets=["file"], auto_approve=True)
+        agent.client.get_capabilities = MagicMock(return_value={"approval_mode": "manual", "tool_policy_enforceable": True})
         agent.client.get_toolsets = MagicMock(return_value=toolsets)
         agent.client.create_session = MagicMock(return_value={"id": "s-1"})
         agent.client.get_run = MagicMock(side_effect=AssertionError("fallback get_run must not be called"))
@@ -230,6 +234,7 @@ class TestAIAgent(unittest.TestCase):
     def test_reject_unenforceable_policy_before_submitting(self):
         toolsets = self._make_real_toolsets(file_enabled=False)
         agent = AIAgent(disabled_toolsets=["unknown_toolset"], auto_approve=True)
+        agent.client.get_capabilities = MagicMock(return_value={"approval_mode": "manual", "tool_policy_enforceable": True})
         agent.client.get_toolsets = MagicMock(return_value=toolsets)
         agent.client.create_session = MagicMock(return_value={"id": "s-1"})
         with self.assertRaises(ValueError):
@@ -237,6 +242,7 @@ class TestAIAgent(unittest.TestCase):
         agent.client.create_session.assert_not_called()
 
         agent2 = AIAgent(enabled_toolsets=["file"], auto_approve=True)
+        agent2.client.get_capabilities = MagicMock(return_value={"approval_mode": "manual", "tool_policy_enforceable": True})
         agent2.client.get_toolsets = MagicMock(return_value=toolsets)
         agent2.client.create_session = MagicMock(return_value={"id": "s-1"})
         with self.assertRaises(ValueError):
@@ -264,6 +270,20 @@ class TestAIAgent(unittest.TestCase):
         self.assertEqual(result["model"], "gateway-actual-model")
         saved = json.loads(traj_file.read_text(encoding="utf-8").strip())
         self.assertEqual(saved["metadata"]["model"], "gateway-actual-model")
+
+
+    def test_reject_restrictions_when_gateway_can_read_without_prompting(self):
+        toolsets = self._make_real_toolsets()
+        agent = AIAgent(disabled_toolsets=["file"], auto_approve=True)
+        agent.client.get_capabilities = MagicMock(return_value={"approval_mode": "smart", "tool_policy_enforceable": False})
+        agent.client.get_toolsets = MagicMock(return_value=toolsets)
+        agent.client.create_session = MagicMock(return_value={"id": "s-1"})
+        agent.client.run_conversation = MagicMock(side_effect=AssertionError("must not start a run"))
+        with self.assertRaises(ValueError) as cm:
+            agent.run_conversation("read a file")
+        self.assertIn("manual", str(cm.exception).lower())
+        agent.client.create_session.assert_not_called()
+        agent.client.run_conversation.assert_not_called()
 
 
 
