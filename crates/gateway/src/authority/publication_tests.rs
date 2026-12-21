@@ -599,6 +599,87 @@ async fn two_members_background_results_keep_their_own_execution() {
 }
 
 #[tokio::test]
+async fn interrupting_send_requires_both_submit_and_control() {
+    use SessionOperation::{Control, Submit};
+    let home = tempfile::tempdir().unwrap();
+    let (gateway, live, _) = teams_gateway(&home).await;
+    let shared = &gateway.shared;
+    let sid = lock(&live.summary).id.clone();
+    let mut peer = operator_peer(&live, &sid);
+    peer.local_native = false;
+    peer.provider_admin = false;
+    let grant = |operations| Some(Principal::scoped(shared.profile_id.clone(), SessionGrant {
+        actor: "worker".into(), sessions: [sid.clone()].into(), operations,
+    }));
+    peer.principal = grant([Submit].into());
+    let (replace, cancel) = active_turn_for_replacement(shared, &live, &peer, &sid).await;
+    for operations in [[Submit].into(), [Control].into()] {
+        peer.principal = grant(operations);
+        let denied = shared.dispatch("prompt.submit", &replace, &peer).await.unwrap_err();
+        assert_eq!(denied.data["reason"], "permission_denied");
+        assert!(!cancel.is_cancelled());
+        assert_eq!(lock(&live.view).authority.receipts.len(), 1);
+    }
+    peer.principal = grant([Submit, Control].into());
+    let admitted = shared.dispatch("prompt.submit", &replace, &peer).await.unwrap();
+    assert_eq!(admitted["status"], "queued");
+    assert!(cancel.is_cancelled());
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupting_send_requires_the_teams_interrupt_action_on_the_session() {
+    use reliquary_governance::{Permission, PolicyChange, PolicyMutation, RequestId, RoleDefinition};
+    let home = tempfile::tempdir().unwrap();
+    let (gateway, live, member) = teams_gateway(&home).await;
+    let shared = &gateway.shared;
+    let sid = lock(&live.summary).id.clone();
+    let peer = member_peer(shared, &member.identity, &live, &sid);
+    let (replace, cancel) = active_turn_for_replacement(shared, &live, &peer, &sid).await;
+    let denied = shared.dispatch("prompt.submit", &replace, &peer).await.unwrap_err();
+    assert_eq!(denied.data["reason"], "permission_denied");
+    assert!(!cancel.is_cancelled());
+    assert_eq!(lock(&live.view).authority.receipts.len(), 1);
+
+    let catalog = shared.auth.teams.catalog().unwrap();
+    let recovery = catalog.trusted_recovery_actor().unwrap();
+    catalog.apply(&recovery, &PolicyMutation {
+        request_id: RequestId::new(),
+        expected_revision: catalog.revision().unwrap(),
+        changes: vec![PolicyChange::EditRole {
+            role: member.assignment.role,
+            definition: RoleDefinition {
+                name: "participant".into(), tier: 0,
+                permissions: [Permission::Access, teams::permission("interrupt_turn").unwrap()].into(),
+                scopes: [member.assignment.scope].into(),
+            },
+        }],
+    }).unwrap();
+    let peer = member_peer(shared, &member.identity, &live, &sid);
+    let admitted = shared.dispatch("prompt.submit", &replace, &peer).await.unwrap();
+    assert_eq!(admitted["status"], "queued");
+    assert!(cancel.is_cancelled());
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+// Claim an ordinary submission without starting a model worker.
+async fn active_turn_for_replacement(
+    shared: &Arc<Shared>, live: &Arc<LiveSession>, peer: &Peer, sid: &str,
+) -> (Value, CancellationToken) {
+    lock(&live.view).running = true;
+    let first = shared.dispatch("prompt.submit", &json!({
+        "session_id":sid, "text":"ordinary", "queued":true
+    }), peer).await.unwrap();
+    assert_eq!(first["status"], "queued");
+    lock(&live.view).running = false;
+    let claim = shared.claim_pending_locked(live, None, QueueClaimSource::Worker).unwrap().unwrap();
+    let cancel = lock(&live.view).cancel.clone().unwrap();
+    (json!({"session_id":sid, "text":"replacement", "interrupt_admission_id":claim.head.id}), cancel)
+}
+
+#[tokio::test]
 async fn a_member_who_lost_access_is_settled_instead_of_run() {
     let home = tempfile::tempdir().unwrap();
     fs::write(home.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();

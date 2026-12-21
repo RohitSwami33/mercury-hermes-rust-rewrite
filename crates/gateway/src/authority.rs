@@ -946,6 +946,8 @@ impl Shared {
             ));
             AdmissionOrigin::Chat { login, expected_route_generation, actor, local_native, client_turn }
         };
+        // Check the stop after capturing the member revision that publication fences.
+        interrupt.authorize(self, peer, params)?;
         let input = member.zip(input.as_deref()).map_or(input.clone(), |(actor, id)| {
             Some(format!("teams:{}:{id}", actor.member()))
         });

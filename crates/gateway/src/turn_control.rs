@@ -871,6 +871,19 @@ impl Interrupting {
         Ok(Self { target })
     }
 
+    /// A replacement needs both the ordinary submission grant and permission to stop a turn.
+    pub(super) fn authorize(&self, shared: &Shared, peer: Option<&Peer>, params: &Value) -> Result<(), RpcError> {
+        if !self.priority() {
+            return Ok(());
+        }
+        let peer = peer.filter(|peer| shared.allows_method(peer, "session.interrupt"))
+            .ok_or_else(|| RpcError::new(4403, "permission_denied", "Permission denied"))?;
+        if let Some(member) = &peer.member {
+            shared.authorize_member_rpc(member, "session.interrupt", params)?;
+        }
+        Ok(())
+    }
+
     /// An interrupting admission takes the next slot ahead of older queued work and runs alone.
     pub(super) fn priority(&self) -> bool {
         self.target.is_some()
