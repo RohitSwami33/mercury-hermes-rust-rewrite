@@ -48,6 +48,26 @@ fn refreshing_keeps_the_same_review_open_and_returns_a_replacement_to_the_shelf(
 }
 
 #[test]
+fn imported_guide_shows_its_origin_beside_the_exact_review() {
+    use mercury_engine::managed_skills::{ProposalOrigin, ProposalSource};
+    isolated_ui_test(|| {
+        let mut app = skills_page();
+        let store = Store::new(app.library.as_ref().unwrap().root());
+        let proposal = store.propose_from(vec![Operation {
+            name: "release-notes".into(), action: SkillAction::Create, expected_revision: None,
+            files: vec![FileEdit::Put { path: "SKILL.md".into(), content: SKILL.into() }],
+        }], ProposalSource { origin: ProposalOrigin::ProfileImport, session_id: None }).unwrap();
+        let _ = capabilities::open(&mut app);
+        click(&mut app, "Review");
+        let shown = page_text(&app);
+        assert!(shown.contains("Profile import · release-notes") && shown.contains(SKILL));
+        click(&mut app, "Approve");
+        assert_eq!(store.review(&proposal.id).unwrap().status, mercury_engine::managed_skills::ReviewStatus::Approved);
+        assert_eq!(store.list(false).unwrap()[0].origin, "profile_import");
+    });
+}
+
+#[test]
 fn review_shelf_keeps_the_tint_subtle_and_the_action_readable() {
     for dark in [false, true] {
         let accent = ui::palette(dark).accent;

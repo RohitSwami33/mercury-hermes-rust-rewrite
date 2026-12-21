@@ -97,6 +97,7 @@ pub(super) struct View {
     pub(super) goal: approval_mode::goal::State,
     listing_revision: u64,
     recovery: Option<listing::recovery::Repair>,
+    workspace_label: Option<(listing::recovery::Request, listing::workspace_label::Label)>,
     sid: Option<String>,
     pub detach: Option<CancellationToken>,
     pub ready: bool,
@@ -683,6 +684,7 @@ impl Mercury {
         self.chat.detach = Some(detach.clone());
         self.chat.sid = Some(sid.clone());
         self.chat.recovery = None;
+        self.chat.workspace_label = None;
         self.chat.tasks.push(self.inspect_workspace().map(listing::workspace));
         self.chat.tasks.push(conn.watch(sid, self.run_id, detach, self.stream_mode.subscribe()));
         self.list_gateway_chats();

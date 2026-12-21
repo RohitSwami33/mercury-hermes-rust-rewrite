@@ -11,3 +11,4 @@ crates/gateway/tests/*.mjs             # drivers that compare with the stock Typ
 scripts/*                              # CI, packaging and parity tooling, not shipped app code
 benchmarks/*                           # measurement harnesses
 .standards/*                           # documentation and architecture policy checks CI runs, not shipped app code
+clients/python/*                       # standalone Python SDK, tests and manifest for the public session API (#296)

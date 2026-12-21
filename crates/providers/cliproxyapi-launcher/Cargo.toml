@@ -6,6 +6,7 @@ publish = false
 
 [features]
 gateway = ["dep:mercury-gateway"]
+video-frames = ["desktop", "mercury-desktop/video-frames"]
 desktop = ["dep:mercury-desktop"]
 embedded-herdr = ["desktop", "mercury-desktop/embedded-herdr"]
 
