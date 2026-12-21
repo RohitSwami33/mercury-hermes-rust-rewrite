@@ -141,6 +141,14 @@ async fn check_envelopes(request: &RequestBuilder) {
         ("{", error_code::PARSE_ERROR),
         ("{}", error_code::INVALID_REQUEST),
         (
+            r#"{"jsonrpc":"2.0","id":1,"method":false}"#,
+            error_code::INVALID_REQUEST,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":1,"method":"GetTask"} {}"#,
+            error_code::PARSE_ERROR,
+        ),
+        (
             r#"{"jsonrpc":"1.0","id":9,"method":"GetTask"}"#,
             error_code::INVALID_REQUEST,
         ),

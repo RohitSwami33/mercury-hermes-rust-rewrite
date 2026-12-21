@@ -7,7 +7,7 @@ use a2a::{
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::State,
+    extract::{State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -67,9 +67,8 @@ pub(super) async fn rpc(
     {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
-    let request = serde_json::from_slice::<JsonRpcRequest>(&body);
-    let response = match request {
-        Ok(request) if request.jsonrpc == "2.0" && request.id != JsonRpcId::Null => {
+    let response = match Json::<JsonRpcRequest>::from_bytes(&body) {
+        Ok(Json(request)) if request.jsonrpc == "2.0" && request.id != JsonRpcId::Null => {
             let result = if headers
                 .get(a2a::SVC_PARAM_VERSION)
                 .is_some_and(|version| version != a2a::VERSION)
@@ -89,7 +88,7 @@ pub(super) async fn rpc(
                 Err(error) => JsonRpcResponse::error(request.id, error.to_jsonrpc_error()),
             }
         }
-        Err(e) if e.is_syntax() || e.is_eof() => JsonRpcResponse::error(
+        Err(JsonRejection::JsonSyntaxError(_)) => JsonRpcResponse::error(
             JsonRpcId::Null,
             A2AError::parse_error("Invalid JSON").to_jsonrpc_error(),
         ),
