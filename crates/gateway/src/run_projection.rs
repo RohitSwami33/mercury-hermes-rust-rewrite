@@ -478,6 +478,7 @@ mod tests {
         ];
         let receipt: Receipt = serde_json::from_value(json!({"id":"run-1","text":"question","attachments":[],
             "model":"fixture","options":{},"sequence":1,"generation":1,"status":"started","turn_index":0,"admitted_ns":1})).unwrap();
+        let identity = receipt.effect_identity(&shared.profile_id, &chat.id);
         let pending = json!({"prompt_id":"pending-1","question":"Continue?","execution_generation":1});
         let (answer, _waiting) = async_channel::bounded(1);
         {
@@ -491,7 +492,7 @@ mod tests {
             view.sequence = 30;
             view.evicted_through = 20;
             view.replay_epoch = "current-epoch".into();
-            view.clarifications.insert("pending-1".into(), Clarification { payload: pending.clone(), expires_ms: i64::MAX, answer });
+            view.clarifications.insert("pending-1".into(), Clarification { identity, payload: pending.clone(), expires_ms: i64::MAX, answer });
         }
         for (cursor, epoch) in [(0, "current-epoch"), (30, "previous-epoch")] {
             let snapshot = shared.http_run_snapshot(&chat.id, "run-1", cursor, Some(epoch)).await.unwrap();

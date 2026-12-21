@@ -106,6 +106,8 @@ pub(super) struct State {
     settings: Option<Section>,
     /// Another agent whose settings pages are open here: its library and its settings.
     owner: Option<Owner>,
+    // Only the open agent retains a settings page. A write may outlive it.
+    pending_provider_saves: std::collections::BTreeMap<PathBuf, super::profile_settings::ProviderSave>,
     refreshing: Option<ContextRefresh>,
 }
 
@@ -116,6 +118,17 @@ pub(super) struct Owner {
 }
 
 impl State {
+    fn open_agent(&mut self, name: String, library: mercury_library::Library) {
+        if let Some(owner) = self.owner.take()
+            && let (Some(previous), Some(save)) = (owner.library, owner.settings.memory_save)
+        {
+            self.pending_provider_saves.insert(previous.root().to_owned(), save);
+        }
+        let mut settings = super::profile_settings::State::load_for_agent(library.root());
+        settings.memory_save = self.pending_provider_saves.remove(library.root());
+        self.owner = Some(Owner { name, settings, library: Some(library), prefs: None });
+    }
+
     /// Every agent (profile) on this machine, for the sidebar's machine card.
     pub(super) fn agents(&self) -> &[Profile] { &self.list }
     fn selected_profile(&self) -> Option<&Profile> {
@@ -146,6 +159,33 @@ pub(super) fn owner_settings(app: &Mercury) -> Option<&super::profile_settings::
 /// this window's while the change runs, as upstream pins each write to the page's owner.
 pub(super) fn with_owner(app: &mut Mercury, run: impl FnOnce(&mut Mercury) -> Task<Message>) -> Task<Message> {
     if !owner_active(app) { return run(app); }
+    run_with_owner(app, run)
+}
+
+// A provider reply belongs to the state which sent it, even after navigation.
+pub(super) fn settings_action(app: &mut Mercury, action: super::profile_settings::Action) -> Task<Message> {
+    use super::profile_settings::{update, Action::*};
+    let root = match &action {
+        MemoryProvidersLoaded(root, ..) | MemoryProviderSet(root, ..) => root,
+        _ => return with_owner(app, |app| update(app, action)),
+    };
+    if app.library.as_ref().is_some_and(|lib| lib.root() == root) { return update(app, action); }
+    if app.profiles.owner.as_ref().and_then(|o| o.library.as_ref()).is_some_and(|lib| lib.root() == root) {
+        return run_with_owner(app, |app| update(app, action));
+    }
+    if let MemoryProviderSet(root, request, _) = action
+        && app.profiles.pending_provider_saves.get(&root).is_some_and(|save| save.0 == request)
+    {
+        app.profiles.pending_provider_saves.remove(&root);
+    }
+    Task::none()
+}
+
+pub(super) fn using_owner_library(app: &Mercury) -> bool {
+    app.profiles.owner.as_ref().is_some_and(|owner| owner.library.is_none())
+}
+
+fn run_with_owner(app: &mut Mercury, run: impl FnOnce(&mut Mercury) -> Task<Message>) -> Task<Message> {
     let Some(mut owner) = app.profiles.owner.take() else { return run(app) };
     std::mem::swap(&mut app.library, &mut owner.library);
     std::mem::swap(&mut app.profile_settings, &mut owner.settings);
@@ -198,6 +238,36 @@ fn refresh_receipt(session: &str, result: Value) -> Result<Value, String> {
     Ok(result)
 }
 
+fn open_section(app: &mut Mercury, section: Option<Section>) -> Task<Message> {
+    app.profiles.settings = section;
+    let viewed = app.profiles.selected.clone();
+    if viewed.as_deref() == Some(current_name().as_str()) {
+        return match section {
+            Some(Section::Memory) => super::profile_settings::load_memory_providers(app),
+            _ => Task::none(),
+        };
+    }
+    let Some((section, name)) = section.filter(|s| s.in_place()).zip(viewed) else { return Task::none() };
+    if app.profiles.owner.as_ref().is_none_or(|owner| owner.name != name) {
+        let Some(path) = app.profiles.list.iter().find(|p| p.name == name).map(|p| p.path.clone()) else { return Task::none() };
+        match mercury_library::Library::open(&path) {
+            Ok(library) => app.profiles.open_agent(name, library),
+            Err(error) => { app.profiles.error = Some(crate::tr_format!("Could not open {name}'s settings: {error:#}", "无法打开 {name} 的设置：{error:#}", "無法開啟 {name} 的設定：{error:#}")); return Task::none(); }
+        }
+    }
+    match section {
+        Section::Memory => return with_owner(app, super::profile_settings::load_memory_providers),
+        Section::Browser => return with_owner(app, |app| super::vault::update(app, super::vault::Message::Refresh)),
+        Section::Model | Section::Voice | Section::Providers => if let Some(owner) = app.profiles.owner.as_mut()
+            && let Some(root) = owner.library.as_ref().map(|library| library.root().to_path_buf()) {
+            // Read afresh each time a section opens, so its own window's changes show.
+            owner.prefs = Some(super::agent_prefs::State::load(&root));
+        },
+        _ => {}
+    }
+    Task::none()
+}
+
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
         Action::ContextRefreshed(target, result) => {
@@ -221,29 +291,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             if failed { app.error(message); } else { app.note(message); }
             return Task::none();
         }
-        Action::Settings(section) => {
-            app.profiles.settings = section;
-            let viewed = app.profiles.selected.clone().filter(|name| *name != current_name());
-            let Some((section, name)) = section.filter(|s| s.in_place()).zip(viewed) else { return Task::none() };
-            if app.profiles.owner.as_ref().is_none_or(|owner| owner.name != name) {
-                let Some(path) = app.profiles.list.iter().find(|p| p.name == name).map(|p| p.path.clone()) else { return Task::none() };
-                match mercury_library::Library::open(&path) {
-                    Ok(library) => app.profiles.owner = Some(Owner { name, settings: super::profile_settings::State::load_for_agent(library.root()), library: Some(library), prefs: None }),
-                    Err(error) => { app.profiles.error = Some(crate::tr_format!("Could not open {name}'s settings: {error:#}", "无法打开 {name} 的设置：{error:#}", "無法開啟 {name} 的設定：{error:#}")); return Task::none(); }
-                }
-            }
-            match section {
-                Section::Memory => return with_owner(app, super::profile_settings::load_memory_providers),
-                Section::Browser => return with_owner(app, |app| super::vault::update(app, super::vault::Message::Refresh)),
-                Section::Model | Section::Voice | Section::Providers => if let Some(owner) = app.profiles.owner.as_mut()
-                    && let Some(root) = owner.library.as_ref().map(|library| library.root().to_path_buf()) {
-                    // Read afresh each time a section opens, so its own window's changes show.
-                    owner.prefs = Some(super::agent_prefs::State::load(&root));
-                },
-                _ => {}
-            }
-            return Task::none();
-        }
+        Action::Settings(section) => return open_section(app, section),
         Action::Prefs(action) => {
             if let Some(prefs) = app.profiles.owner.as_mut().and_then(|owner| owner.prefs.as_mut()) { super::agent_prefs::update(prefs, action); }
             return Task::none();

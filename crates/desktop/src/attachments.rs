@@ -204,7 +204,7 @@ impl super::Mercury {
     }
 
     pub(super) fn can_attach_file(&self) -> bool {
-        self.screen == super::Screen::Chat && !self.onboarding.open && self.current.as_ref().is_some_and(|chat| {
+        self.screen == super::Screen::Chat && !self.onboarding.open && self.slash.history_busy != Some(self.run_id) && self.current.as_ref().is_some_and(|chat| {
             !self.draft_files.picking(&chat.id, self.run_id) && !self.draft_files.archiving(&chat.id, self.run_id)
         })
     }
@@ -228,6 +228,13 @@ impl super::Mercury {
         iced::Task::none()
     }
 
+    fn capture_block(&self, id: &str, epoch: u64) -> Option<&'static str> {
+        if self.slash.history_busy == Some(epoch) {
+            return Some(tr("Wait for the chat history update to finish."));
+        }
+        self.draft_files.archiving(id, epoch).then(|| tr("Wait for this chat to finish archiving before adding an attachment."))
+    }
+
     pub(super) fn attachment_action(&mut self, action: Action) -> iced::Task<super::Message> {
         use super::Message;
         use iced::Task;
@@ -239,11 +246,11 @@ impl super::Mercury {
         let directory = chat.directory.clone();
         let epoch = self.run_id;
         if matches!(action, Action::Choose | Action::Drop(_) | Action::Pasted(_))
-            && self.draft_files.archiving(&id, epoch)
+            && let Some(reason) = self.capture_block(&id, epoch)
         {
             // A paste's copy is ours to remove: nothing will capture it now.
             if let Action::Pasted(path) = &action { let _ = std::fs::remove_file(path); }
-            self.note(tr("Wait for this chat to finish archiving before adding an attachment."));
+            self.note(reason);
             return Task::none();
         }
         match action {

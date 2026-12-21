@@ -18,6 +18,7 @@ fn connected_pane() -> (TerminalPane, async_channel::Receiver<Command>) {
         closing: false,
         parser: vt100::Parser::new(24, 80, 1000),
         editor: text_editor::Content::new(),
+        expired: false,
         notice: None,
     };
     tab.parser.process(b"ready");
@@ -25,6 +26,25 @@ fn connected_pane() -> (TerminalPane, async_channel::Receiver<Command>) {
     pane.tabs.insert(1, tab);
     pane.current = Some(1);
     (pane, input)
+}
+
+#[test]
+fn moving_the_cursor_without_a_selection_keeps_the_requested_position() {
+    let (mut pane, _input) = connected_pane();
+    let _ = pane.update(Action::Display(text_editor::Action::Move(text_editor::Motion::Left)));
+    assert_eq!(pane.tabs[&1].editor.cursor().position.column, 4);
+}
+
+#[test]
+fn scrolling_up_reveals_older_terminal_output_and_back_down_returns_to_live() {
+    let (mut pane, _input) = connected_pane();
+    let tab = pane.tabs.get_mut(&1).unwrap();
+    tab.parser = vt100::Parser::new(2, 80, 8);
+    tab.parser.process(b"first\r\nsecond\r\nlive");
+    let _ = pane.update(Action::Display(text_editor::Action::Scroll { lines: -1 }));
+    assert!(pane.tabs[&1].editor.text().starts_with("first"));
+    let _ = pane.update(Action::Display(text_editor::Action::Scroll { lines: 1 }));
+    assert!(pane.tabs[&1].editor.text().starts_with("second"));
 }
 
 fn key_press(

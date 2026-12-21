@@ -141,11 +141,13 @@ impl Shared {
         }
         let wanted = optional_string(params, "job_id")?
             .ok_or_else(|| RpcError::invalid("job_id, or session_id and admission_id, are required"))?.to_owned();
+        let run_id = optional_string(params, "run_id")?.map(str::to_owned);
         let store = self.scheduler.clone();
         let found = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(cron::Job, Vec<cron::Run>)>> {
             match cron_find_job(&store, &wanted) {
                 Ok(job) => {
-                    let runs = store.runs(&job.id)?;
+                    let mut runs = store.runs(&job.id)?;
+                    if let Some(id) = run_id { runs.retain(|run| run.id == id); }
                     Ok(Some((job, runs)))
                 }
                 Err(error) if error.to_string().starts_with("No such job") => Ok(None),

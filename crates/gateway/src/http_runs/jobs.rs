@@ -1,16 +1,53 @@
 //! Scheduler reads expose a selected set of fields, never scripts, paths or
-//! delivery destinations. Each change needs an additional one-use grant
-//! minted on the profile's private control socket.
+//! delivery destinations. Changes under /api/jobs require a one-use private
+//! grant. The owner's browser has a separate Inbox-only creation route.
 use super::scheduler::{JobOperation as Operation, PublicJobDraft as Draft};
 use super::*;
 
 pub(super) fn routes() -> Router<Arc<Shared>> {
     Router::new()
+        .route("/api/webapp/inbox/routines", post(create_inbox_routine))
         .route("/api/jobs", get(list).post(create))
         .route("/api/jobs/{job_id}", get(inspect).delete(remove))
         .route("/api/jobs/{job_id}/pause", post(pause))
         .route("/api/jobs/{job_id}/resume", post(resume))
         .route("/api/jobs/{job_id}/run", post(trigger))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboxRoutine {
+    scope: String,
+    request_id: String,
+    name: String,
+    prompt: String,
+    schedule: String,
+}
+
+async fn create_inbox_routine(
+    RunAccess(access): RunAccess,
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    profile: Result<Query<ProfileQuery>, QueryRejection>,
+    input: Result<Json<InboxRoutine>, JsonRejection>,
+) -> Result<Response, Response> {
+    check_profile(&shared, query(profile)?.profile.as_deref())?;
+    let draft = body(input)?;
+    if !shared.auth.permits_inbox_creation(&access, &headers, &shared.profile_id, &draft.scope) {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            4403,
+            "permission_denied",
+            "Sign in as this profile's owner to create an Inbox routine",
+        ));
+    }
+    let op = Operation::CreateInbox {
+        key: draft.request_id,
+        name: draft.name,
+        prompt: draft.prompt,
+        schedule: draft.schedule,
+    };
+    Ok(change(shared, access, op).await)
 }
 
 struct Operator(auth::Access);
@@ -78,7 +115,7 @@ async fn inspect(
 
 async fn change(shared: Arc<Shared>, access: auth::Access, op: Operation) -> Response {
     let status = match op {
-        Operation::Create(_) => StatusCode::CREATED,
+        Operation::Create(_) | Operation::CreateInbox { .. } => StatusCode::CREATED,
         Operation::Trigger(..) => StatusCode::ACCEPTED,
         _ => StatusCode::OK,
     };

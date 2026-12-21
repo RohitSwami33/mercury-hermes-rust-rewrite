@@ -91,9 +91,21 @@ When a remote machine is connected, choose **All connected machines** in the sid
 
 **Refresh** updates the combined list. If a machine is unavailable, use **Retry** beside it while the other chats remain usable. **Stop** appears beside the running chat on its own machine. Choose **Back to this machine** to leave the combined view.
 
+## Branch into a different project
+
+In an idle local chat, send `/branch Other project` with the destination project's name or ID. Use `/branch` without a name to inherit the current workspace. The original chat keeps its transcript and folder.
+
+In the child, `/rewind 2` previews keeping the first two turns. Check the number of turns that will be removed before sending `/rewind confirm`. A changed chat needs a fresh preview. After reopening Desktop, select the saved terminal tab to reconnect in the branch workspace. If that terminal has expired, choose **New terminal** to replace its bookmark and start a new shell.
+
 ## Check which build a machine runs
 
 **Settings → About** lists this app's own build first, then every saved machine once, each with the version that machine reported for itself. A gateway is asked only while Mercury already holds a connection to it (for an SSH machine, only while its own tunnel is the one connected), so a machine that is asleep, offline or not connected reads **Version unknown** instead of being woken up to answer; connect to it, or choose **Check again**, to replace that with its version. A version that was never checked is never shown as up to date. Mercury updates only itself from this page — a gateway is updated on the machine it runs on.
+
+## Follow a remote routine result
+
+With a remote profile connected, open **Routines** to view that profile's Inbox. Select a result to mark it read. **Show run** looks up its run ID. **Open result chat** and **Routine chat** follow the result and source conversations on that gateway. **Load older results** expands the list. Use **Refresh** to pick up reads on another device or retry after reconnecting.
+
+An unavailable or unsupported remote Inbox displays an error. Named profiles on a shared stock gateway cannot open Inbox because its requests lack a profile selector. Switch back to the local profile for local routines.
 
 ## Follow what a tool did
 

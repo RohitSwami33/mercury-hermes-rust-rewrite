@@ -8,12 +8,19 @@ use std::{borrow::Cow,sync::LazyLock};
 
 const HIDDEN:&str="[REDACTED]";
 static BLOCK:LazyLock<Regex>=LazyLock::new(||Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----").unwrap());
-static TOKEN:LazyLock<Regex>=LazyLock::new(||Regex::new(r"\b(?:sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{26,}|AKIA[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{30,})\b").unwrap());
+static TOKEN:LazyLock<Regex>=LazyLock::new(||Regex::new(r"\b(?:sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{26,}|AKIA[A-Z0-9]{16}|xox[a-ceprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{30,})\b|\bxoxd-[A-Za-z0-9%+/=-]{12,}").unwrap());
 static BEARER:LazyLock<Regex>=LazyLock::new(||Regex::new(r"(?i)(\b(?:Bearer|Basic)[ \t]+)[A-Za-z0-9._~+/=-]{8,}").unwrap());
 static ASSIGN:LazyLock<Regex>=LazyLock::new(||Regex::new(r#"(?im)(\b[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|secret|password|passwd|refresh[_-]?token|auth[_-]?token|private[_-]?key)["']?\s*[:=]\s*)(?:"[^"\r\n]+"|'[^'\r\n]+'|[^,;\s}\]]+)"#).unwrap());
 
 pub(crate) fn contains_secret(text:&str)->bool{
     BLOCK.is_match(text)||TOKEN.is_match(text)||BEARER.is_match(text)||ASSIGN.is_match(text)
+}
+pub(crate) fn redacted_request_error(
+    context: &str,
+    error: impl std::fmt::Display,
+    secrets: &[&str],
+) -> anyhow::Error {
+    anyhow::anyhow!("{context}: {}", redact_capture(&error.to_string(), secrets))
 }
 pub(crate) fn redact(text:&mut String){
     let block=BLOCK.replace_all(text,HIDDEN);
@@ -126,7 +133,7 @@ static CAPTURE_PROVIDER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"\b(?:sk-[A-Za-z0-9_-](?:\.?[A-Za-z0-9_-]){9,}|ctx7sk-[A-Za-z0-9_-]{10,}|",
         r"gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|",
-        r"xapp-\d+-[A-Za-z0-9-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|",
+        r"xapp-\d+-[A-Za-z0-9-]{10,}|xoxd-[A-Za-z0-9%+/=-]{10,}|xox[a-ceprs]-[A-Za-z0-9-]{10,}|",
         r"AIza[A-Za-z0-9_-]{30,}|GOCSPX-[A-Za-z0-9_-]{8,}|ya29\.(?:[a-z]\.)?[A-Za-z0-9_-]{20,}|",
         r"AQ\.[A-Za-z0-9_-]{40,}|1//0[A-Za-z0-9_-]{20,}|",
         r"(?:pplx-|fc-|hf_|r8_|npm_|gsk_|syt_|retaindb_|hsk-|mem0_|brv_|ntn_|",
@@ -460,7 +467,38 @@ fn secret_parameter(name: &str) -> bool {
 
 #[cfg(test)]
 mod capture_tests {
-    use super::redact_capture;
+    use super::{redact, redact_capture};
+
+    #[test]
+    fn masks_slack_refresh_client_and_session_cookie_tokens_like_bot_tokens() {
+        let tokens = [
+            format!("xoxb-{}-{}", "0".repeat(12), "a".repeat(14)),
+            format!("xoxe-1-{}", "My0xLTEyMzQ1Njc4".repeat(4)),
+            format!("xoxe.xoxp-1-{}", "Mi0yLTEyMzQ1Njc4".repeat(4)),
+            format!("xoxc-1234567890-1234567890-{}", "0123456789abcdef".repeat(4)),
+            format!("xoxd-%2F{}", "ABCDEFghijkl%2FMNOPqrst%2Bwx%3D".repeat(2)),
+        ];
+        for token in &tokens {
+            for input in [format!("leaked {token} here"), format!("SLACK_TOKEN={token}")] {
+                let captured = redact_capture(&input, &[]);
+                assert!(!(6..token.len().saturating_sub(4))
+                    .any(|i| i + 8 <= token.len() && captured.contains(&token[i..i + 8])),
+                    "capture leaked {token}: {captured}");
+                assert!(captured.contains("...") || captured.contains("***"),
+                    "capture did not mask {token}: {captured}");
+                let mut redacted = format!("leaked {token} here");
+                redact(&mut redacted);
+                assert!(!redacted.contains(token.as_str()), "redact leaked {token}: {redacted}");
+                assert!(redacted.contains("[REDACTED]"), "redact did not mask {token}: {redacted}");
+            }
+        }
+        let cookie = format!("xoxd-{}{}", "ABCDEFGHIJKL", "%2Fcontinued%2Btail%3Dvalue");
+        let mut redacted = format!("leaked {cookie} here");
+        redact(&mut redacted);
+        assert_eq!(redacted, "leaked [REDACTED] here", "cookie was not masked in full");
+        let captured = redact_capture(&format!("leaked {cookie} here"), &[]);
+        assert!(!captured.contains("%2Fcontinued"), "capture leaked cookie tail: {captured}");
+    }
 
     #[test]
     fn preserves_plain_output_including_controls_and_replacement_characters() {

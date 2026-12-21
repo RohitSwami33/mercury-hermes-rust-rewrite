@@ -1170,6 +1170,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "subagent.interrupt"
         | "process.list"
         | "file.attach"
+        | "pdf.attach"
         | "session.archive"
         | "session.set_hidden"
         | "session.save"
@@ -1200,10 +1201,12 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 247);
+        assert_eq!(methods.len(), 249);
+        assert!(methods.contains("peer.cancel"));
+        assert!(methods.contains("pdf.attach"));
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("subagent.roster"));
-        for method in ["subagent.list", "subagent.tail", "subagent.steer", "subagent.interrupt"] {
+        for method in ["subagent.list", "subagent.tail", "subagent.steer", "subagent.interrupt", "pdf.attach"] {
             assert!(member_session_effect(method, &json!({})), "{method}");
         }
         assert!(member_profile_read("spawn_tree.list"));

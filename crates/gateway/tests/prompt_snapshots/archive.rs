@@ -82,6 +82,7 @@ async fn paused_summary(change_protocol: bool) {
     pause.store(true, Ordering::Release);
     let mut events = b.subscribe();
     let compact = a.request("session.compress", session.clone());
+    let mut pending = std::collections::HashSet::new();
     let submit = async {
         timeout(Duration::from_secs(15), started.notified())
             .await
@@ -98,12 +99,13 @@ async fn paused_summary(change_protocol: bool) {
             ("next", "accepted during summary"),
             ("queued", "queued during summary"),
         ] {
-            b.request(
+            let receipt = b.request(
                 "prompt.submit",
                 json!({"session_id":id,"submission_id":key,"text":text,"queued":true}),
             )
             .await
             .unwrap();
+            assert!(pending.insert(receipt["admission_id"].as_str().unwrap().to_owned()));
         }
         resume.notify_one();
     };
@@ -124,11 +126,12 @@ async fn paused_summary(change_protocol: bool) {
     }
     let compressed = compressed.unwrap();
     assert_eq!(compressed["status"], "compressed", "{compressed}");
-    for _ in 0..2 {
-        assert_eq!(
-            event(&mut events, "message.complete").await["payload"]["status"],
-            "complete"
-        );
+    // This client can still receive completions from the earlier turns on client A.
+    while !pending.is_empty() {
+        let complete = event(&mut events, "message.complete").await;
+        if pending.remove(complete["admission_id"].as_str().unwrap()) {
+            assert_eq!(complete["payload"]["status"], "complete", "{complete}");
+        }
     }
     let list = json!({"session_id":id,"archived_tools":true});
     let archived = a.request("session.transcript", list.clone()).await.unwrap();

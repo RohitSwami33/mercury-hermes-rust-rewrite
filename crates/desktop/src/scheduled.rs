@@ -1,9 +1,8 @@
 //! Native Scheduled jobs overlay, projected from stock 0284ce17 app/cron.
 //! The in-app ticker serves this native profile while Mercury is open. External
 //! delivery, blueprints, scripts and monitor jobs remain outside this port.
-use crate::i18n::tr;
-use crate::appearance::text;
-use crate::ui;
+use crate::{appearance::text, i18n::tr, remote::inbox as remote_inbox, ui};
+pub(super) use remote_inbox::Action as RemoteAction;
 use chrono::Utc;
 use mercury_engine::{
     Config,
@@ -21,6 +20,7 @@ use std::{collections::BTreeMap, fmt, path::PathBuf, time::Duration};
 
 #[derive(Clone, Debug)]
 pub enum Action {
+    Remote(RemoteAction),
     /// Repaint the running timers.
     Redraw,
     Close,
@@ -184,6 +184,7 @@ struct Editor {
     model: String,
 }
 pub struct Scheduled {
+    pub(super) remote: remote_inbox::Inbox,
     profile: Option<PathBuf>,
     workspace: Option<PathBuf>,
     store: Option<Store>,
@@ -238,6 +239,7 @@ impl Scheduled {
             template_query: String::new(),
             inbox: vec![], inbox_unread: 0, inbox_total: 0, inbox_next: None, inbox_wanted: cron::INBOX_LIST_LIMIT, inbox_open: false,
             inbox_selected: None,
+            remote: Default::default(),
         }
     }
     pub fn reset(&mut self, profile: Option<PathBuf>, workspace: Option<PathBuf>) -> Task<Action> {

@@ -9,6 +9,16 @@ body { margin:auto; max-width:78rem; padding:1rem }
 header, main { display:flex; gap:1rem; justify-content:space-between }
 header { align-items:center; padding-bottom:1rem; border-bottom:1px solid var(--line) }
 nav { width:17rem; flex:none }
+#inbox { margin-block:1rem }
+#inbox summary { cursor:pointer; font-weight:bold; padding-block:.5rem }
+#new-routine { max-width:38rem; margin-bottom:1rem }
+#routine-fields { border:0; margin:0; padding:0; min-width:0 }
+#routine-fields label { display:block; margin-bottom:.75rem }
+#routine-fields input, #routine-fields textarea { display:block; width:100%; box-sizing:border-box; font:inherit; color:inherit; background:Canvas; border:1px solid GrayText; border-radius:.4rem; padding:.5rem }
+#routine-status { overflow-wrap:anywhere }
+#results { display:grid; gap:.4rem; max-height:30vh; overflow:auto; margin-bottom:.5rem }
+#results button { text-align:left }
+#result p { white-space:pre-wrap }
 section { flex:1; min-width:0; padding-inline:1rem }
 h1,h2 { font-size:1.18rem; margin:1rem 0 }
 button { color:inherit; background:Canvas; border:1px solid var(--line); border-radius:.5rem; padding:.55rem .85rem; font:inherit; cursor:pointer }
@@ -23,6 +33,28 @@ article p { white-space:pre-wrap; margin:.35rem 0 }
 @media(max-width:44rem){ main{display:block} nav{width:auto} section{padding:0} #chats{max-height:32vh;overflow:auto} }
 </style>
 <header><strong>Mercury</strong><form id="logout" method="post" action="auth/logout"><button>Sign out</button></form></header>
+<details id="inbox">
+<summary>Routines Inbox</summary>
+<details id="new-routine" hidden>
+<summary>New Inbox routine</summary>
+<form id="routine-form" data-scope="__INBOX_SCOPE__" autocomplete="off" method="post">
+<fieldset id="routine-fields">
+<label>Name<input id="routine-name" required maxlength="240" placeholder="Morning summary"></label>
+<label>Prompt<textarea id="routine-prompt" required rows="3" maxlength="65536"></textarea></label>
+<label>Schedule (UTC)<input id="routine-schedule" required maxlength="512" value="in 5m" aria-describedby="schedule-help"></label>
+<p id="schedule-help">Use <code>in 5m</code> for one run or <code>0 9 * * *</code> for every day at 09:00 UTC. Recurring routines continue until paused in Desktop.</p>
+<p>Results go to this profile’s Inbox.</p>
+</fieldset>
+<button id="save-routine" type="submit">Create routine</button>
+<p id="routine-status" role="status"></p>
+</form>
+</details>
+<button id="refresh-inbox">Refresh Inbox</button>
+<p id="inbox-notice" role="status"></p>
+<div id="results"></div>
+<button id="older-results" hidden>Older results</button>
+<article id="result"></article>
+</details>
 <main>
 <nav aria-label="Conversation history">
 <h1>Conversations</h1>
@@ -67,6 +99,7 @@ function resetList() {
   display();
   offset = 0;
   known.clear();
+  clearInbox();
   el('more').hidden = el('earlier').hidden = true;
   el('chats').replaceChildren();
   el('messages').replaceChildren();
@@ -262,6 +295,7 @@ async function read(path, current, options = {}) {
   const response = await fetch(base + 'api/sessions' + path, {cache:'no-store', mode:'same-origin', ...options});
   if (current() && response.status === 401) {
     reset();
+    clearRoutine();
     el('notice').textContent = 'Access unavailable. Reload to sign in again.';
   }
   if (!response.ok) throw Object.assign(Error(), {status:response.status});
@@ -291,6 +325,7 @@ function addChat(chat, first = false) {
 }
 async function list() {
   const generation = revision;
+  if (offset === 0 && el('inbox').open) refreshInbox();
   el('more').disabled = true;
   el('notice').textContent = 'Loading conversations…';
   try {
@@ -359,6 +394,219 @@ async function historyPage() {
     if (selected === owner) el('earlier').removeAttribute('aria-disabled');
   }
 }
+const routineForm = el('routine-form');
+const routineScope = routineForm.dataset.scope;
+el('new-routine').hidden = !routineScope;
+let pendingRoutine;
+function routineKey() {
+  // Match the scheduler's UUIDv7 draft keys. Keep the same key across retries.
+  const ms = Date.now().toString(16).padStart(12, '0');
+  return ms.slice(0, 8) + '-' + ms.slice(8) + '-7' + crypto.randomUUID().slice(15);
+}
+function clearRoutine() {
+  pendingRoutine = null;
+  routineForm.reset();
+  el('routine-fields').disabled = false;
+  el('save-routine').disabled = false;
+  el('save-routine').textContent = 'Create routine';
+  el('routine-status').textContent = '';
+}
+window.addEventListener('pagehide', clearRoutine);
+routineForm.onsubmit = async event => {
+  event.preventDefault();
+  const save = el('save-routine'), status = el('routine-status');
+  if (save.disabled || el('new-routine').hidden) return;
+  if (!pendingRoutine) {
+    const name = el('routine-name').value.trim();
+    const prompt = el('routine-prompt').value.trim();
+    const schedule = el('routine-schedule').value.trim();
+    if (!name || !prompt || !schedule) {
+      status.textContent = 'Enter a name, prompt and schedule.';
+      return;
+    }
+    pendingRoutine = {scope:routineScope, request_id:routineKey(), name, prompt, schedule};
+  }
+  const draft = pendingRoutine;
+  save.disabled = el('routine-fields').disabled = true;
+  status.textContent = 'Creating routine…';
+  try {
+    const response = await fetch(base + 'api/webapp/inbox/routines', {
+      method:'POST', mode:'same-origin', cache:'no-store', redirect:'error',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(draft),
+      signal:AbortSignal.timeout(15000)
+    });
+    if (pendingRoutine !== draft) return;
+    if (response.status === 401 || response.status === 403) {
+      clearRoutine();
+      save.disabled = el('routine-fields').disabled = true;
+      status.textContent = 'Access changed. Reload and sign in as the profile owner.';
+      return;
+    }
+    if (response.status === 400 || response.status === 413) {
+      pendingRoutine = null;
+      save.disabled = el('routine-fields').disabled = false;
+      save.textContent = 'Create routine';
+      status.textContent = 'Check the schedule, name and prompt. Use up to 240 bytes for the name and 64 KiB for the prompt.';
+      return;
+    }
+    if (response.status === 409) {
+      status.textContent = 'This request expired or conflicted. Check Routines in Desktop before starting again.';
+      return;
+    }
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    if (pendingRoutine !== draft) return;
+    if (!data.job_id || data.deliver !== 'inbox') throw Error();
+    clearRoutine();
+    status.textContent = draft.name + ' · Saved for Inbox delivery. Routine ID ' + data.job_id + '. Refresh Inbox after the scheduled run.';
+  } catch {
+    if (pendingRoutine !== draft) return;
+    status.textContent = 'No confirmation. Retry the same request to check for a saved routine.';
+    save.textContent = 'Retry creation';
+    save.disabled = false;
+  }
+};
+let inboxRevision = 0, activeResult, visible = 50;
+function clearInbox() {
+  ++inboxRevision;
+  activeResult = null;
+  visible = 50;
+  el('results').replaceChildren();
+  el('result').replaceChildren();
+  el('older-results').hidden = true;
+  el('inbox-notice').textContent = '';
+}
+async function inboxRequest(method, params, version) {
+  const response = await fetch(base + 'api/auth/ws-ticket', {
+    method:'POST', mode:'same-origin', cache:'no-store', signal:AbortSignal.timeout(12000)
+  });
+  if (version !== inboxRevision) throw Error();
+  if (response.status === 401) {
+    reset();
+    clearRoutine();
+    el('notice').textContent = 'Access unavailable. Reload to sign in again.';
+  }
+  if (!response.ok) throw Error();
+  const {ticket} = await response.json();
+  if (!ticket || version !== inboxRevision) throw Error();
+  const url = new URL(base + 'api/ws?native_dial=1', location.origin);
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(url, ['hermes-gateway-v1','hermes-gateway-ticket.' + ticket]);
+    const timer = setTimeout(() => socket.close(), 12000);
+    socket.onclose = () => { clearTimeout(timer); reject(Error()); };
+    socket.onmessage = event => {
+      try {
+        if (version !== inboxRevision) return socket.close();
+        const frame = JSON.parse(event.data);
+        if (frame.id === 1) {
+          if (frame.error) reject(Error(frame.error.message));
+          else resolve(frame.result);
+          socket.close();
+        } else if (frame.params?.type === 'gateway.ready') {
+          socket.send(JSON.stringify({jsonrpc:'2.0', id:1, method, params}));
+        }
+      } catch { socket.close(); }
+    };
+  });
+}
+async function inboxRead(method, params, version) {
+  try {
+    return await inboxRequest(method, params, version);
+  } catch (error) {
+    // Only repeat observations and the idempotent mark-read on a lost transport.
+    if (version !== inboxRevision || error.message) throw error;
+    return inboxRequest(method, params, version);
+  }
+}
+function action(label, click) {
+  const button = document.createElement('button');
+  button.textContent = label;
+  button.onclick = click;
+  return button;
+}
+function showResult(item) {
+  const panel = el('result');
+  panel.replaceChildren();
+  if (!item) return;
+  const title = document.createElement('h2');
+  title.textContent = item.job_name;
+  title.tabIndex = -1;
+  const body = document.createElement('p');
+  body.textContent = item.output;
+  const run = document.createElement('p');
+  run.setAttribute('role', 'status');
+  panel.append(title, body, action('Show run', async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const version = inboxRevision;
+    run.textContent = 'Loading run…';
+    try {
+      const params = item.session_id ? {session_id:item.session_id, admission_id:item.run_id} : {job_id:item.job_id, run_id:item.run_id};
+      const data = await inboxRead('cron.status', params, version);
+      if (version !== inboxRevision) return;
+      const match = [data.run, ...(data.runs || [])].find(r => r?.run_id === item.run_id && r.job_id === item.job_id);
+      if (!match) throw Error();
+      run.textContent = [match.run_id, match.status, match.finished_at, match.error].filter(Boolean).join(' · ');
+    } catch {
+      if (version === inboxRevision) run.textContent = item.run_id + ' · Run unavailable. Try Show run again.';
+    } finally {
+      button.disabled = false;
+    }
+  }));
+  for (const [id, label] of [[item.session_id,'Result conversation'], [item.routine_session_id,'Source conversation']]) {
+    if (!id) continue;
+    panel.append(' ', action(label, () => {
+      addChat({id, title:item.job_name + ' · ' + label}, true).click();
+      el('inbox').open = false;
+    }));
+  }
+  panel.append(run);
+}
+async function refreshInbox(mark, more = false) {
+  const version = ++inboxRevision;
+  const notice = el('inbox-notice');
+  notice.textContent = 'Loading Inbox…';
+  const wanted = more ? visible + 50 : visible;
+  try {
+    if (mark) {
+      const result = await inboxRead('inbox.read', {id:mark, read:true}, version);
+      if (version !== inboxRevision) return;
+      if (result.id !== mark || result.unread !== false) throw Error();
+      activeResult = mark;
+    }
+    const items = new Map();
+    let offset = 0, page, total;
+    do {
+      page = await inboxRead('inbox.list', {limit:50, offset}, version);
+      if (version !== inboxRevision) return;
+      if (page.offset !== offset || (page.next_offset != null && !(page.next_offset > offset))) throw Error();
+      total ??= page.total_count;
+      for (const item of page.items) items.set(item.id, item);
+      offset = page.next_offset;
+    } while (offset != null && (offset < wanted ||
+      (activeResult && !items.has(activeResult) && offset < total)));
+    visible = Math.max(wanted, items.size);
+    const rows = document.createDocumentFragment();
+    for (const item of items.values()) {
+      const label = (item.unread ? 'Unread · ' : '') + item.job_name + ' · ' + item.preview;
+      const button = action(label, () => refreshInbox(item.id));
+      if (item.id === activeResult) button.setAttribute('aria-current', 'true');
+      rows.append(button);
+    }
+    el('results').replaceChildren(rows);
+    el('older-results').hidden = offset == null;
+    notice.textContent = items.size ? page.unread_count + ' unread' : 'No results yet.';
+    showResult(items.get(activeResult));
+    if (mark) el('result').querySelector('h2')?.focus();
+  } catch {
+    if (version === inboxRevision) notice.textContent = 'Inbox unavailable. Try Refresh Inbox.';
+  }
+}
+el('inbox').ontoggle = () => { if (el('inbox').open) refreshInbox(); };
+el('refresh-inbox').onclick = () => refreshInbox();
+el('older-results').onclick = () => refreshInbox(null, true);
+
 el('more').onclick = list;
 el('refresh').onclick = () => { resetList(); loadIdentity(); list(); };
 el('earlier').onclick = historyPage;

@@ -53,7 +53,7 @@ pub(super) enum Action {
     Approval(&'static str),
     SetMemoryProviderId(String),
     MemoryProvidersLoaded(PathBuf, uuid::Uuid, Result<serde_json::Value, String>),
-    MemoryProviderSet(PathBuf, Option<uuid::Uuid>, Result<serde_json::Value, String>),
+    MemoryProviderSet(PathBuf, uuid::Uuid, Result<serde_json::Value, String>),
     #[cfg(feature = "reliquary")]
     SwitchboardEndpoint(ModelSlot, String),
     #[cfg(feature = "reliquary")]
@@ -92,6 +92,7 @@ pub(super) struct State {
     pub archive:Vec<SessionSummary>,
     pub feedback:Option<Result<String,String>>,
     inventory_request: Option<uuid::Uuid>,
+    pub(super) memory_save: Option<ProviderSave>,
     memory_inventory: Option<serde_json::Value>,
     delete:Option<String>,
     awake:Option<Child>,
@@ -116,7 +117,7 @@ pub(super) fn load_memory_providers(app:&mut Mercury)->Task<Message>{
     };
     let request = uuid::Uuid::new_v4();
     app.profile_settings.inventory_request = Some(request);
-    if super::profiles::owner_active(app) {
+    if super::profiles::using_owner_library(app) {
         let config=app.config.clone(); let request_root=root.clone();
         return Task::perform(super::local_gateway::catalog_request(request_root,config,"memory.providers",serde_json::json!({})),
             move |result| Message::ProfileSetting(Action::MemoryProvidersLoaded(root.clone(), request, result)));
@@ -127,6 +128,8 @@ pub(super) fn load_memory_providers(app:&mut Mercury)->Task<Message>{
         move |result| Message::ProfileSetting(Action::MemoryProvidersLoaded(root.clone(), request, result)),
     )
 }
+pub(super) type ProviderSave = (uuid::Uuid, Option<uuid::Uuid>);
+
 impl Drop for State{fn drop(&mut self){self.release_awake();}}
 impl State {
     fn receive_inventory(&mut self, result: Result<serde_json::Value, String>, saved: bool) {
@@ -147,6 +150,14 @@ impl State {
                 self.feedback = Some(Err(error));
             }
         }
+    }
+
+    fn memory_selector(&self, choices: Vec<MemoryChoice>, selected: Option<MemoryChoice>) -> Element<'static, Message> {
+        if self.memory_save.is_some() {
+            return text(tr("Saving…")).size(13).width(165).into();
+        }
+        pick_list(choices, selected, |choice| Message::ProfileSetting(Action::SetMemoryProviderId(choice.id)))
+            .width(165).text_size(13).padding([7, 10]).into()
     }
 
     fn memory_choices(&self, stock: bool) -> (Vec<MemoryChoice>, Option<MemoryChoice>) {
@@ -280,26 +291,37 @@ pub(super) fn update(app:&mut Mercury,action:Action)->Task<Message>{
     }
 }
 fn set_memory_provider(app:&mut Mercury,id:String)->Task<Message>{
-    let before = app.profile_settings.inventory_request;
+    if app.profile_settings.memory_save.is_some() {
+        // Ignore a second event from a picker that is now disabled.
+        return Task::none();
+    }
     let Some(root) = app.library.as_ref().map(|library| library.root().to_owned()) else {
         return Task::none();
     };
-    if super::profiles::owner_active(app) {
+    let request = uuid::Uuid::new_v4();
+    app.profile_settings.memory_save = Some((request, app.profile_settings.inventory_request));
+    if super::profiles::using_owner_library(app) {
         let config=app.config.clone(); let request_root=root.clone();
         return Task::perform(super::local_gateway::catalog_request(request_root,config,"memory.provider.set",serde_json::json!({"provider":id})),
-            move |result| Message::ProfileSetting(Action::MemoryProviderSet(root.clone(), before, result)));
+            move |result| Message::ProfileSetting(Action::MemoryProviderSet(root.clone(), request, result)));
     }
-    let Ok(conn)=app.chat_connection() else {app.profile_settings.feedback=Some(Err(tr("The profile gateway is unavailable.").into()));return Task::none()};
+    let Ok(conn)=app.chat_connection() else {
+        app.profile_settings.memory_save = None;
+        app.profile_settings.feedback = Some(Err(tr("The profile gateway is unavailable.").into()));
+        return Task::none();
+    };
     Task::perform(
         async move { conn.request("memory.provider.set", serde_json::json!({"provider":id})).await },
-        move |result| Message::ProfileSetting(Action::MemoryProviderSet(root.clone(), before, result)),
+        move |result| Message::ProfileSetting(Action::MemoryProviderSet(root.clone(), request, result)),
     )
 }
 fn finish_memory_save(
     app: &mut Mercury,
-    before: Option<uuid::Uuid>,
+    request: uuid::Uuid,
     result: Result<serde_json::Value, String>,
 ) -> Task<Message> {
+    let Some((_, before)) = app.profile_settings.memory_save.take_if(|(active, _)| *active == request)
+        else { return Task::none() };
     // Only a successful write supersedes earlier reads. Recheck a racing reopen after the write.
     let refresh = result.is_ok() && before != app.profile_settings.inventory_request;
     if result.is_ok() {
@@ -336,8 +358,8 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
         {
             state.receive_inventory(result, false);
         }
-        Action::MemoryProviderSet(root, before, result) if root == lib.root() => {
-            return finish_memory_save(app, before, result);
+        Action::MemoryProviderSet(root, request, result) if root == lib.root() => {
+            return finish_memory_save(app, request, result);
         }
         Action::MemoryProvidersLoaded(..) | Action::MemoryProviderSet(..) => {}
         Action::SetMemoryProviderId(_) => unreachable!(),
@@ -728,10 +750,7 @@ pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
             MemoryProvider::Plugin(_) if unavailable => tr("The selected memory provider is unavailable."),
             MemoryProvider::Plugin(_) => tr("Use the selected installed Python memory provider."),
         };
-        let selector = pick_list(options, selected,
-            |choice| Message::ProfileSetting(Action::SetMemoryProviderId(choice.id)))
-            .width(165).text_size(13).padding([7, 10]);
-        rows.push(super::settings::card_row(tr("Memory provider"), description, selector.into(), dark));
+        rows.push(super::settings::card_row(tr("Memory provider"), description, state.memory_selector(options, selected), dark));
         if let Some(reason)=entry.and_then(|row| row["reason"].as_str()) {
             rows.push(super::settings::card_row(tr("Provider status"), reason, Space::new().into(), dark));
         }
@@ -901,6 +920,98 @@ mod memory_picker_tests {
         ]})
     }
 
+    fn complete(app: &mut Mercury, root: &Path, result: Result<serde_json::Value, String>) {
+        let request = app.profile_settings.memory_save.unwrap().0;
+        let _ = update(app, Action::MemoryProviderSet(root.to_owned(), request, result));
+    }
+
+    #[test]
+    fn provider_saves_follow_their_owner_when_switching_pages() {
+        use crate::profiles::{self, Action as Profile, Section};
+        use std::sync::Arc;
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let agent = library.registry().unwrap().create_profile("writer").unwrap();
+            app.screen = crate::Screen::Profiles;
+            let _ = app.update(Message::Profile(Profile::Select(profiles::current_name())));
+            app.chat.connection = None;
+            let _ = app.update(Message::Profile(Profile::Settings(Some(Section::Memory))));
+            assert!(app.profile_settings.inventory_request.is_some());
+            let chat = app.chat.connection().expect("the current agent uses the chat gateway");
+            let other = library.registry().unwrap().create_profile("reader").unwrap();
+            let pick = || Message::ProfileSetting(Action::SetMemoryProviderId("plugin:journal".into()));
+            let _ = app.update(pick());
+            let main = app.profile_settings.memory_save.unwrap().0;
+            let _ = app.update(Message::Profile(Profile::Select(agent.name.clone())));
+            let memory = || Message::Profile(Profile::Settings(Some(Section::Memory)));
+            let _ = app.update(memory());
+            assert!(profiles::owner_settings(&app).unwrap().inventory_request.is_some());
+            assert!(Arc::ptr_eq(&chat, &app.chat.connection().unwrap()), "listing another agent's providers must keep the chat connection");
+            let _ = app.update(pick());
+            assert!(Arc::ptr_eq(&chat, &app.chat.connection().unwrap()), "saving another agent's provider must keep the chat connection");
+            let first = profiles::owner_settings(&app).unwrap().memory_save.unwrap().0;
+            let _ = app.update(Message::ProfileSetting(Action::MemoryProviderSet(
+                library.root().to_owned(), main, Ok(inventory("available")))));
+            assert!(app.profile_settings.memory_save.is_none());
+            let _ = app.update(Message::Profile(Profile::Select(other.name.clone())));
+            let _ = app.update(memory());
+            assert!(profiles::owner_settings(&app).unwrap().memory_save.is_none());
+            // A late reply for an older request must leave the hidden writer's save pending.
+            let _ = app.update(Message::ProfileSetting(Action::MemoryProviderSet(
+                agent.path.clone(), main, Ok(inventory("available")))));
+            let _ = app.update(pick());
+            let reader = profiles::owner_settings(&app).unwrap().memory_save.unwrap().0;
+            let _ = app.update(Message::Profile(Profile::Select(agent.name)));
+            let _ = app.update(memory());
+            // The matching reply clears the hidden reader's save without settling the writer's.
+            let _ = app.update(Message::ProfileSetting(Action::MemoryProviderSet(
+                other.path, reader, Ok(inventory("available")))));
+            assert_eq!(profiles::owner_settings(&app).unwrap().memory_save.unwrap().0, first);
+            let _ = app.update(Message::Profile(Profile::Settings(None)));
+            let _ = app.update(Message::ProfileSetting(Action::MemoryProviderSet(
+                agent.path.clone(), first, Ok(inventory("available")))));
+            let _ = app.update(memory());
+            assert!(profiles::owner_settings(&app).unwrap().memory_save.is_none());
+            let _ = app.update(Message::ProfileSetting(Action::SetMemoryProviderId("notes".into())));
+            let next = profiles::owner_settings(&app).unwrap().memory_save.unwrap().0;
+            assert_ne!(next, first);
+            let _ = app.update(Message::ProfileSetting(Action::MemoryProviderSet(
+                agent.path, next, Ok(json!({"selected":"notes"})))));
+            assert!(profiles::owner_settings(&app).unwrap().memory_save.is_none());
+            assert_eq!(profiles::owner_settings(&app).unwrap().saved.memory_provider, MemoryProvider::Notes);
+            assert_eq!(app.profile_settings.saved.memory_provider.as_id(), "plugin:journal");
+            let _ = app.update(Message::Profile(Profile::Select(other.name)));
+            let _ = app.update(memory());
+            assert!(profiles::owner_settings(&app).unwrap().memory_save.is_none());
+        });
+    }
+
+    #[test]
+    fn pending_save_disables_the_picker_and_ignores_late_replies() {
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let _ = update(&mut app, Action::SetMemoryProviderId("plugin:journal".into()));
+            let first = app.profile_settings.memory_save.unwrap().0;
+            let _ = update(&mut app, Action::SetMemoryProviderId("notes".into()));
+            assert_eq!(app.profile_settings.memory_save.unwrap().0, first);
+            let (options, selected) = app.profile_settings.memory_choices(false);
+            let labels = element_texts(app.profile_settings.memory_selector(options, selected));
+            assert!(labels.iter().any(|label| label == tr("Saving…")));
+            complete(&mut app, &root, Ok(inventory("available")));
+            assert!(app.profile_settings.memory_save.is_none());
+            let _ = update(&mut app, Action::SetMemoryProviderId("notes".into()));
+            assert_ne!(app.profile_settings.memory_save.unwrap().0, first);
+            let mut notes = inventory("available");
+            notes["selected"] = json!("notes");
+            complete(&mut app, &root, Ok(notes));
+            let _ = update(&mut app, Action::MemoryProviderSet(root, first, Err("late".into())));
+            assert_eq!(app.profile_settings.saved.memory_provider, MemoryProvider::Notes);
+            assert_eq!(app.profile_settings.feedback, Some(Ok(tr("Memory provider saved.").into())));
+        });
+    }
+
     fn reopen(app: &mut Mercury, root: &Path, status: &str) {
         let request = uuid::Uuid::new_v4();
         app.profile_settings.inventory_request = Some(request);
@@ -915,7 +1026,7 @@ mod memory_picker_tests {
             let earlier = uuid::Uuid::new_v4();
             app.profile_settings.inventory_request = Some(earlier);
             let _ = update(&mut app, Action::SetMemoryProviderId("plugin:journal".into()));
-            let _ = update(&mut app, Action::MemoryProviderSet(root.clone(), Some(earlier), Ok(inventory("available"))));
+            complete(&mut app, &root, Ok(inventory("available")));
             assert!(app.profile_settings.inventory_request.is_none());
             let _ = update(&mut app, Action::MemoryProvidersLoaded(root.clone(), earlier, Ok(json!({"selected":"notes"}))));
             assert_eq!(app.profile_settings.saved.memory_provider.as_id(), "plugin:journal");
@@ -948,7 +1059,7 @@ mod memory_picker_tests {
                 if read_first {
                     let _ = update(&mut app, old.clone());
                 }
-                let _ = update(&mut app, Action::MemoryProviderSet(root.clone(), None, Ok(inventory("available"))));
+                complete(&mut app, &root, Ok(inventory("available")));
                 let refresh = app.profile_settings.inventory_request.unwrap();
                 assert_ne!(refresh, request);
                 let _ = update(&mut app, Action::MemoryProvidersLoaded(root, refresh, Ok(inventory("unavailable"))));
@@ -968,7 +1079,7 @@ mod memory_picker_tests {
             let _ = load_memory_providers(&mut app);
             let read = app.profile_settings.inventory_request.unwrap();
             let _ = update(&mut app, Action::SetMemoryProviderId("plugin:journal".into()));
-            let _ = update(&mut app, Action::MemoryProviderSet(root.clone(), Some(read), Err("disabled".into())));
+            complete(&mut app, &root, Err("disabled".into()));
             let _ = update(&mut app, Action::MemoryProvidersLoaded(root, read, Ok(inventory("unavailable"))));
             assert_eq!(app.profile_settings.memory_choices(false).1.unwrap().label, "Journal (unavailable)");
         });
@@ -1009,12 +1120,13 @@ mod memory_picker_tests {
                 let _ = update(&mut app, Action::MemoryProvidersLoaded(path, id, Ok(inventory("available"))));
                 assert_eq!(app.profile_settings.inventory_request, Some(current));
             }
-            let _ = update(&mut app, Action::MemoryProviderSet(root.join("other"), Some(current), Ok(inventory("available"))));
+            let _ = update(&mut app, Action::SetMemoryProviderId("plugin:journal".into()));
+            complete(&mut app, &root.join("other"), Ok(inventory("available")));
             assert_eq!(app.profile_settings.inventory_request, Some(current));
             let _ = update(&mut app, Action::MemoryProvidersLoaded(root.clone(), current, Err("offline".into())));
             assert!(app.profile_settings.inventory_request.is_none());
             assert_eq!(app.profile_settings.feedback, Some(Err("offline".into())));
-            let _ = update(&mut app, Action::MemoryProviderSet(root, None, Ok(inventory("available"))));
+            complete(&mut app, &root, Ok(inventory("available")));
             assert_eq!(app.profile_settings.feedback, Some(Ok(tr("Memory provider saved.").into())));
             assert_eq!(app.profile_settings.memory_choices(false).0.len(), 2);
         });

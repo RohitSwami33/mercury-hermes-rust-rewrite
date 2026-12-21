@@ -727,6 +727,7 @@ pub(super) struct PublicJobDraft {
 
 pub(super) enum JobOperation {
     Create(PublicJobDraft),
+    CreateInbox { key: String, name: String, prompt: String, schedule: String },
     Pause(String),
     Resume(String),
     Remove(String),
@@ -752,6 +753,17 @@ fn apply_public_job(shared: &Shared, operation: JobOperation) -> RpcResult {
                 .create(new, now)
                 .map_err(|error| RpcError::invalid(error.to_string()))?;
             return Ok(public_job_row(&job));
+        }
+        JobOperation::CreateInbox { key, name, prompt, schedule } => {
+            let id = store.create_inbox_routine(&key, name, prompt, schedule, now)
+                .map_err(|error| {
+                    if error.is::<cron::DraftConflict>() || error.is::<cron::DraftExpired>() {
+                        refused(error)
+                    } else {
+                        RpcError::invalid("Could not save the Inbox routine. Check the schedule, prompt and request ID.")
+                    }
+                })?;
+            return Ok(json!({"job_id":id,"deliver":"inbox"}));
         }
         JobOperation::Pause(id) => {
             find(store, &id)?;
@@ -1104,6 +1116,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_inbox_routine_runs_once_and_keeps_both_chats_across_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, server) = isolated_gateway(dir.path()).await;
+        let shared = &gateway.shared;
+        let store = &shared.scheduler;
+        let now = chrono::Utc::now();
+        let ms = now.timestamp_millis();
+        let create = || JobOperation::CreateInbox {
+            key: format!("{:08x}-{:04x}-7000-8000-000000000001", ms >> 16, ms & 0xffff),
+            name: "Report".into(), prompt: "scheduled".into(), schedule: "in 1m".into(),
+        };
+        let saved = change_job(shared.clone(), create()).await.unwrap();
+        let mut due = store.claim_due(now + chrono::Duration::minutes(2)).unwrap();
+        assert_eq!(due.len(), 1);
+        let claim = due.pop().unwrap();
+        assert_eq!(saved["job_id"], claim.job.id);
+        let id = claim.run.id.clone();
+        run(shared.clone(), store.clone(), claim).await.unwrap();
+        assert_eq!(change_job(shared.clone(), create()).await.unwrap(), saved);
+        assert!(store.claim_due(now + chrono::Duration::minutes(5)).unwrap().is_empty());
+        let (items, unread) = store.inbox_items(50).unwrap();
+        assert_eq!((items.len(), unread), (1, 1));
+        let item = &items[0];
+        assert_eq!(item.run_id, id);
+        assert_eq!(item.output, "done");
+        assert_ne!(item.session_id, item.routine_session_id);
+        for chat in [&item.session_id, &item.routine_session_id] {
+            assert!(shared.library.session(chat.as_ref().unwrap()).is_ok());
+        }
+        store.set_inbox_read(&item.id, true, chrono::Utc::now()).unwrap().unwrap();
+        let reopened = Store::open_view(dir.path()).unwrap();
+        let (items, unread) = reopened.inbox_items(50).unwrap();
+        assert_eq!((reopened.jobs().unwrap().len(), items.len(), unread), (1, 1, 0));
+        assert_eq!(items[0].run_id, id);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn a_scheduled_run_keeps_its_own_folder_and_leaves_the_users_new_chat_alone() {
         let dir = tempfile::tempdir().unwrap();
         let (project, job_folder) = (dir.path().join("project-a"), dir.path().join("job-b"));
@@ -1150,7 +1200,10 @@ mod tests {
         let mut stream = TurnStream {
             first_tool_feedback: None, unattended: false, silence_eligible: true,
             hold: ReplyHold::for_turn(true), approval_context: None, id: "turn".into(),
-            actor: EffectActor::operator(None), workspace: None,
+            identity: EffectIdentity {
+                profile: gateway.shared.profile_id.clone(), session: id.clone(), workspace: None,
+                actor: EffectActor::operator(None), execution_generation: 0, route_generation: Some(1),
+            },
             segment: 0, offset: 0, sealed: Default::default(), tools: Default::default(), results: Default::default(),
         };
         assert_eq!(stream.hold.chunk("A streamed reply."), None, "the reply is held first");
@@ -1260,8 +1313,9 @@ mod tests {
                 assert_eq!(hold.boundary(), None);
                 let stream = TurnStream {
                     first_tool_feedback: None, unattended: false, silence_eligible: true,
-                    hold, approval_context: None, id: "turn".into(), actor: EffectActor::operator(None),
-                    workspace: None, segment: 0, offset: 0, sealed: Default::default(),
+                    hold, approval_context: None, id: "turn".into(),
+                    identity: receipt.effect_identity(&gateway.shared.profile_id, &chat),
+                    segment: 0, offset: 0, sealed: Default::default(),
                     tools: Default::default(), results: Default::default(),
                 };
                 let turn = view.history.turns.last().unwrap().clone();

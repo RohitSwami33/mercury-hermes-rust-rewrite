@@ -446,16 +446,26 @@ impl Shared {
         startup_read || stock_read || discovery
     }
 
-    fn check_profile_control(method: &str, params: &Value, peer: &Peer) -> Result<(), RpcError> {
+    fn check_profile_control(&self, method: &str, params: &Value, peer: &Peer) -> Result<(), RpcError> {
+        // Clients on any connection read -32601 as a missing method, so the name is checked before access.
+        if !METHODS.contains(&method) || (method == "pdf.attach" && self.document_plugin.is_none()) {
+            return Err(RpcError::new(-32601, "method_not_found", format!("Method not implemented by the Rust gateway: {method}")));
+        }
         if !peer.canonical && !Self::legacy_profile_read(method, params, peer) {
             return Err(RpcError::unsupported("A native session is required"));
         }
         // Writes need the private local client, like `cron.manage` changes. Upstream
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
+        let host_pdf_path = method == "pdf.attach"
+            && teams::actions::trimmed_action(params, "path").is_some_and(|path| !path.is_empty())
+            && ["content_base64", "data"].into_iter().all(|field| {
+                teams::actions::trimmed_action(params, field).is_none_or(str::is_empty)
+            });
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
             || mutates_plugins(method, params)
             || LOCAL_WRITES.contains(&method)
+            || host_pdf_path
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
                 && params.get("request_id").is_none_or(|value| value.is_null()));
@@ -466,12 +476,7 @@ impl Shared {
     }
 
     pub(crate) async fn profile_method(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
-        let unknown = || RpcError::new(-32601, "method_not_found", format!("Method not implemented by the Rust gateway: {method}"));
-        // Clients on any connection read -32601 as a missing method, so the name is checked before access.
-        if !METHODS.contains(&method) {
-            return Err(unknown());
-        }
-        Self::check_profile_control(method, params, peer)?;
+        self.check_profile_control(method, params, peer)?;
         let library = self.library.clone();
         match method {
             "session.search" => {
@@ -1638,8 +1643,23 @@ impl Shared {
                 let deliveries = blocking(move || Ok(bot_list_sender_deliveries(&snapshot, &listed_sender))).await?;
                 Ok(json!({"sender":sender,"deliveries":deliveries}))
             }
-            _ => Err(unknown()),
+            _ => self.unmatched_profile_method(method, params, peer).await,
         }
+    }
+
+    /// Known profile methods without an explicit match arm. `pdf.attach` is
+    /// routed here so its optional document plugin does not grow the
+    /// ratcheted dispatch match; without the plugin it answers the same
+    /// missing-method error as the unknown fallback.
+    async fn unmatched_profile_method(&self, method: &str, params: &Value, peer: &Peer) -> RpcResult {
+        if method == "pdf.attach" {
+            return self.native_pdf_attach(params, peer).await;
+        }
+        Err(RpcError::new(
+            -32601,
+            "method_not_found",
+            format!("Method not implemented by the Rust gateway: {method}"),
+        ))
     }
 
     pub(super) async fn refresh_session_context(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {

@@ -183,6 +183,11 @@ impl Attachment {
     }
 
     pub fn capture_bytes(session: &Path, name: String, data: &[u8]) -> Result<Self> {
+        Ok(Self::capture_bytes_with_status(session, name, data)?.0)
+    }
+
+    /// The flag identifies a newly created blob. A batch rollback must preserve prior files.
+    pub fn capture_bytes_with_status(session: &Path, name: String, data: &[u8]) -> Result<(Self, bool)> {
         let media_type = Self::validate_bytes(&name, data)?.to_owned();
         Self::store(session, name, media_type, data)
     }
@@ -209,32 +214,33 @@ impl Attachment {
             "image/png" => "png", "image/jpeg" => "jpg", "image/gif" => "gif", "image/webp" => "webp",
             _ => bail!("Unsupported tool media type"),
         };
-        Self::store(session, format!("tool-result.{extension}"), mime.into(), data)
+        Ok(Self::store(session, format!("tool-result.{extension}"), mime.into(), data)?.0)
     }
 
-    fn store(session: &Path, name: String, media_type: String, data: &[u8]) -> Result<Self> {
+    fn store(session: &Path, name: String, media_type: String, data: &[u8]) -> Result<(Self, bool)> {
         let key = hash(data);
         let dir = blob_dir(session)?;
         let mut file = NamedTempFile::new_in(&dir)?;
         file.write_all(data)?;
         file.as_file().sync_all()?;
         let path = dir.join(&key);
-        match file.persist_noclobber(&path) {
-            Ok(_) => {}
+        let created = match file.persist_noclobber(&path) {
+            Ok(_) => true,
             // The same content is already saved, unless that copy has changed on disk: then the
             // fresh copy replaces it, so attaching the original file again repairs it.
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 if !intact(&path, &key) { e.file.persist(&path).map_err(|e| e.error)?; }
+                false
             }
             Err(e) => return Err(e.error.into()),
-        }
-        Ok(Self {
+        };
+        Ok((Self {
             name,
             digest: key,
             seconds: clip_seconds(&media_type, data),
             media_type,
             bytes: data.len(),
-        })
+        }, created))
     }
 
     pub fn data(&self, session: &Path) -> Result<Vec<u8>> {
@@ -483,10 +489,14 @@ mod tests {
     #[test]
     fn attaching_the_original_again_repairs_a_changed_snapshot() {
         let dir = tempfile::tempdir().unwrap();
-        let attach = || Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"notes").unwrap();
-        let path = attach().snapshot_path(dir.path()).unwrap();
-        fs::write(&path, b"other").unwrap();
-        assert_eq!(attach().data(dir.path()).unwrap(), b"notes", "the fresh copy replaced the changed one");
+        let attach = || Attachment::capture_bytes_with_status(dir.path(), "notes.txt".into(), b"notes").unwrap();
+        let (first, created) = attach();
+        assert!(created);
+        assert!(!attach().1, "an existing snapshot must survive a batch rollback");
+        fs::write(first.snapshot_path(dir.path()).unwrap(), b"other").unwrap();
+        let (repaired, created) = attach();
+        assert!(!created, "repairing an existing snapshot does not make it disposable");
+        assert_eq!(repaired.data(dir.path()).unwrap(), b"notes", "the fresh copy replaced the changed one");
     }
 
     #[test]
