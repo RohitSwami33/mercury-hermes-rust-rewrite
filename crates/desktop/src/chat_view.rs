@@ -3,6 +3,8 @@ use super::*;
 use serde_json::{Value, json};
 
 pub(super) mod approval_mode;
+pub(crate) mod submission;
+pub(crate) use submission::*;
 pub(super) mod listing;
 pub(super) mod machines;
 #[cfg(test)]
@@ -193,73 +195,6 @@ fn queue_flag(running: bool, interrupt: Option<&str>) -> bool {
     running && interrupt.is_none()
 }
 
-/// What a composer send does with a running reply: wait behind it, or replace the one it names.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Delivery {
-    Queue,
-    Interrupt,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Origin {
-    Composer,
-    QuickEntry,
-    Transcript,
-}
-
-struct PendingSubmission {
-    id: String,
-    params: Value,
-    origin: Origin,
-}
-
-impl PendingSubmission {
-    /// A retry is the same submission while the words and files are the same. The interrupt
-    /// target is not part of the input: after a lost acknowledgement that turn may be gone.
-    fn same_submission(&self, params: &Value, origin: Origin) -> bool {
-        self.origin == origin && retry_shape(&self.params) == retry_shape(params)
-    }
-
-    /// The send names the turn it replaces, so its acknowledgement may be lost while that
-    /// turn keeps running: the retry has to keep this submission identity.
-    fn interrupts(&self) -> bool {
-        self.params.get("interrupt_admission_id").is_some()
-    }
-}
-
-/// The turn an interrupting retry names: the pending submission's own target when the words and
-/// files are the same, because the turn that replaced it must never be stopped by a replay.
-/// An interrupt that finished before its acknowledgement arrived leaves an idle composer holding an
-/// uncertain replacement. Retrying that same draft goes out as the interrupt it was, with the
-/// target it named, so the gateway replays the stored receipt or admits it as that replacement.
-fn retry_interrupt(
-    pending: Option<&PendingSubmission>,
-    params: &Value,
-    origin: Origin,
-    running: bool,
-) -> Option<String> {
-    if running {
-        return None;
-    }
-    let pending = pending.filter(|pending| pending.interrupts() && pending.same_submission(params, origin))?;
-    pending.params["interrupt_admission_id"].as_str().map(str::to_owned)
-}
-
-fn kept_target(pending: Option<&PendingSubmission>, params: &Value, origin: Origin, target: &str) -> String {
-    pending
-        .filter(|pending| pending.same_submission(params, origin))
-        .and_then(|pending| pending.params["interrupt_admission_id"].as_str())
-        .map_or_else(|| target.to_owned(), str::to_owned)
-}
-
-/// The payload a retry names, without the interrupt target it happened to carry.
-fn retry_shape(params: &Value) -> Value {
-    let mut shape = params.clone();
-    if let Some(object) = shape.as_object_mut() {
-        object.remove("interrupt_admission_id");
-    }
-    shape
-}
 
 impl Mercury {
     /// A Quick Entry retry sends its capture under the submission it was first sent with, even
