@@ -2,6 +2,8 @@
 
 [文件目錄](INDEX.md) · [English](first-chat.md) · [简体中文](first-chat.zh-CN.md)
 
+在歡迎畫面選擇「開始導覽」，練習提問或加入附件。導覽不會在聊天記錄新增訊息。選擇「略過導覽」後，可從命令面板開啟歡迎畫面，選擇「繼續導覽」。
+
 ## 安裝並選擇繁體中文
 
 前往[下載頁面](../README.md#downloads)選擇適用的安裝檔。Windows x64 請執行安裝程式。使用 Apple 晶片的 Mac 請開啟 DMG，將 Mercury 拖到「應用程式」。Linux x86_64 可使用 DEB 套件或壓縮檔。如果這部電腦無法連上下載頁面，可先用另一部電腦下載，再將安裝檔複製過來。Linux 使用者請先備妥[必要的系統套件](../README.md#about-the-downloads)。

@@ -5605,6 +5605,7 @@ dependencies = [
  "mercury-engine",
  "mercury-gateway",
  "mercury-library",
+ "mercury-onboarding-plugin",
  "mercury-reliquary-plugin",
  "mercury-telegram",
  "mercury-video-plugin",
@@ -5872,6 +5873,15 @@ dependencies = [
  "rustfft",
  "serde_json",
  "tokenizers",
+]
+
+[[package]]
+name = "mercury-onboarding-plugin"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
