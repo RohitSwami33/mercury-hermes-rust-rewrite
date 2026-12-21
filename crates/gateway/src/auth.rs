@@ -1008,6 +1008,31 @@ pub(super) async fn status(
     protected(status)
 }
 
+impl Auth {
+    // Access came from authorize(). With no header credential, only a live
+    // browser session can authenticate on the published remote authority.
+    fn inbox_owner_scope(&self, access: &Access, headers: &HeaderMap, profile: &str) -> Option<String> {
+        let published = self.published.as_ref()?;
+        if access.audience != Audience::Remote || credential_count(headers) != 0
+            || !published.matches_host(&request_host(headers).ok()?)
+            || access.member().is_some() || access.inactive()
+            || !self.is_oauth_owner(access.verified_identity()?.identity())
+        {
+            return None;
+        }
+        // Bind the form to its profile and owner without embedding a local path.
+        let scope = json!([profile, access.run_scope()]);
+        Some(blake3::hash(scope.to_string().as_bytes()).to_hex().to_string())
+    }
+
+    pub(super) fn permits_inbox_creation(
+        &self, access: &Access, headers: &HeaderMap, profile: &str, scope: &str,
+    ) -> bool {
+        self.published.as_ref().is_some_and(|p| one_header(headers, header::ORIGIN) == Some(p.origin.as_str()))
+            && self.inbox_owner_scope(access, headers, profile).as_deref() == Some(scope)
+    }
+}
+
 pub(super) async fn landing(
     State(shared): State<Arc<Shared>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1019,9 +1044,11 @@ pub(super) async fn landing(
         Err(response) => return response,
     };
     match auth.authorize(&shared.token, shared.address, &headers, peer) {
-        Ok(_) => {
+        Ok(access) => {
             let nonce = secret();
-            let html = include_str!("auth/workspace.html").replace("__NONCE__", &nonce);
+            let scope = auth.inbox_owner_scope(&access, &headers, &shared.profile_id).unwrap_or_default();
+            let html = include_str!("auth/workspace.html").replace("__NONCE__", &nonce)
+                .replace("__INBOX_SCOPE__", &scope);
             ([(header::CACHE_CONTROL, "no-store"),
                 (header::REFERRER_POLICY, "no-referrer"),
                 (header::CONTENT_SECURITY_POLICY, &format!("default-src 'none'; connect-src 'self'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"))],

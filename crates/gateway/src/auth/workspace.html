@@ -11,6 +11,11 @@ header { align-items:center; padding-bottom:1rem; border-bottom:1px solid var(--
 nav { width:17rem; flex:none }
 #inbox { margin-block:1rem }
 #inbox summary { cursor:pointer; font-weight:bold; padding-block:.5rem }
+#new-routine { max-width:38rem; margin-bottom:1rem }
+#routine-fields { border:0; margin:0; padding:0; min-width:0 }
+#routine-fields label { display:block; margin-bottom:.75rem }
+#routine-fields input, #routine-fields textarea { display:block; width:100%; box-sizing:border-box; font:inherit; color:inherit; background:Canvas; border:1px solid GrayText; border-radius:.4rem; padding:.5rem }
+#routine-status { overflow-wrap:anywhere }
 #results { display:grid; gap:.4rem; max-height:30vh; overflow:auto; margin-bottom:.5rem }
 #results button { text-align:left }
 #result p { white-space:pre-wrap }
@@ -28,6 +33,20 @@ article p { white-space:pre-wrap; margin:.35rem 0 }
 <header><strong>Mercury</strong><form id="logout" method="post" action="auth/logout"><button>Sign out</button></form></header>
 <details id="inbox">
 <summary>Routines Inbox</summary>
+<details id="new-routine" hidden>
+<summary>New Inbox routine</summary>
+<form id="routine-form" data-scope="__INBOX_SCOPE__" autocomplete="off" method="post">
+<fieldset id="routine-fields">
+<label>Name<input id="routine-name" required maxlength="240" placeholder="Morning summary"></label>
+<label>Prompt<textarea id="routine-prompt" required rows="3" maxlength="65536"></textarea></label>
+<label>Schedule (UTC)<input id="routine-schedule" required maxlength="512" value="in 5m" aria-describedby="schedule-help"></label>
+<p id="schedule-help">Use <code>in 5m</code> for one run or <code>0 9 * * *</code> for every day at 09:00 UTC. Recurring routines continue until paused in Desktop.</p>
+<p>Results go to this profile’s Inbox.</p>
+</fieldset>
+<button id="save-routine" type="submit">Create routine</button>
+<p id="routine-status" role="status"></p>
+</form>
+</details>
 <button id="refresh-inbox">Refresh Inbox</button>
 <p id="inbox-notice" role="status"></p>
 <div id="results"></div>
@@ -72,6 +91,7 @@ async function read(path, current) {
   const response = await fetch(base + 'api/sessions' + path, {cache:'no-store', mode:'same-origin'});
   if (current() && (response.status === 401 || response.status === 403)) {
     reset();
+    clearRoutine();
     el('notice').textContent = 'Access unavailable. Reload to sign in again.';
   }
   if (!response.ok) throw Error();
@@ -158,6 +178,78 @@ async function historyPage() {
     if (selected === owner) el('earlier').removeAttribute('aria-disabled');
   }
 }
+const routineForm = el('routine-form');
+const routineScope = routineForm.dataset.scope;
+el('new-routine').hidden = !routineScope;
+let pendingRoutine;
+function routineKey() {
+  // Match the scheduler's UUIDv7 draft keys. Keep the same key across retries.
+  const ms = Date.now().toString(16).padStart(12, '0');
+  return ms.slice(0, 8) + '-' + ms.slice(8) + '-7' + crypto.randomUUID().slice(15);
+}
+function clearRoutine() {
+  pendingRoutine = null;
+  routineForm.reset();
+  el('routine-fields').disabled = false;
+  el('save-routine').disabled = false;
+  el('save-routine').textContent = 'Create routine';
+  el('routine-status').textContent = '';
+}
+window.addEventListener('pagehide', clearRoutine);
+routineForm.onsubmit = async event => {
+  event.preventDefault();
+  const save = el('save-routine'), status = el('routine-status');
+  if (save.disabled || el('new-routine').hidden) return;
+  if (!pendingRoutine) {
+    const name = el('routine-name').value.trim();
+    const prompt = el('routine-prompt').value.trim();
+    const schedule = el('routine-schedule').value.trim();
+    if (!name || !prompt || !schedule) {
+      status.textContent = 'Enter a name, prompt and schedule.';
+      return;
+    }
+    pendingRoutine = {scope:routineScope, request_id:routineKey(), name, prompt, schedule};
+  }
+  const draft = pendingRoutine;
+  save.disabled = el('routine-fields').disabled = true;
+  status.textContent = 'Creating routine…';
+  try {
+    const response = await fetch(base + 'api/webapp/inbox/routines', {
+      method:'POST', mode:'same-origin', cache:'no-store', redirect:'error',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(draft),
+      signal:AbortSignal.timeout(15000)
+    });
+    if (pendingRoutine !== draft) return;
+    if (response.status === 401 || response.status === 403) {
+      clearRoutine();
+      save.disabled = el('routine-fields').disabled = true;
+      status.textContent = 'Access changed. Reload and sign in as the profile owner.';
+      return;
+    }
+    if (response.status === 400 || response.status === 413) {
+      pendingRoutine = null;
+      save.disabled = el('routine-fields').disabled = false;
+      save.textContent = 'Create routine';
+      status.textContent = 'Check the schedule, name and prompt. Use up to 240 bytes for the name and 64 KiB for the prompt.';
+      return;
+    }
+    if (response.status === 409) {
+      status.textContent = 'This request expired or conflicted. Check Routines in Desktop before starting again.';
+      return;
+    }
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    if (pendingRoutine !== draft) return;
+    if (!data.job_id || data.deliver !== 'inbox') throw Error();
+    clearRoutine();
+    status.textContent = draft.name + ' · Saved for Inbox delivery. Routine ID ' + data.job_id + '. Refresh Inbox after the scheduled run.';
+  } catch {
+    if (pendingRoutine !== draft) return;
+    status.textContent = 'No confirmation. Retry the same request to check for a saved routine.';
+    save.textContent = 'Retry creation';
+    save.disabled = false;
+  }
+};
 let inboxRevision = 0, activeResult, visible = 50;
 function clearInbox() {
   ++inboxRevision;
@@ -175,6 +267,7 @@ async function inboxRequest(method, params, version) {
   if (version !== inboxRevision) throw Error();
   if (response.status === 401) {
     reset();
+    clearRoutine();
     el('notice').textContent = 'Access unavailable. Reload to sign in again.';
   }
   if (!response.ok) throw Error();

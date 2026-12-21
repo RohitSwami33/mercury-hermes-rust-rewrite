@@ -198,6 +198,8 @@ A direct local profile owner can create a hidden Mobile chat with both `hidden` 
 
 After browser sign-in, the gateway lists the current profile’s active conversations. Select a title to read the latest 50 messages. **Earlier messages** loads the preceding page, **Refresh** reloads the list and **Sign out** ends the browser session. The page uses the existing session and history endpoints under the configured mount prefix. Sending new turns and managing routines still require another client.
 
+An enrolled profile owner can also [create a prompt routine for the Inbox](#profile-inbox-consumer-contract) in the browser. Use Desktop to change, pause or delete a routine.
+
 Set `webapp.public_url` in the selected profile's `config.yaml` (or set `MERCURY_DASHBOARD_PUBLIC_URL`) to the HTTPS address clients use, including a mount prefix if needed. Serve TLS directly with `--tls-cert`/`--tls-key`, or terminate it at a reverse proxy that preserves the public Host and strips the configured mount prefix. Requests from a browser must use the configured HTTPS origin. Forwarding headers do not establish an authority.
 
 Configure at least one remote credential.
@@ -254,7 +256,7 @@ These routes use the same mounted gateway, authentication, admission ledger and 
 
 `GET /v1/capabilities`, `GET /v1/skills` and `GET /v1/toolsets` report the connected profile's capabilities, enabled skill metadata and toolset settings. Capabilities include `approval_mode` and `tool_policy_enforceable` (true only in manual approval mode, when every tool can reach the approval boundary). Workspace-specific skill files stay outside the profile list.
 
-Profile operators can inspect `GET /api/jobs` and `GET /api/jobs/{id}`. A change requires the local owner token and a fresh `X-Mercury-Job-Ticket` from `OwnerConnection::job_ticket()` on the private control socket. A ticket lasts 30 seconds, works once on that profile and cannot open a WebSocket. Use the owner's local API base and refuse redirects.
+Profile operators can inspect `GET /api/jobs` and `GET /api/jobs/{id}`. A change through these job routes requires the local owner token and a fresh `X-Mercury-Job-Ticket` from `OwnerConnection::job_ticket()` on the private control socket. A ticket lasts 30 seconds, works once on that profile and cannot open a WebSocket. Use the owner's local API base and refuse redirects.
 
 | Request | Behavior |
 | --- | --- |
@@ -783,7 +785,13 @@ takes precedence, so recovery never submits that occurrence twice.
 
 ### Profile Inbox consumer contract
 
-Open **Routines Inbox** in the signed-in browser to read scheduled results. **Show run** matches the original run ID. On gateways without exact script-run lookup, older results can show a run ID with unavailable details. The delivered output stays readable. Open the result or source conversation when supplied. **Refresh Inbox** updates the shared read state, including older pages. Configure routines with Inbox delivery in the private profile client.
+To schedule a prompt, sign in with the enrolled profile owner’s account and open **Routines Inbox** → **New Inbox routine**. Enter a name, prompt and UTC schedule, then choose **Create routine**. For one run, enter `in 5m`. For daily delivery at 09:00 UTC, enter `0 9 * * *`. Recurring routines continue until paused or removed in Desktop. If confirmation is lost, **Retry creation** reuses the same request. After reloading the page, check Desktop for the routine before starting again.
+
+The browser posts `scope`, `request_id`, `name`, `prompt` and `schedule` to `POST /api/webapp/inbox/routines` under the published prefix. The gateway checks the published origin, the live owner browser session and the form’s profile and owner scope. It uses the configured profile, UTC and Inbox delivery. Scripts, channels, model overrides and extra fields are rejected. This route grants no other scheduler operations. Password sessions, team members and native tokens cannot use it.
+
+The scheduler stores the UUIDv7 request ID and a digest with the job. An identical retry returns the same `job_id` and `deliver: "inbox"` without changing the job. A changed request or deleted routine returns a conflict. A new request ID expires after 24 hours. Paused drafts and browser submissions share the existing deletion history.
+
+Open **Routines Inbox** in the signed-in browser to read scheduled results. **Show run** matches the original run ID. On gateways without exact script-run lookup, older results can show a run ID with unavailable details. The delivered output stays readable. Open the result or source conversation when supplied. **Refresh Inbox** updates the shared read state, including older pages.
 
 Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.manage` or `gateway admin routines create`) to publish completed results into the owning profile's durable Inbox in `mercury.db` without sending to external messaging channels. Explicit `channel:<route>` jobs continue to deliver only to their selected channel.
 
