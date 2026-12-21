@@ -5748,6 +5748,7 @@ dependencies = [
  "mercury-kanban-plugin",
  "mercury-library",
  "mercury-optimization-plugin",
+ "mercury-pdf-plugin",
  "mercury-reliquary-plugin",
  "mercury-signal-plugin",
  "mercury-slack-plugin",
@@ -5886,6 +5887,10 @@ dependencies = [
 
 [[package]]
 name = "mercury-optimization-plugin"
+version = "0.4.0"
+
+[[package]]
+name = "mercury-pdf-plugin"
 version = "0.4.0"
 
 [[package]]
