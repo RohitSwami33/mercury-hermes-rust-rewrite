@@ -1,6 +1,6 @@
 //! Submission identity: what makes a send a retry of an earlier one, and which turn an
 //! interrupting retry names.
-use super::*;
+use serde_json::Value;
 
 /// What a composer send does with a running reply: wait behind it, or replace the one it names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
