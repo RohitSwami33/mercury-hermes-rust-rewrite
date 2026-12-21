@@ -21,7 +21,7 @@ pub(super) enum Action {
     // Group chats
     NewGroup, GroupName(String), GroupMember(String, bool), SaveGroup, OpenGroup(String, Option<String>), DeleteGroup(String, Option<String>),
     EditGroup(String, Option<String>), RemoteRefresh, RemoteLoaded(String, u64, u64, bool, Result<Value,String>), RemoteGroupsLoaded(String, u64, u64, Result<GroupListing,String>),
-    RemoteOpened(String, u64, u64, bool, String, Result<Value,String>), RemoteSaved(String, u64, u64, bool, String, Result<Value,String>),
+    RemoteOpened(String, String, Option<String>, u64, u64, bool, String, Result<Value,String>), RemoteSaved(String, u64, u64, bool, String, Result<Value,String>),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -490,19 +490,80 @@ fn open_refusal(profile:Option<&str>,active:Option<&str>)->String {
         None=>crate::tr_format!("This window serves {}. That group is listed without a profile, so it opens only from its own profile's window.", "此窗口服务{}。该群聊未标明配置文件，只能从其配置文件的窗口打开。", "此視窗服務{}。該群組未標明設定檔，只能從其設定檔的視窗開啟。", served),
     }
 }
+/// Resolve the connection and optional target profile for opening a roster row.
+/// Same-profile rows and bots open on the active connection. A row from another profile on a
+/// shared stock host opens on that profile's route when the host advertises it, without touching
+/// the active connection until the open succeeds.
+fn open_target(
+    app: &Mercury,
+    conn: &std::sync::Arc<super::remote::Connection>,
+    bot: bool,
+    profile: Option<&str>,
+) -> Result<(std::sync::Arc<super::remote::Connection>, Option<String>, bool), String> {
+    if bot || owns_profile(profile, conn.route.profile()) {
+        return Ok((conn.clone(), None, false));
+    }
+    if let Some(target) = profile
+        && conn.route.is_stock()
+        && app.connections.stock_profiles.iter().any(|candidate| candidate.name == target)
+        && let Some(root) = app.library.as_ref().map(|library| library.root().to_owned())
+    {
+        let route = conn.route.clone().for_stock_profile(target)?;
+        if let Some(live) = app.gateway_pool.get(&route).filter(|live| live.matches(&root, &route)) {
+            return Ok((live.clone(), Some(target.to_owned()), false));
+        }
+        return Ok((super::remote::Connection::new(root, route, app.config.clone()), Some(target.to_owned()), true));
+    }
+    Err(open_refusal(profile, conn.route.profile()))
+}
 fn remote_open(app:&mut Mercury,id:String,bot:bool,profile:Option<String>)->Task<Message> {
     if app.running || app.bots.remote_busy { app.bots.error=Some(tr("Wait for the current work before switching chats.").into()); return Task::none(); }
     let (Some(key),Some(conn))=(app.chat.route_key(),app.chat.connection()) else { return Task::none() };
     if app.bots.remote_key!=key { return Task::none(); }
-    if !bot && !owns_profile(profile.as_deref(),conn.route.profile()) {
-        app.bots.error=Some(open_refusal(profile.as_deref(),conn.route.profile()));
-        return Task::none();
-    }
-    let key=conn.route.view_key().unwrap_or_default();
-    app.bots.remote_key=key.clone();
+    let (target_conn,target_profile,close_after)=match open_target(app,&conn,bot,profile.as_deref()) {
+        Ok(resolved)=>resolved,
+        Err(error)=>{app.bots.error=Some(error);return Task::none();}
+    };
+    let target_key=target_conn.route.view_key().unwrap_or_default();
     app.bots.remote_open=app.bots.remote_open.wrapping_add(1); let serial=app.bots.remote_open; let epoch=app.run_id;
     let params=if bot {json!({"bot_id":id})} else {json!({"group_id":id})};
-    Task::perform(async move {conn.request(if bot {"bots.open"} else {"groups.open"},params).await},move |result|Message::Bot(Action::RemoteOpened(key.clone(),epoch,serial,bot,id.clone(),result)))
+    Task::perform(
+        async move {
+            let result=target_conn.request(if bot {"bots.open"} else {"groups.open"},params).await;
+            if close_after { target_conn.close(); }
+            result
+        },
+        move |result|Message::Bot(Action::RemoteOpened(key.clone(),target_key.clone(),target_profile.clone(),epoch,serial,bot,id.clone(),result)),
+    )
+}
+fn remote_opened(
+    app: &mut Mercury,
+    target_key: &str,
+    target_profile: Option<String>,
+    bot: bool,
+    id: &str,
+    result: Result<Value, String>,
+) -> Task<Message> {
+    match result {
+        Ok(value) => {
+            let Some(root) = app.library.as_ref().map(|library| library.root().to_owned()) else {
+                return Task::none();
+            };
+            match roster_summary(&root, target_key, bot, id, &value) {
+                Ok(summary) => {
+                    app.bots.error = None;
+                    if let Some(profile) = target_profile {
+                        app.open_remote_roster_on_profile(&profile, summary);
+                        return Task::none();
+                    }
+                    app.open_remote_roster(summary);
+                    remote_refresh(app)
+                }
+                Err(error) => { app.bots.error = Some(error); Task::none() }
+            }
+        }
+        Err(error) => { app.bots.error = Some(error); Task::none() }
+    }
 }
 fn remote_write(app:&mut Mercury,method:&'static str,params:Value,deleted:bool,id:String)->Task<Message> {
     if app.bots.remote_busy || app.running { return Task::none(); }
@@ -584,16 +645,9 @@ pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
         },
         Action::Open(id)=>return remote_open(app,id,true,None),
         Action::OpenGroup(id,profile)=>return remote_open(app,id,false,profile),
-        Action::RemoteOpened(key,epoch,serial,bot,id,result) if remote_current(app,&key,epoch) && app.bots.remote_open==serial=>match result {
-            Ok(value)=>{
-                let Some(root)=app.library.as_ref().map(|l|l.root().to_owned()) else{return Task::none()};
-                match roster_summary(&root,&key,bot,&id,&value) {
-                    Ok(summary)=>{app.bots.error=None;app.open_remote_roster(summary);return remote_refresh(app);}
-                    Err(error)=>app.bots.error=Some(error),
-                }
-            }
-            Err(error)=>app.bots.error=Some(error),
-        },
+        Action::RemoteOpened(key,target_key,target_profile,epoch,serial,bot,id,result) if remote_current(app,&key,epoch) && app.bots.remote_open==serial=>{
+            return remote_opened(app,&target_key,target_profile,bot,&id,result);
+        }
         Action::NewGroup=>{app.bots.remote_open=app.bots.remote_open.wrapping_add(1);app.bots.group_form=Some((String::new(),Default::default())); app.bots.remote_editing=None; app.bots.remote_deleting=None; app.bots.error=None; app.screen=Screen::Bots;}
         Action::EditGroup(id,profile)=>remote_edit(app,id,profile),
         Action::GroupName(value)=>if let Some(form)=&mut app.bots.group_form {form.0=value.chars().take(120).collect()},
@@ -882,6 +936,7 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod host_tests {
     use super::*;
+    const PROTOCOL: &str = "hermes-gateway-v1";
 
     fn row(id:&str, name:&str, profile:&str, profile_id:&str)->RemoteGroup {
         RemoteGroup { id:id.into(), name:name.into(), members:vec![], profile:Some(profile.into()), profile_id:Some(profile_id.into()) }
@@ -1176,7 +1231,7 @@ mod host_tests {
                     let calls = calls.clone();
                     let scenario = scenario.clone();
                     async move {
-                        ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| {
+                        ws.protocols([PROTOCOL]).on_upgrade(move |mut socket| {
                             let calls = calls.clone();
                             let scenario = scenario.clone();
                             async move {
@@ -1537,5 +1592,399 @@ mod host_tests {
         assert_eq!(tint.a, 0.08, "the tint is the accent at 8% alpha");
         assert_eq!(tint.r, ui::palette(false).accent.r, "the tint is the theme's accent");
         assert!(group_row_style(false, false, &theme, button::Status::Active).background.is_none(), "an unselected row keeps the quiet button");
+    }
+
+    /// On a shared stock host serving two profiles with repeated group names, selecting either
+    /// authorized row opens its exact room in the owning profile, a refusal leaves the current chat
+    /// untouched, and a scoped client sees no sibling rows.
+    #[tokio::test]
+    async fn shared_host_opens_authorized_sibling_group_and_keeps_chat_on_refusal() {
+        use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
+        use std::sync::{Arc, Mutex};
+
+        let opened_calls = Arc::new(Mutex::new(Vec::<(Option<String>, String)>::new()));
+        let scoped = Arc::new(Mutex::new(false));
+        let router = Router::new()
+            .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket": "fixture"})) }))
+            .route("/api/ws", get({
+                let opened_calls = opened_calls.clone();
+                let scoped = scoped.clone();
+                move |ws: WebSocketUpgrade| {
+                    let opened_calls = opened_calls.clone();
+                    let scoped = scoped.clone();
+                    async move {
+                        ws.protocols([PROTOCOL]).on_upgrade(move |mut socket| {
+                            let opened_calls = opened_calls.clone();
+                            let scoped = scoped.clone();
+                            async move {
+                                while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                                    let request: Value = serde_json::from_str(&text).unwrap();
+                                    let method = request["method"].as_str().unwrap_or_default();
+                                    let params = &request["params"];
+                                    let profile = params["profile"].as_str().map(str::to_owned);
+                                    let reply = match method {
+                                        "groups.list_all" if *scoped.lock().unwrap() => json!({"jsonrpc":"2.0","id":request["id"],
+                                            "error":{"code":4403,"message":"refused","data":{"reason":"permission_denied"}}}),
+                                        "groups.list_all" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                            "groups":[
+                                                {"id":"g-default","name":"Team","profile":"default","profile_id":"p-default"},
+                                                {"id":"g-worker","name":"Team","profile":"worker","profile_id":"p-worker"},
+                                                {"id":"g-denied","name":"Secret","profile":"worker","profile_id":"p-worker"}
+                                            ],
+                                            "next_offset":null,"unread_profiles":[]}}),
+                                        "groups.list" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                            "groups":[{"id":"g-default","name":"Team"}]}}),
+                                        "groups.open" => {
+                                            let gid = params["group_id"].as_str().unwrap_or_default().to_owned();
+                                            opened_calls.lock().unwrap().push((profile.clone(), gid.clone()));
+                                            match (profile.as_deref(), gid.as_str()) {
+                                                (None, "g-default") => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                                    "session_id":"session-default","group":{"id":"g-default","name":"Team"}}}),
+                                                (Some("worker"), "g-worker") => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                                    "session_id":"session-worker","group":{"id":"g-worker","name":"Team"}}}),
+                                                _ => json!({"jsonrpc":"2.0","id":request["id"],
+                                                    "error":{"code":4403,"message":"Permission denied","data":{"reason":"permission_denied"}}}),
+                                            }
+                                        }
+                                        _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
+                                    };
+                                    if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                                }
+                            }
+                        })
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (mut app, _boot) = Mercury::new();
+        let dir = tempfile::tempdir().unwrap();
+        let library = mercury_library::Library::open(dir.path()).unwrap();
+        let root = library.root().to_owned();
+        app.library = Some(library);
+        super::super::gateway_oauth::save_stock_fixture_login(&root, &origin);
+        app.connections.config.mode = super::super::connections::Mode::Remote;
+        app.connections.config.url = origin.clone();
+        app.connections.stock_profiles = vec![
+            super::super::remote::StockProfile { name: "default".into(), model: None },
+            super::super::remote::StockProfile { name: "worker".into(), model: None },
+        ];
+        let default_route = super::super::remote::Route::remote(&root, &origin, "").unwrap();
+        assert!(default_route.is_stock());
+        let default_key = default_route.view_key().unwrap();
+        let default_conn = app.pooled_gateway(root.clone(), default_route.clone());
+        app.chat.connection = Some(default_conn.clone());
+        app.bots.roster = true;
+        app.bots.remote_key = default_key.clone();
+        app.bots.remote_revision = 3;
+        app.run_id = 7;
+
+        // 1. Host listing shows both profiles' repeated "Team" rows.
+        let listing = list_groups(default_conn.clone()).await.unwrap();
+        let _ = update_remote(&mut app, Action::RemoteGroupsLoaded(default_key.clone(), 7, 3, Ok(listing)));
+        assert_eq!(names(&app.bots.remote_groups), ["Secret@worker(g-denied)", "Team@default(g-default)", "Team@worker(g-worker)"]);
+
+        // 2. Selecting default's "Team" opens session-default on default.
+        let (target_conn, target_profile, close_after) = open_target(&app, &default_conn, false, Some("default")).unwrap();
+        assert_eq!(target_profile, None);
+        assert!(!close_after);
+        let default_reply = target_conn.request("groups.open", json!({"group_id": "g-default"})).await;
+        app.bots.remote_open = 1;
+        let _ = update_remote(&mut app, Action::RemoteOpened(default_key.clone(), default_key.clone(), None, 7, 1, false, "g-default".into(), default_reply));
+        assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-default"));
+        assert_eq!(app.connections.stock_profile(), "default");
+        assert_eq!(app.chat.roster_audience, Some(mercury_library::RosterAudience::Group { group_id: "g-default".into() }));
+
+        // 3. Selecting worker's "Team" sends groups.open to worker and switches to session-worker.
+        let active_key = app.chat.route_key().unwrap();
+        let active_conn = app.chat.connection().unwrap();
+        let epoch = app.run_id;
+        app.bots.remote_key = active_key.clone();
+        let (worker_conn, target_profile, close_after) = open_target(&app, &active_conn, false, Some("worker")).unwrap();
+        assert_eq!(target_profile.as_deref(), Some("worker"));
+        assert_eq!(worker_conn.route.profile(), Some("worker"));
+        assert!(close_after);
+        let worker_key = worker_conn.route.view_key().unwrap();
+        assert_ne!(worker_key, active_key);
+        let worker_reply = worker_conn.request("groups.open", json!({"group_id": "g-worker"})).await;
+        worker_conn.close();
+        app.bots.remote_open = app.bots.remote_open.wrapping_add(1);
+        let serial = app.bots.remote_open;
+        // A late success from a different route, past run, or superseded open cannot switch chats.
+        for (key, run, request) in [
+            (worker_key.clone(), epoch, serial),
+            (active_key.clone(), epoch.wrapping_sub(1), serial),
+            (active_key.clone(), epoch, serial.wrapping_sub(1)),
+        ] {
+            let _ = update_remote(&mut app, Action::RemoteOpened(key, worker_key.clone(), target_profile.clone(), run, request, false, "g-worker".into(), worker_reply.clone()));
+            assert_eq!(app.connections.stock_profile(), "default");
+            assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-default"));
+        }
+        // The profile list can change while groups.open is in flight.
+        let worker = app.connections.stock_profiles.pop().unwrap();
+        assert_eq!(worker.name, "worker");
+        let _ = update_remote(&mut app, Action::RemoteOpened(active_key.clone(), worker_key.clone(), target_profile.clone(), epoch, serial, false, "g-worker".into(), worker_reply.clone()));
+        assert_eq!(app.connections.stock_profile(), "default");
+        assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-default"));
+        app.connections.stock_profiles.push(worker);
+        let _ = update_remote(&mut app, Action::RemoteOpened(active_key, worker_key.clone(), target_profile, epoch, serial, false, "g-worker".into(), worker_reply));
+        assert!(app.bots.error.is_none(), "{:?}", app.bots.error);
+        assert_eq!(app.connections.stock_profile(), "worker");
+        assert_eq!(app.chat.connection().unwrap().route.profile(), Some("worker"));
+        assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-worker"));
+        assert_eq!(app.chat.roster_audience, Some(mercury_library::RosterAudience::Group { group_id: "g-worker".into() }));
+        assert!(app.bots.roster, "roster stays open after switching profiles");
+
+        // 4. Selecting default's "Team" from worker switches back to session-default on default.
+        let active_key = app.chat.route_key().unwrap();
+        let active_conn = app.chat.connection().unwrap();
+        active_conn.connect().await.unwrap();
+        let epoch = app.run_id;
+        app.bots.remote_key = active_key.clone();
+        let (back_conn, target_profile, close_after) = open_target(&app, &active_conn, false, Some("default")).unwrap();
+        assert_eq!(target_profile.as_deref(), Some("default"));
+        assert_eq!(back_conn.route.profile(), None);
+        let back_reply = back_conn.request("groups.open", json!({"group_id": "g-default"})).await;
+        if close_after { back_conn.close(); }
+        app.bots.remote_open = app.bots.remote_open.wrapping_add(1);
+        let serial = app.bots.remote_open;
+        let _ = update_remote(&mut app, Action::RemoteOpened(active_key, default_key.clone(), target_profile, epoch, serial, false, "g-default".into(), back_reply));
+        assert!(app.bots.error.is_none(), "{:?}", app.bots.error);
+        assert_eq!(app.connections.stock_profile(), "default");
+        assert_eq!(app.chat.connection().unwrap().route.profile(), None);
+        assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-default"));
+        assert_eq!(app.chat.roster_audience, Some(mercury_library::RosterAudience::Group { group_id: "g-default".into() }));
+
+        // 5. A server refusal on a sibling row keeps the current chat and active profile unchanged.
+        let active_key = app.chat.route_key().unwrap();
+        let active_conn = app.chat.connection().unwrap();
+        active_conn.connect().await.unwrap();
+        let epoch = app.run_id;
+        app.bots.remote_key = active_key.clone();
+        let (denied_conn, target_profile, close_after) = open_target(&app, &active_conn, false, Some("worker")).unwrap();
+        let denied_reply = denied_conn.request("groups.open", json!({"group_id": "g-denied"})).await;
+        if close_after { denied_conn.close(); }
+        assert!(denied_reply.is_err());
+        app.bots.remote_open = app.bots.remote_open.wrapping_add(1);
+        let serial = app.bots.remote_open;
+        let _ = update_remote(&mut app, Action::RemoteOpened(active_key, worker_key.clone(), target_profile, epoch, serial, false, "g-denied".into(), denied_reply));
+        assert!(app.bots.error.is_some(), "a refused sibling open surfaces an error");
+        assert_eq!(app.connections.stock_profile(), "default");
+        assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-default"));
+        assert_eq!(app.chat.roster_audience, Some(mercury_library::RosterAudience::Group { group_id: "g-default".into() }));
+
+        // 6. An unserved sibling profile or a non-stock route is refused locally without moving the serial or chat.
+        let serial = app.bots.remote_open;
+        let _ = remote_open(&mut app, "g-ghost".into(), false, Some("ghost".into()));
+        assert!(app.bots.error.is_some());
+        assert_eq!(app.bots.remote_open, serial);
+        assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-default"));
+        let non_stock = super::super::remote::Connection::new(root.clone(), route(None, false), app.config.clone());
+        assert!(open_target(&app, &non_stock, false, Some("worker")).is_err());
+
+        // 7. A running turn or pending draft upload blocks a late cross-profile open from switching.
+        let worker_summary = roster_summary(&root, &worker_key, false, "g-worker", &json!({
+            "session_id": "session-worker", "group": {"id": "g-worker", "name": "Team"}
+        })).unwrap();
+        app.running = true;
+        app.open_remote_roster_on_profile("worker", worker_summary.clone());
+        assert_eq!(app.connections.stock_profile(), "default");
+        assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-default"));
+        app.running = false;
+        app.draft_files.pending = 1;
+        app.open_remote_roster_on_profile("worker", worker_summary.clone());
+        assert_eq!(app.connections.stock_profile(), "default");
+        app.draft_files.pending = 0;
+
+        // 8. A scoped client falls back to groups.list and never sees sibling rows.
+        *scoped.lock().unwrap() = true;
+        app.connections.stock_profiles.clear();
+        app.open_remote_roster_on_profile("worker", worker_summary);
+        assert_eq!(app.connections.stock_profile(), "default");
+        let scoped_listing = list_groups(app.chat.connection().unwrap()).await.unwrap();
+        let active_key = app.chat.route_key().unwrap();
+        let epoch = app.run_id;
+        app.bots.remote_key = active_key.clone();
+        app.bots.remote_revision = 9;
+        let _ = update_remote(&mut app, Action::RemoteGroupsLoaded(active_key, epoch, 9, Ok(scoped_listing)));
+        assert_eq!(app.bots.remote_groups.len(), 1);
+        assert_eq!(app.bots.remote_groups[0].id, "g-default");
+        let serial = app.bots.remote_open;
+        let _ = remote_open(&mut app, "g-worker".into(), false, Some("worker".into()));
+        assert!(app.bots.error.is_some());
+        assert_eq!(app.bots.remote_open, serial);
+        assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-default"));
+
+        assert_eq!(
+            *opened_calls.lock().unwrap(),
+            vec![
+                (None, "g-default".into()),
+                (Some("worker".into()), "g-worker".into()),
+                (None, "g-default".into()),
+                (Some("worker".into()), "g-denied".into()),
+            ]
+        );
+        for (_, conn) in app.gateway_pool.drain() { conn.close(); }
+        server.abort();
+    }
+
+    /// With identical group IDs on `default` and `worker`, opening `worker` scopes subsequent
+    /// `groups.list` fallback, `groups.update` and `groups.delete` to `worker`, leaving `default`'s
+    /// group unchanged.
+    #[tokio::test]
+    async fn opening_worker_keeps_subsequent_list_edit_and_delete_scoped_away_from_default() {
+        use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        async fn submit(app: &mut Mercury, action: Action) {
+            use iced::futures::StreamExt;
+            let mut pending = vec![update_remote(app, action)];
+            while let Some(task) = pending.pop() {
+                let Some(mut stream) = iced_runtime::task::into_stream(task) else { continue };
+                while let Some(event) = stream.next().await {
+                    if let iced_runtime::Action::Output(Message::Bot(reply)) = event {
+                        pending.push(update_remote(app, reply));
+                    }
+                }
+            }
+            assert!(!app.bots.remote_busy);
+            assert!(app.bots.error.is_none(), "{:?}", app.bots.error);
+        }
+
+        let store = Arc::new(Mutex::new(BTreeMap::from([
+            ("default".to_owned(), BTreeMap::from([("same-id".to_owned(), "Team".to_owned())])),
+            ("worker".to_owned(), BTreeMap::from([("same-id".to_owned(), "Team".to_owned())])),
+        ])));
+        let router = Router::new()
+            .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket": "fixture"})) }))
+            .route("/api/ws", get({
+                let store = store.clone();
+                move |ws: WebSocketUpgrade| {
+                    let store = store.clone();
+                    async move {
+                        ws.protocols([PROTOCOL]).on_upgrade(move |mut socket| {
+                            let store = store.clone();
+                            async move {
+                                while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                                    let request: Value = serde_json::from_str(&text).unwrap();
+                                    let method = request["method"].as_str().unwrap_or_default();
+                                    let params = &request["params"];
+                                    let target = params["profile"].as_str().unwrap_or("default").to_owned();
+                                    let reply = match method {
+                                        "bots.list" => json!({"jsonrpc":"2.0","id":request["id"],"result":{"bots":[]}}),
+                                        "groups.list_all" => json!({"jsonrpc":"2.0","id":request["id"],
+                                            "error":{"code":4403,"message":"refused","data":{"reason":"permission_denied"}}}),
+                                        "groups.list" => {
+                                            let groups: Vec<Value> = store.lock().unwrap().get(&target).into_iter().flatten()
+                                                .map(|(id, name)| json!({"id":id,"name":name,"members":[
+                                                    {"id":"a","display_name":"A"},{"id":"b","display_name":"B"}
+                                                ]})).collect();
+                                            json!({"jsonrpc":"2.0","id":request["id"],"result":{"groups": groups}})
+                                        }
+                                        "groups.open" => {
+                                            let id = params["group_id"].as_str().unwrap_or_default();
+                                            let name = store.lock().unwrap().get(&target).and_then(|m| m.get(id)).cloned();
+                                            match name {
+                                                Some(name) => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                                    "session_id": format!("session-{target}"), "group": {"id": id, "name": name}}}),
+                                                None => json!({"jsonrpc":"2.0","id":request["id"],
+                                                    "error":{"code":4004,"message":"not found"}}),
+                                            }
+                                        }
+                                        "groups.update" => {
+                                            let id = params["group_id"].as_str().unwrap_or_default().to_owned();
+                                            let name = params["name"].as_str().unwrap_or_default().to_owned();
+                                            let mut guard = store.lock().unwrap();
+                                            if let Some(slot) = guard.get_mut(&target).and_then(|m| m.get_mut(&id)) {
+                                                *slot = name.clone();
+                                                json!({"jsonrpc":"2.0","id":request["id"],"result":{"group":{"id":id,"name":name}}})
+                                            } else {
+                                                json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4004,"message":"not found"}})
+                                            }
+                                        }
+                                        "groups.delete" => {
+                                            let id = params["group_id"].as_str().unwrap_or_default();
+                                            let removed = store.lock().unwrap().get_mut(&target).and_then(|m| m.remove(id));
+                                            if removed.is_some() {
+                                                json!({"jsonrpc":"2.0","id":request["id"],"result":{"ok":true}})
+                                            } else {
+                                                json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4004,"message":"not found"}})
+                                            }
+                                        }
+                                        _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
+                                    };
+                                    if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                                }
+                            }
+                        })
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (mut app, _boot) = Mercury::new();
+        let dir = tempfile::tempdir().unwrap();
+        let library = mercury_library::Library::open(dir.path()).unwrap();
+        let root = library.root().to_owned();
+        app.library = Some(library);
+        super::super::gateway_oauth::save_stock_fixture_login(&root, &origin);
+        app.connections.config.mode = super::super::connections::Mode::Remote;
+        app.connections.config.url = origin.clone();
+        app.connections.stock_profiles = vec![
+            super::super::remote::StockProfile { name: "default".into(), model: None },
+            super::super::remote::StockProfile { name: "worker".into(), model: None },
+        ];
+        let default_route = super::super::remote::Route::remote(&root, &origin, "").unwrap();
+        let default_key = default_route.view_key().unwrap();
+        let default_conn = app.pooled_gateway(root.clone(), default_route);
+        default_conn.connect().await.unwrap();
+        app.chat.connection = Some(default_conn.clone());
+        app.bots.roster = true;
+        app.bots.remote_key = default_key.clone();
+        app.run_id = 7;
+
+        // 1. Open worker's `same-id` row from default.
+        let (worker_open_conn, target_profile, close_after) = open_target(&app, &default_conn, false, Some("worker")).unwrap();
+        let worker_key = worker_open_conn.route.view_key().unwrap();
+        let open_reply = worker_open_conn.request("groups.open", json!({"group_id": "same-id"})).await;
+        if close_after { worker_open_conn.close(); }
+        app.bots.remote_open = 1;
+        let _ = update_remote(&mut app, Action::RemoteOpened(default_key, worker_key, target_profile, 7, 1, false, "same-id".into(), open_reply));
+        assert_eq!(app.connections.stock_profile(), "worker");
+        assert_eq!(app.current.as_ref().map(|c| c.id.as_str()), Some("session-worker"));
+
+        // 2. Fallback `groups.list` on the switched worker connection lists worker's row.
+        let worker_conn = app.chat.connection().unwrap();
+        let worker_key = app.chat.route_key().unwrap();
+        let epoch = app.run_id;
+        app.bots.remote_key = worker_key.clone();
+        app.bots.remote_revision = 4;
+        let listing = list_groups(worker_conn.clone()).await.unwrap();
+        let _ = update_remote(&mut app, Action::RemoteGroupsLoaded(worker_key.clone(), epoch, 4, Ok(listing)));
+        assert_eq!(app.bots.remote_groups.len(), 1);
+        assert_eq!(app.bots.remote_groups[0].profile.as_deref(), Some("worker"));
+
+        // 3. Edit worker's `same-id` over the actual socket; default's `same-id` stays untouched.
+        let _ = update_remote(&mut app, Action::EditGroup("same-id".into(), Some("worker".into())));
+        let _ = update_remote(&mut app, Action::GroupName("Worker Renamed".into()));
+        submit(&mut app, Action::SaveGroup).await;
+        assert_eq!(app.bots.remote_groups[0].name, "Worker Renamed");
+        assert_eq!(store.lock().unwrap()["worker"]["same-id"], "Worker Renamed");
+        assert_eq!(store.lock().unwrap()["default"]["same-id"], "Team", "default group must stay unchanged after worker edit");
+
+        // 4. Delete worker's `same-id` over the actual socket; default's `same-id` stays untouched.
+        let _ = update_remote(&mut app, Action::DeleteGroup("same-id".into(), Some("worker".into())));
+        submit(&mut app, Action::ConfirmDelete).await;
+        assert!(app.bots.remote_groups.is_empty());
+        assert!(!store.lock().unwrap()["worker"].contains_key("same-id"));
+        assert_eq!(store.lock().unwrap()["default"]["same-id"], "Team", "default group must stay unchanged after worker delete");
+
+        for (_, conn) in app.gateway_pool.drain() { conn.close(); }
+        server.abort();
     }
 }
