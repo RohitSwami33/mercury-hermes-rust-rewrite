@@ -983,19 +983,12 @@ impl Mercury {
         // The same draft switching how it is sent would reuse the uncertain submission's identity,
         // and the gateway would replay the original action instead of the new one. Keep the
         // original submission and its files: the user retries that action, or edits the prompt.
-        if let Some(pending) = self.chat.pending.as_ref()
-            && pending.same_submission(&params, origin)
-            && pending.interrupts() != interrupt.is_some()
-        {
+        let retry = self.chat.pending.as_ref().filter(|pending| pending.same_submission(&params, origin));
+        if retry.is_some_and(|pending| pending.interrupts() != interrupt.is_some()) {
             self.note(tr("Your last message is still being confirmed. Retry it, or edit it to send something new."));
             return Task::none();
         }
-        let id = self
-            .chat
-            .pending
-            .as_ref()
-            .filter(|pending| pending.same_submission(&params, origin))
-            .map(|pending| pending.id.clone())
+        let id = retry.map(|pending| pending.id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         self.chat.pending = Some(PendingSubmission { id: id.clone(), params: params.clone(), origin });
         self.chat.submitting = true;
