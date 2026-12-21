@@ -101,6 +101,13 @@ fn client(id: &str) -> Result<Client> {
 }
 fn now() -> i64 { chrono::Utc::now().timestamp() }
 
+fn minimax_url(endpoint: &str) -> String {
+    let portal = MINIMAX_PORTAL;
+    #[cfg(test)]
+    let portal = tests::MINIMAX_FIXTURE.try_with(Clone::clone).unwrap_or_else(|_| portal.to_owned());
+    format!("{portal}/oauth/{endpoint}")
+}
+
 // ---------------------------------------------------------------- store
 /// The desktop's account store and the upstream CLI home it may borrow a sign-in from.
 struct Store { path: PathBuf, cli_home: Option<PathBuf> }
@@ -251,7 +258,7 @@ pub async fn begin(id: &str) -> Result<DeviceLogin> {
         }
         "minimax-oauth" => {
             let (verifier, state) = (random_url_safe(32), random_url_safe(16));
-            let response = client.post(format!("{MINIMAX_PORTAL}/oauth/code")).header("Accept", "application/json").header("x-request-id", uuid_v4())
+            let response = client.post(minimax_url("code")).header("Accept", "application/json").header("x-request-id", uuid_v4())
                 .form(&[("response_type", "code"), ("client_id", MINIMAX_CLIENT_ID), ("scope", MINIMAX_SCOPE), ("code_challenge", &s256(&verifier)), ("code_challenge_method", "S256"), ("state", &state)]).send().await?;
             ensure!(response.status().is_success(), "MiniMax sign-in returned HTTP {}", response.status());
             let body: Value = response.json().await?;
@@ -308,7 +315,7 @@ impl DeviceLogin {
                     }
                 }
                 "minimax-oauth" => {
-                    let response = client.post(format!("{MINIMAX_PORTAL}/oauth/token")).header("Accept", "application/json").form(&[("grant_type", "urn:ietf:params:oauth:grant-type:user_code"), ("client_id", MINIMAX_CLIENT_ID),
+                    let response = client.post(minimax_url("token")).header("Accept", "application/json").form(&[("grant_type", "urn:ietf:params:oauth:grant-type:user_code"), ("client_id", MINIMAX_CLIENT_ID),
                         ("user_code", self.secret["user_code"].as_str().unwrap_or_default()), ("code_verifier", self.secret["verifier"].as_str().unwrap_or_default())]).send().await?;
                     ensure!(response.status().is_success(), "MiniMax sign-in returned HTTP {}", response.status());
                     let body: Value = response.json().await.unwrap_or(Value::Null);
@@ -480,7 +487,7 @@ async fn refresh(id: &str, state: Value) -> Result<Value> {
         "openai-codex" => (CODEX_TOKEN_URL.into(), vec![("grant_type", "refresh_token".into()), ("refresh_token", refresh), ("client_id", CODEX_CLIENT_ID.into())]),
         "xai-oauth" => (match state["token_endpoint"].as_str() { Some(e) => https_on(e, "x.ai")?, None => xai_token_endpoint(&client).await? },
             vec![("grant_type", "refresh_token".into()), ("client_id", XAI_CLIENT_ID.into()), ("refresh_token", refresh)]),
-        "minimax-oauth" => (format!("{MINIMAX_PORTAL}/oauth/token"), vec![("grant_type", "refresh_token".into()), ("client_id", MINIMAX_CLIENT_ID.into()), ("refresh_token", refresh)]),
+        "minimax-oauth" => (minimax_url("token"), vec![("grant_type", "refresh_token".into()), ("client_id", MINIMAX_CLIENT_ID.into()), ("refresh_token", refresh)]),
         _ => bail!("This account cannot be refreshed here"),
     };
     let response = client.post(url).header("Accept", "application/json").form(&form).send().await
@@ -548,6 +555,50 @@ pub(super) mod tests {
     }
 
     tokio::task_local! { pub(super) static QWEN_FIXTURE: PathBuf; }
+    tokio::task_local! { pub(super) static MINIMAX_FIXTURE: String; }
+
+    #[tokio::test]
+    async fn minimax_rejects_refused_codes_and_refreshes_with_a_nonempty_token() {
+        use axum::{Form, Json, Router, routing::post};
+        type Fields = BTreeMap<String, String>;
+        assert_eq!(minimax_url("code"), "https://api.minimax.io/oauth/code");
+        let app = Router::new()
+            .route("/oauth/code", post(|Form(fields): Form<Fields>| async move {
+                Json(json!({"state":fields["state"], "verification_uri":"https://account.minimax.io/verify",
+                    "user_code":"fixture-code", "interval":1000}))
+            }))
+            .route("/oauth/token", post(|Form(fields): Form<Fields>| async move {
+                match fields["grant_type"].as_str() {
+                    "urn:ietf:params:oauth:grant-type:user_code" => {
+                        assert_eq!(fields["user_code"], "fixture-code");
+                        Json(json!({"status":"error"}))
+                    }
+                    "refresh_token" => {
+                        assert_eq!(fields["refresh_token"], "fixture-refresh");
+                        Json(json!({"access_token":"fixture-renewed", "expired_in":3600}))
+                    }
+                    _ => panic!("unexpected grant type"),
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let portal = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        MINIMAX_FIXTURE.scope(portal, async {
+            let id = "minimax-oauth";
+            let login = begin(id).await.unwrap();
+            assert_eq!(login.verification_url, "https://account.minimax.io/verify");
+            assert_eq!(login.user_code, "fixture-code");
+            assert_eq!(login.interval, 1);
+            let error = tokio::time::timeout(Duration::from_secs(5), login.finish(CancellationToken::new()))
+                .await.expect("MiniMax refusal should stop polling").unwrap_err();
+            assert_eq!(error.to_string(), "MiniMax reported an error. Try again later.");
+            let error = refresh(id, json!({"refresh_token":""})).await.unwrap_err();
+            assert_eq!(error.to_string(), "The session expired. Sign in again in Settings › Accounts");
+            let renewed = refresh(id, json!({"refresh_token":"fixture-refresh"})).await.unwrap();
+            assert_eq!(renewed["access_token"], "fixture-renewed");
+            assert_eq!(renewed["refresh_token"], "fixture-refresh");
+        }).await;
+    }
 
     #[tokio::test]
     async fn qwen_uses_an_unexpired_cli_token_without_refreshing() {
