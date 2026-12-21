@@ -334,6 +334,16 @@ mod tests {
         crate::accounts::tests::check_oauth_client(client().unwrap()).await;
     }
 
+    #[tokio::test]
+    async fn device_login_expires_before_the_first_poll() {
+        let login = DeviceLogin {
+            verification_url: PORTAL.into(), user_code: "fixture".into(), device_code: "fixture".into(),
+            expires: Instant::now() + Duration::from_millis(20), interval: 60,
+        };
+        let error = login.finish(CancellationToken::new()).await.unwrap_err();
+        assert_eq!(error.to_string(), "Nous sign-in code expired");
+    }
+
     #[test]
     fn verified_portal_url_refuses_untrusted_origins_and_embedded_credentials() {
         let valid = verified_portal_url(" https://portal.nousresearch.com/device?user_code=ABCD ").unwrap();
@@ -455,8 +465,27 @@ mod tests {
             assert_eq!(current_inference_endpoint().as_deref(), Some(WELCOME));
 
             token.expires_at = 0;
-            std::fs::write(path, serde_json::to_vec(&token).unwrap()).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&token).unwrap()).unwrap();
             assert_eq!(current_inference_endpoint(), None);
+
+            std::fs::write(&path, b"invalid json").unwrap();
+            let error = billing_overview().await.unwrap_err();
+            assert_eq!(error.to_string(), "Could not read the desktop Portal session");
+
+            let expiry = Utc::now() + chrono::Duration::hours(1);
+            let cli = json!({"providers":{"nous":{
+                "access_token":"cli-fixture", "refresh_token":"cli-only", "scope":SCOPE,
+                "inference_base_url":WELCOME, "expires_at":expiry.to_rfc3339()
+            }}});
+            std::fs::write(path.with_file_name("auth.json"), cli.to_string()).unwrap();
+            let borrowed = cli_session().unwrap();
+            assert_eq!(borrowed.access_token, "cli-fixture");
+            assert_eq!(borrowed.inference_base_url, WELCOME);
+            assert_eq!(borrowed.expires_at, expiry.timestamp());
+            assert_eq!(borrowed.scope, SCOPE);
+            assert!(borrowed.refresh_token.is_none());
+            std::fs::write(path.with_file_name("portal-disconnected"), b"").unwrap();
+            assert!(cli_session().is_none());
             return;
         }
 

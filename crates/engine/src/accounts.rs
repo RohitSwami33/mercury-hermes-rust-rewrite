@@ -86,16 +86,16 @@ pub fn for_base_url(base: &str) -> Option<&'static Provider> {
     CATALOG.iter().find(|p| p.flow == Flow::DeviceCode && p.base_url == base).or_else(|| (base == "https://portal.qwen.ai/v1").then(|| provider("qwen-oauth")).flatten())
 }
 
-fn client() -> Result<Client> {
-    Ok(Client::builder().user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).no_proxy().build()?)
-}
 /// MiniMax moved its OAuth endpoints to account.minimax.io behind 307s; follow
 /// those (method and body kept) only within https *.minimax.io.
-fn minimax_client() -> Result<Client> {
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
-        let ok = attempt.previous().len() < 3 && attempt.url().scheme() == "https"
-            && attempt.url().host_str().is_some_and(|h| h == "minimax.io" || h.ends_with(".minimax.io"));
-        if ok { attempt.follow() } else { attempt.stop() }
+fn follow_redirect(id: &str, url: &reqwest::Url, previous: usize) -> bool {
+    id == "minimax-oauth" && previous < 3 && url.scheme() == "https"
+        && url.host_str().is_some_and(|h| h == "minimax.io" || h.ends_with(".minimax.io"))
+}
+fn client(id: &str) -> Result<Client> {
+    let id = id.to_owned();
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if follow_redirect(&id, attempt.url(), attempt.previous().len()) { attempt.follow() } else { attempt.stop() }
     });
     Ok(Client::builder().user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(20)).redirect(policy).no_proxy().build()?)
 }
@@ -179,7 +179,11 @@ fn save(id: &str, state: Value) -> Result<()> { Store::live()?.save(id, state) }
 pub fn upstream_home() -> Option<PathBuf> {
     std::env::var_os("HERMES_HOME").map(PathBuf::from).or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join(".hermes")))
 }
-fn qwen_creds_path() -> Option<PathBuf> { directories::BaseDirs::new().map(|d| d.home_dir().join(".qwen/oauth_creds.json")) }
+fn qwen_creds_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Ok(path) = tests::QWEN_FIXTURE.try_with(Clone::clone) { return Some(path); }
+    directories::BaseDirs::new().map(|d| d.home_dir().join(".qwen/oauth_creds.json"))
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status { pub logged_in: bool, pub source: String }
@@ -226,7 +230,7 @@ async fn xai_token_endpoint(client: &Client) -> Result<String> {
 
 pub async fn begin(id: &str) -> Result<DeviceLogin> {
     let provider = provider(id).filter(|p| p.flow == Flow::DeviceCode).context("This provider signs in from its own CLI")?;
-    let client = client()?;
+    let client = client(id)?;
     let (url, code, secret, ttl, interval) = match id {
         "openai-codex" => {
             let response = client.post(format!("{CODEX_ISSUER}/api/accounts/deviceauth/usercode")).json(&json!({"client_id":CODEX_CLIENT_ID})).send().await?;
@@ -246,7 +250,6 @@ pub async fn begin(id: &str) -> Result<DeviceLogin> {
                 body["expires_in"].as_u64().unwrap_or(600), body["interval"].as_u64().unwrap_or(5).max(1))
         }
         "minimax-oauth" => {
-            let client = minimax_client()?;
             let (verifier, state) = (random_url_safe(32), random_url_safe(16));
             let response = client.post(format!("{MINIMAX_PORTAL}/oauth/code")).header("Accept", "application/json").header("x-request-id", uuid_v4())
                 .form(&[("response_type", "code"), ("client_id", MINIMAX_CLIENT_ID), ("scope", MINIMAX_SCOPE), ("code_challenge", &s256(&verifier)), ("code_challenge_method", "S256"), ("state", &state)]).send().await?;
@@ -275,7 +278,7 @@ impl DeviceLogin {
         }
     }
     async fn poll(&self) -> Result<()> {
-        let client = client()?;
+        let client = client(self.provider)?;
         let mut interval = self.interval;
         loop {
             sleep(Duration::from_secs(interval)).await;
@@ -305,7 +308,7 @@ impl DeviceLogin {
                     }
                 }
                 "minimax-oauth" => {
-                    let response = minimax_client()?.post(format!("{MINIMAX_PORTAL}/oauth/token")).header("Accept", "application/json").form(&[("grant_type", "urn:ietf:params:oauth:grant-type:user_code"), ("client_id", MINIMAX_CLIENT_ID),
+                    let response = client.post(format!("{MINIMAX_PORTAL}/oauth/token")).header("Accept", "application/json").form(&[("grant_type", "urn:ietf:params:oauth:grant-type:user_code"), ("client_id", MINIMAX_CLIENT_ID),
                         ("user_code", self.secret["user_code"].as_str().unwrap_or_default()), ("code_verifier", self.secret["verifier"].as_str().unwrap_or_default())]).send().await?;
                     ensure!(response.status().is_success(), "MiniMax sign-in returned HTTP {}", response.status());
                     let body: Value = response.json().await.unwrap_or(Value::Null);
@@ -471,7 +474,7 @@ fn replace_token(store: &Store, id: &str, state: &Value, mut renewed: Value) -> 
 
 async fn refresh(id: &str, state: Value) -> Result<Value> {
     let refresh = state["refresh_token"].as_str().filter(|t| !t.is_empty()).context("The session expired. Sign in again in Settings › Accounts")?.to_owned();
-    let client = client()?;
+    let client = client(id)?;
     let refresh_secret = refresh.clone();
     let (url, form): (String, Vec<(&str, String)>) = match id {
         "openai-codex" => (CODEX_TOKEN_URL.into(), vec![("grant_type", "refresh_token".into()), ("refresh_token", refresh), ("client_id", CODEX_CLIENT_ID.into())]),
@@ -480,7 +483,6 @@ async fn refresh(id: &str, state: Value) -> Result<Value> {
         "minimax-oauth" => (format!("{MINIMAX_PORTAL}/oauth/token"), vec![("grant_type", "refresh_token".into()), ("client_id", MINIMAX_CLIENT_ID.into()), ("refresh_token", refresh)]),
         _ => bail!("This account cannot be refreshed here"),
     };
-    let client = if id == "minimax-oauth" { minimax_client()? } else { client };
     let response = client.post(url).header("Accept", "application/json").form(&form).send().await
         .map_err(|error| crate::privacy::redacted_request_error("Token refresh failed", error, &[refresh_secret.as_str()]))?;
     ensure!(response.status().is_success(), "Token refresh returned HTTP {}. Sign in again in Settings › Accounts", response.status());
@@ -496,7 +498,7 @@ async fn qwen_token() -> Result<String> {
     let expiry_ms = creds["expiry_date"].as_i64().unwrap_or(0);
     if expiry_ms / 1000 > now() + 120 { return creds["access_token"].as_str().map(str::to_owned).context("Missing Qwen access token"); }
     let refresh = creds["refresh_token"].as_str().context("The Qwen session expired. Run `qwen` to sign in again")?.to_owned();
-    let body: Value = client()?.post(QWEN_TOKEN_URL).header("Accept", "application/json").form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", QWEN_CLIENT_ID)])
+    let body: Value = client("qwen-oauth")?.post(QWEN_TOKEN_URL).header("Accept", "application/json").form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", QWEN_CLIENT_ID)])
         .send().await.map_err(|error| crate::privacy::redacted_request_error("Qwen token refresh failed", error, &[refresh.as_str()]))?
         .error_for_status().context("Qwen token refresh failed")?.json().await?;
     let access = body["access_token"].as_str().context("Qwen returned no access token")?.to_owned();
@@ -527,13 +529,42 @@ pub(super) mod tests {
     use super::*;
 
     pub(crate) fn oauth_clients() -> [Client; 2] {
-        [client().unwrap(), minimax_client().unwrap()]
+        [client("openai-codex").unwrap(), client("minimax-oauth").unwrap()]
+    }
+
+    #[tokio::test]
+    async fn refresh_requires_a_token_and_only_minimax_follows_its_redirects() {
+        let account = reqwest::Url::parse("https://account.minimax.io/oauth/token").unwrap();
+        for id in ["openai-codex", "xai-oauth", "minimax-oauth"] {
+            let error = refresh(id, json!({})).await.unwrap_err();
+            assert_eq!(error.to_string(), "The session expired. Sign in again in Settings › Accounts");
+            assert_eq!(follow_redirect(id, &account, 2), id == "minimax-oauth");
+        }
+        assert!(follow_redirect("minimax-oauth", &reqwest::Url::parse("https://minimax.io").unwrap(), 1));
+        assert!(!follow_redirect("minimax-oauth", &account, 3));
+        for url in ["http://account.minimax.io", "https://notminimax.io"] {
+            assert!(!follow_redirect("minimax-oauth", &reqwest::Url::parse(url).unwrap(), 1));
+        }
+    }
+
+    tokio::task_local! { pub(super) static QWEN_FIXTURE: PathBuf; }
+
+    #[tokio::test]
+    async fn qwen_uses_an_unexpired_cli_token_without_refreshing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth_creds.json");
+        let creds = json!({"access_token":"qwen-fixture","expiry_date":(now() + 3600) * 1000});
+        std::fs::write(&path, creds.to_string()).unwrap();
+        QWEN_FIXTURE.scope(path.clone(), async {
+            assert_eq!(qwen_creds_path().as_ref(), Some(&path));
+            assert_eq!(qwen_token().await.unwrap(), "qwen-fixture");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), creds.to_string());
+        }).await;
     }
 
     #[tokio::test]
     async fn account_clients_do_not_forward_sign_in_outside_allowed_hosts() {
-        check_oauth_client(client().unwrap()).await;
-        check_oauth_client(minimax_client().unwrap()).await;
+        for http in oauth_clients() { check_oauth_client(http).await; }
     }
 
     pub(crate) async fn check_oauth_client(client: Client) {
