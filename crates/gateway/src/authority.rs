@@ -14,9 +14,9 @@ use crate::peer_routes::{
 use super::session_loop::{LoopMutation, LoopOccurrence, LoopState};
 
 
-enum QueueClaimSource {
+enum QueueClaimSource<'a> {
     Connector,
-    NativeWake,
+    NativeWake(Option<&'a Peer>),
     Worker,
 }
 
@@ -148,7 +148,7 @@ impl Receipt {
         Ok(())
     }
 
-    fn matches_workspace(&self, settings: &Settings) -> bool {
+    pub(super) fn matches_workspace(&self, settings: &Settings) -> bool {
         // Pre-binding receipts inherit the current workspace in run_turn.
         self.workspace.as_deref().is_none_or(|bound| settings.cwd.as_deref() == Some(Path::new(bound)))
     }
@@ -179,28 +179,6 @@ impl Receipt {
         Ok(mercury_engine::inference::ProviderRoute::new(current, self.options.provider_group.clone()))
     }
 
-    // A legacy Teams key identifies member work but cannot prove its grant.
-    fn unverified_member_background(&self) -> bool {
-        !self.internal_background && self.submitter.is_none() && self.member_turn.is_none()
-            && matches!(&self.actor, Some(EffectActor::Producer { class }) if class == "delegated")
-            && self.input_id.as_deref().is_some_and(|id| id.starts_with("teams:"))
-    }
-
-    fn restore_queue_bindings(&mut self, dir: &Path) -> bool {
-        let mut changed = false;
-        if self.status == "queued" && self.unverified_member_background() {
-            self.status = "parked".into();
-            changed = true;
-        }
-        if self.session_workspace && matches!(self.status.as_str(), "queued" | "parked")
-            && !session_workspace(self.workspace.as_deref().map(Path::new), dir)
-        {
-            self.workspace = Some(dir.join("workspace").to_string_lossy().into_owned());
-            changed = true;
-        }
-        changed
-    }
-
     fn legacy_background_rpc(&self) -> bool {
         // Old RPCs and manual, unpinned cron runs shared the delegated actor.
         // Never recover a producer's key, a member's namespace or a group child.
@@ -216,8 +194,12 @@ impl Receipt {
         // somebody else's key. Pre-identity receipts are recoverable by the
         // profile owner or by the authenticated producer on its original route.
         let same_actor = match &self.actor {
-            // Only the local owner retrying prompt.background can recover an
-            // old RPC. Return the original receipt without changing its actor.
+            // Pre-upgrade member RPCs carried a producer actor plus a verified submitter.
+            Some(EffectActor::Producer { class }) if class == "delegated"
+                && !self.internal_background && self.submitter.is_some()
+                && matches!(candidate.actor, Some(EffectActor::Member { .. }))
+                => self.submitter == candidate.submitter,
+            // Older RPCs without a submitter can be recovered by the local owner.
             Some(EffectActor::Producer { class }) if class == "delegated"
                 && matches!(candidate.actor, Some(EffectActor::Operator { account: None }))
                 && matches!(origin, AdmissionOrigin::Background { client: Some(peer), .. } if peer.local_native)
@@ -364,6 +346,7 @@ impl Authority {
         writer: &ConversationWriter,
         dir: &Path,
         settings: &Settings,
+        relocated_from: Option<&Path>,
         turns: usize,
         hosted_rooms: bool,
     ) -> Result<Self> {
@@ -376,13 +359,12 @@ impl Authority {
             authority.version == 1,
             "Unsupported gateway admission record"
         );
-        let mut changed = false;
+        let mut changed = authority.restore_queue_bindings(dir, relocated_from);
         authority.generation = authority
             .generation
             .max(settings.execution_generation)
             .max(turns as u64);
         for receipt in &mut authority.receipts {
-            changed |= receipt.restore_queue_bindings(dir);
             if receipt.admitted_endpoint.is_none()
                 && receipt.status != "terminal"
                 && receipt.channel.is_none()
@@ -674,7 +656,7 @@ impl Authority {
     }
 }
 
-fn stale_workspace(view: &View) -> RpcError {
+pub(super) fn stale_workspace(view: &View) -> RpcError {
     RpcError::fenced(Refusal::StaleWorkspace.reason(), Refusal::StaleWorkspace.message(), view)
 }
 
@@ -1455,7 +1437,7 @@ impl Shared {
             // A scheduled loop submission already holds the catalog fence. A
             // regular submit may encounter an older loop at the head of the queue.
             let mut catalog = None;
-            let claim = if view.running || channel || telegram {
+            let claim = if channel || telegram || !view.can_claim_on_submit(&settings)? {
                 None
             } else {
                 next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, &settings, true, || {
@@ -1526,7 +1508,7 @@ impl Shared {
         Ok(())
     }
 
-    fn claim_next(&self, session: &LiveSession, source: QueueClaimSource) -> Result<Option<Claim>> {
+    fn claim_next(&self, session: &LiveSession, source: QueueClaimSource<'_>) -> Result<Option<Claim>> {
         let connector_owned = {
             let settings = lock(&session.settings);
             settings.channel_route.is_some() || settings.is_telegram_session()
@@ -1538,8 +1520,12 @@ impl Shared {
     }
 
     pub(super) fn start_next(self: &Arc<Self>, session: Arc<LiveSession>) -> Result<()> {
+        self.start_next_for(session, None)
+    }
+
+    pub(super) fn start_next_for(self: &Arc<Self>, session: Arc<LiveSession>, peer: Option<&Peer>) -> Result<()> {
         let _admissions = lock(&self.admissions);
-        if let Some(first) = self.claim_next(&session, QueueClaimSource::NativeWake)? {
+        if let Some(first) = self.claim_next(&session, QueueClaimSource::NativeWake(peer))? {
             self.register_worker(session, first);
         }
         Ok(())
@@ -1559,7 +1545,7 @@ impl Shared {
     }
 
     fn claim_pending_locked(
-        &self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>, source: QueueClaimSource,
+        &self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>, source: QueueClaimSource<'_>,
     ) -> Result<Option<Claim>> {
         // Summary preparation and session reads take summary before view. Snapshot
         // it once so neither queue settlement nor the claim reverses that order.
@@ -1574,6 +1560,11 @@ impl Shared {
                     json!({"message":format!("Could not claim queued turn: {error:#}")}));
             }
         })?;
+        if let Some(head) = view.failed_queue_head()
+            && !matches!(source, QueueClaimSource::NativeWake(Some(peer)) if head.check_controller(peer).is_ok())
+        {
+            return Ok(None);
+        }
         if view.running || !self.is_accepting_work() {
             return Ok(None);
         }
@@ -1690,7 +1681,7 @@ impl Shared {
         &self, next: &mut Authority, index: usize, peer: &Peer, summary: &SessionSummary,
     ) -> Result<Receipt, RpcError> {
         let mut root = next.receipts[index].clone();
-        if root.unverified_member_background() {
+        if next.unverified_background(&root) {
             return Err(teams::denied());
         }
         root.member_turn = self.refresh_member_turn(root.member_turn.as_ref(), peer, summary)?;
@@ -1794,7 +1785,7 @@ impl Shared {
             view.revision += 1;
             result
         };
-        self.start_next(session.clone()).map_err(RpcError::internal)?;
+        self.start_next_for(session.clone(), Some(peer)).map_err(RpcError::internal)?;
         self.emit(&session, "session.info", self.info(&session));
         Ok(result)
     }
@@ -1822,8 +1813,8 @@ impl Shared {
             if view.authority.route.hosted_room.is_some() {
                 return Err(stale_route(&view));
             }
-            let retry_claim = view.queued_claim_failure().is_some();
-            if retry_claim && let Some(head) = view.authority.receipts.iter().find(|receipt| receipt.status != "terminal") {
+            let retry_claim = view.failed_queue_head().is_some();
+            if let Some(head) = view.failed_queue_head() {
                 head.check_controller(peer)?;
                 if !head.matches_workspace(&settings) {
                     return Err(stale_workspace(&view));
@@ -1882,7 +1873,7 @@ impl Shared {
             }
         };
         if should_wake {
-            self.start_next(session.clone()).map_err(RpcError::internal)?;
+            self.start_next_for(session.clone(), Some(peer)).map_err(RpcError::internal)?;
             self.emit(&session, "session.info", self.info(&session));
         }
         let view = lock(&session.view);
@@ -1986,7 +1977,7 @@ impl Shared {
             result
         };
         self.emit(&session, "session.info", self.info(&session));
-        self.start_next(session).map_err(RpcError::internal)?;
+        self.start_next_for(session, Some(peer)).map_err(RpcError::internal)?;
         Ok(result)
     }
 }

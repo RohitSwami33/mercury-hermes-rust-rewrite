@@ -280,7 +280,7 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
         });
         let mut approvals = 0;
         while let Ok(event) = receiver.recv().await {
-            if let Event::Approval { call, answer } = event {
+            if let Event::Approval { call, answer, .. } = event {
                 approvals += 1;
                 let review: Value = serde_json::from_str(&call.arguments).unwrap();
                 if prompt == "move-doc" {
@@ -380,7 +380,7 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
         });
         let mut approvals = 0;
         while let Ok(event) = receiver.recv().await {
-            if let Event::Approval { call, answer } = event {
+            if let Event::Approval { call, answer, .. } = event {
                 assert_eq!(call.name, "warlock_lexicon_watch_start");
                 approvals += 1;
                 answer.send(true).await.unwrap();

@@ -644,13 +644,12 @@ impl Store {
         })
     }
 
-    pub fn settle_action(
+    pub fn claim_action(
         &self,
         route: &Route,
         event: &str,
         action: &Action,
         response: &Response,
-        policy: &str,
         prompt_cleanup: bool,
     ) -> Result<()> {
         self.write(|tx| {
@@ -658,12 +657,15 @@ impl Store {
                 "UPDATE messaging_actions SET resolved = ?2 WHERE id = ?1 AND resolved IS NULL",
                 params![action.id, serde_json::to_string(response)?],
             )? == 1, "Messaging prompt was already decided");
-            super::approvals::record(tx, route, action, response, policy)?;
-            super::commands::record_invocation(tx, route, event, &action.recipient, super::InvocationOutcome::Applied)?;
             if prompt_cleanup {
                 effect_store::retire_decided_prompt(tx, &route.connection, &action.id)?;
             }
-            set_input(tx, route, event, "done", Some("applied"))
+            // If the final outcome write fails, a retry can identify this
+            // specific input without assuming the engine accepted its reply.
+            set_input(tx, route, event, "pending", Some("approval_claimed"))?;
+            // Refuse a decision that expired while waiting for the database.
+            ensure!(action.expires > chrono::Utc::now().timestamp_millis(), "Messaging prompt expired");
+            Ok(())
         })
     }
 

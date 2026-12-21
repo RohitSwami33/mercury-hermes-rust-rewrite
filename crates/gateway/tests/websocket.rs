@@ -2127,6 +2127,45 @@ async fn legacy_desktop_reads_readiness_before_opening_a_session() {
 }
 
 #[tokio::test]
+async fn a_disconnected_approval_expires_once_at_the_engine_deadline() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    mercury_engine::settings::ProfileSettings::update(
+        root.path(), json!({"approval_timeout":2}).as_object().unwrap(),
+    ).unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let mut viewer = Client::native(&gateway).await;
+    let session = client.ok("session.create", json!({"title":"Expiry"})).await;
+    let sid = &session["session_id"];
+    let snapshot = viewer.ok("session.resume", json!({"session_id":sid})).await;
+    client.ok("prompt.submit", json!({"session_id":sid,"text":"Read the clock"})).await;
+    let request = client.event("approval.request").await;
+    let id = &request["payload"]["prompt_id"];
+    assert_eq!(request["payload"]["timeout_s"], 2);
+    client.socket.close(None).await.unwrap();
+    let settled = viewer.event_with_timeout("approval.settled", 10).await;
+    assert_eq!(settled["payload"]["prompt_id"], *id);
+    assert_eq!(settled["payload"]["status"], "expired");
+    assert_eq!(viewer.event("message.complete").await["payload"]["text"], "Tool denied.");
+
+    let mut resumed = Client::native(&gateway).await;
+    resumed.ok("session.resume", json!({"session_id":sid})).await;
+    let late = resumed.ok("request.answer", json!({"id":id,"result":{"choice":"once"}})).await;
+    assert_eq!(late["status"], "expired");
+    let replay = resumed.ok("session.events.since", json!({
+        "session_id":sid,"last_sequence":request["seq"],"replay_epoch":snapshot["replay_epoch"]
+    })).await;
+    let decisions: Vec<_> = replay["events"].as_array().unwrap().iter()
+        .filter(|event| matches!(event["type"].as_str(), Some("approval.settled" | "approval.cancelled"))).collect();
+    assert_eq!(decisions, [&settled]);
+    assert_eq!(resumed.ok("approval.pending", json!({"session_id":sid})).await["approvals"], json!([]));
+    viewer.socket.close(None).await.unwrap();
+    resumed.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
@@ -3116,6 +3155,10 @@ async fn parked_and_queued_turns_wait_for_their_admitted_workspace() {
     client.ok("prompt.resume_parked", parked).await;
     let approval = client.event("approval.request").await;
     assert_eq!(approval["admission_id"], follower["admission_id"]);
+    let other_prompt = json!({"session_id":sid,"admission_id":later["admission_id"]});
+    let steer = client.call("prompt.steer_queued", other_prompt.clone()).await;
+    assert_eq!(steer["error"]["data"]["reason"], "stale_workspace", "{steer}");
+    assert_eq!(client.ok("prompt.receipt", other_prompt).await["status"], "queued");
     client.ok("approval.respond", json!({
         "session_id":sid,"prompt_id":approval["payload"]["prompt_id"],
         "execution_generation":approval["execution_generation"],"choice":"deny",
@@ -3137,6 +3180,10 @@ async fn parked_and_queued_turns_wait_for_their_admitted_workspace() {
     assert_eq!(waiting["pending"].as_array().unwrap().len(), 1);
     assert_eq!(waiting["pending"][0]["admission_id"], later["admission_id"]);
     assert_eq!(waiting["pending"][0]["status"], "queued");
+    let edited = client.ok("prompt.replace_queued", json!({
+        "session_id":sid,"admission_id":later["admission_id"],"text":"Updated question"
+    })).await;
+    assert_eq!(edited["status"], "queued");
     client.ok("session.cwd.set", moved).await;
     client.ok("prompt.resume_queue", session).await;
     assert_eq!(client.event("message.complete").await["admission_id"], later["admission_id"]);
@@ -3583,6 +3630,42 @@ async fn due_routine_runs_and_publishes_with_no_desktop() {
     let history: mercury_engine::History = serde_json::from_value(saved_json(&chat.directory)).unwrap();
     assert_eq!(history.turns.len(), 1);
     assert_eq!(store.runs(&job.id).unwrap().len(), 1);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pausing_a_routine_keeps_its_pending_approval_and_retry_identity() {
+    use mercury_engine::cron::{Draft, Store};
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let store = Store::open_view(root.path()).unwrap();
+    let job = store.create(Draft {
+        name: "Pause pending".into(), prompt: "Read the clock".into(),
+        schedule: "in 1h".into(), ..Draft::default()
+    }, chrono::Utc::now()).unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let request = json!({"job_id":job.id,"request_id":"before-pause"});
+    let run = client.ok("cron.trigger", request.clone()).await;
+    let session = json!({"session_id":run["session_id"]});
+    let snapshot = client.ok("session.resume", session.clone()).await;
+    let approval = if snapshot["prompts"].as_array().unwrap().is_empty() {
+        client.event("approval.request").await["payload"].clone()
+    } else {
+        snapshot["prompts"][0].clone()
+    };
+    store.pause(&job.id, chrono::Utc::now()).unwrap();
+    let retry = client.ok("cron.trigger", request).await;
+    assert_eq!(retry["run_id"], run["run_id"]);
+    assert_eq!(store.runs(&job.id).unwrap().len(), 1);
+    let pending = client.ok("approval.pending", session).await;
+    assert_eq!(pending["approvals"], json!([approval]));
+    client.ok("approval.respond", json!({
+        "session_id":run["session_id"],"prompt_id":approval["prompt_id"],
+        "execution_generation":approval["execution_generation"],"choice":"deny"
+    })).await;
+    assert_eq!(client.event("message.complete").await["payload"]["text"], "Tool denied.");
+    client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
 
