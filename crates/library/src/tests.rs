@@ -820,6 +820,49 @@ fn deleting_a_chat_removes_it_from_the_database() {
 }
 
 #[test]
+fn background_session_initializes_once_and_can_retry_an_empty_rejection() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let library = Library::open(home.path())?;
+    let active = library.create_session(None, Some("Active"))?;
+    let rejected = library.create_background_session_once("API chat", "request", |_| {
+        anyhow::bail!("Model unavailable")
+    });
+    assert_eq!(rejected.unwrap_err().to_string(), "Model unavailable");
+
+    let chat = library.create_background_session_once("API chat", "request", |session| {
+        fs::write(session.directory.join("owner"), "original")?;
+        Ok(())
+    })?;
+    let reopened = Library::open(home.path())?;
+    let replay = reopened.create_background_session_once("API chat", "request", |_| {
+        panic!("Retry must preserve the published owner")
+    })?;
+    assert_eq!(replay.id, chat.id);
+    assert_eq!(fs::read_to_string(replay.directory.join("owner"))?, "original");
+    assert_eq!(reopened.active_session()?.unwrap().id, active.id);
+    Ok(())
+}
+
+#[test]
+fn background_session_preserves_owner_files_after_partial_initialization() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let library = Library::open(home.path())?;
+    let failed = library.create_background_session_once("API chat", "request", |session| {
+        fs::write(session.directory.join("owner"), "saved")?;
+        anyhow::bail!("Interrupted before publication")
+    });
+    assert_eq!(failed.unwrap_err().to_string(), "Interrupted before publication");
+
+    let reopened = Library::open(home.path())?;
+    let recovered = reopened.create_background_session_once("API chat", "request", |_| {
+        panic!("Retry must not replace owner metadata in an existing directory")
+    })?;
+    assert_eq!(fs::read_to_string(recovered.directory.join("owner"))?, "saved");
+    assert!(mercury_engine::has_conversation(&recovered.directory)?);
+    Ok(())
+}
+
+#[test]
 fn only_visible_client_chats_change_the_active_session() {
     let temporary = tempfile::tempdir().unwrap();
     let library = Library::open(temporary.path()).unwrap();
