@@ -647,13 +647,28 @@ mod keyboard_tests {
             app.composer = iced::widget::text_editor::Content::with_text("Draft");
             let key = |app: &Mercury, c| shortcut(app, Key::Character(c));
             assert!(matches!(key(&app, "g"), Some(Message::Onboarding(Action::Guide(Reply::Start)))));
+            let labels = |app: &Mercury| crate::interaction_tests::element_texts(view(app));
+            let start = format!("G · {}", tr("Start guide"));
+            assert!(labels(&app).contains(&start));
             let root = app.library.as_ref().unwrap().root();
             app.onboarding.guide = Guide::default().apply(root, Reply::Start).unwrap();
+            let visible = labels(&app);
+            for (key, label) in [("A", "Ask a question"), ("B", "Work with a file"), ("S", "Skip guide")] {
+                assert!(visible.contains(&format!("{key} · {}", tr(label))));
+            }
             for (c, expected) in [("A", Reply::Chat), ("b", Reply::Files), ("s", Reply::Skip)] {
                 assert!(matches!(key(&app, c), Some(Message::Onboarding(Action::Guide(action))) if action == expected));
             }
+            let _ = reply_to_guide(&mut app, Reply::Chat);
+            let pending = app.onboarding.saving.unwrap();
+            let _ = reply_to_guide(&mut app, Reply::Skip);
+            assert_eq!(app.onboarding.saving, Some(pending));
+            let _ = update(&mut app, Action::GuideSaved(pending, Ok(Guide::default())));
             app.connections.config.mode = crate::connections::Mode::Remote;
             assert!(key(&app, "a").is_none());
+            assert!(!labels(&app).contains(&start));
+            let _ = reply_to_guide(&mut app, Reply::Start);
+            assert!(app.onboarding.saving.is_none());
             assert_eq!(app.composer.text(), "Draft");
         });
     }

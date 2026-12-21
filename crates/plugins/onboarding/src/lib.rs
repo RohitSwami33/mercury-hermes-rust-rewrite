@@ -113,18 +113,29 @@ mod tests {
         let profile = root.path();
         let off = Guide::load(profile).unwrap();
         assert!(off.line().is_none() && !profile.join(DIR).exists());
+        assert_eq!(off.start_label(), "Start guide");
         let start = off.apply(profile, Action::Start).unwrap();
+        assert_eq!(start.advance(Action::Chat).unwrap().step, Step::Chat);
         let chosen = start.apply(profile, Action::Files).unwrap();
         assert_eq!(start.apply(profile, Action::Chat).unwrap(), chosen);
         let paused = chosen.apply(profile, Action::Skip).unwrap();
         assert!(paused.line().is_none());
+        assert_eq!(paused.start_label(), "Resume guide");
         assert_eq!(Guide::load(profile).unwrap(), paused);
         let resumed = paused.apply(profile, Action::Start).unwrap();
         assert_eq!(resumed.line().unwrap().text, chosen.line().unwrap().text);
         let done = resumed.apply(profile, Action::Next).unwrap().apply(profile, Action::Finish).unwrap();
         assert!(done.line().is_none());
+        assert_eq!(done.start_label(), "Replay guide");
         assert_eq!(Guide::load(&profile.join("other")).unwrap(), off);
         assert_eq!(done.apply(profile, Action::Start).unwrap().step, Step::Welcome);
+    }
+
+    #[test]
+    fn a_progress_path_that_is_a_directory_is_not_a_new_guide() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join(DIR).join(FILE)).unwrap();
+        assert!(Guide::load(root.path()).is_err());
     }
 
     #[test]
