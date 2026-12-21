@@ -446,7 +446,11 @@ impl Shared {
         startup_read || stock_read || discovery
     }
 
-    fn check_profile_control(method: &str, params: &Value, peer: &Peer) -> Result<(), RpcError> {
+    fn check_profile_control(&self, method: &str, params: &Value, peer: &Peer) -> Result<(), RpcError> {
+        // Clients on any connection read -32601 as a missing method, so the name is checked before access.
+        if !METHODS.contains(&method) || (method == "pdf.attach" && self.document_plugin.is_none()) {
+            return Err(RpcError::new(-32601, "method_not_found", format!("Method not implemented by the Rust gateway: {method}")));
+        }
         if !peer.canonical && !Self::legacy_profile_read(method, params, peer) {
             return Err(RpcError::unsupported("A native session is required"));
         }
@@ -472,12 +476,7 @@ impl Shared {
     }
 
     pub(crate) async fn profile_method(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
-        let unknown = || RpcError::new(-32601, "method_not_found", format!("Method not implemented by the Rust gateway: {method}"));
-        // Clients on any connection read -32601 as a missing method, so the name is checked before access.
-        if !METHODS.contains(&method) {
-            return Err(unknown());
-        }
-        Self::check_profile_control(method, params, peer)?;
+        self.check_profile_control(method, params, peer)?;
         let library = self.library.clone();
         match method {
             "session.search" => {

@@ -319,6 +319,7 @@ async fn pdf_attach_without_a_renderer_answers_5028_and_hides_discovery() {
         .dispatch("rpc.discover", &json!({}), &local)
         .await
         .unwrap();
+    assert!(discovered.get("pdf.attach").is_none());
     let methods = discovered["methods"].as_array().unwrap();
     assert!(
         !methods.iter().any(|listed| listed == "pdf.attach"),
@@ -349,11 +350,24 @@ async fn pdf_attach_without_a_renderer_answers_5028_and_hides_discovery() {
 #[tokio::test]
 async fn pdf_attach_with_the_plugin_disabled_leaves_ordinary_attachments_working() {
     let (_dir, gateway, sid, local) = pdf_gateway(None).await;
+    for params in [
+        json!({}),
+        json!({"session_id":"unattached","data":"bad"}),
+        json!({"path":"notes.pdf"}),
+    ] {
+        let error = gateway
+            .shared
+            .dispatch("pdf.attach", &params, &local)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, -32601);
+    }
     let shared = &gateway.shared;
     let discovered = shared
         .dispatch("rpc.discover", &json!({}), &local)
         .await
         .unwrap();
+    assert!(discovered.get("pdf.attach").is_none());
     let methods = discovered["methods"].as_array().unwrap();
     assert!(
         !methods.iter().any(|listed| listed == "pdf.attach"),
@@ -395,5 +409,91 @@ async fn pdf_attach_with_the_plugin_disabled_leaves_ordinary_attachments_working
             .len(),
         2
     );
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pdf_attach_second_capture_failure_preserves_live_and_saved_attachments() {
+    let (dir, gateway, sid, local) =
+        pdf_gateway(Some(plugin(renderer_available, render_two_pages))).await;
+    let shared = &gateway.shared;
+    shared.dispatch("image.attach_bytes",
+        &json!({"session_id": &sid, "content_base64": STANDARD.encode(png(7, 8)), "filename": "prior.png"}),
+        &local).await.unwrap();
+    let session = shared.session(&sid).await.unwrap();
+    let original = lock(&session.view).authority.staged.clone();
+    assert_eq!(original.len(), 1);
+    let first = Attachment::preview_bytes("pdf_p1.png".into(), &png(2, 3)).unwrap();
+    let second = Attachment::preview_bytes("pdf_p2.png".into(), &png(3, 3)).unwrap();
+    // Make publication fail only after the first blob was captured.
+    fs::create_dir(second.blob_path(&session.dir)).unwrap();
+    let error = shared
+        .dispatch(
+            "pdf.attach",
+            &json!({"session_id": &sid, "data": STANDARD.encode(b"%PDF-1.4 fixture")}),
+            &local,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("could not store"), "{error:?}");
+    assert_eq!(lock(&session.view).authority.staged, original);
+    assert!(!first.blob_path(&session.dir).exists());
+    assert!(original.values().all(|a| a.data(&session.dir).is_ok()));
+    drop(session);
+    gateway.shutdown().await.unwrap();
+
+    let reopened = Gateway::start(GatewayConfig::new(
+        dir.path(),
+        Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: String::new(),
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    reopened
+        .shared
+        .dispatch("session.resume", &json!({"session_id": &sid}), &peer(true))
+        .await
+        .unwrap();
+    let restored = reopened.shared.session(&sid).await.unwrap();
+    assert_eq!(lock(&restored.view).authority.staged, original);
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pdf_attach_inline_limit_fits_a_real_websocket() {
+    use crate::client::{ClientOptions, GatewayClient};
+    let (_dir, gateway, sid, _local) =
+        pdf_gateway(Some(plugin(renderer_available, render_two_pages))).await;
+    let client = GatewayClient::new(ClientOptions::default());
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client
+        .connect_local_grant(&gateway.http_url(), &ticket)
+        .await
+        .unwrap();
+    client
+        .request("session.resume", json!({"session_id": &sid}))
+        .await
+        .unwrap();
+    let discovery = client.request("rpc.discover", json!({})).await.unwrap();
+    const LIMIT: usize = 4 * 1024 * 1024;
+    assert_eq!(discovery["pdf.attach"]["max_inline_bytes"], LIMIT);
+    assert_eq!(discovery["pdf.attach"]["max_path_bytes"], 50 * 1024 * 1024);
+    let mut pdf = b"%PDF-1.4".to_vec();
+    pdf.resize(LIMIT, 0);
+    let request = |bytes: &[u8]| json!({"session_id": &sid, "data": STANDARD.encode(bytes)});
+    let result = client.request("pdf.attach", request(&pdf)).await.unwrap();
+    assert_eq!(result["pages_attached"], 2);
+    pdf.push(0);
+    let error = client
+        .request("pdf.attach", request(&pdf))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("PDF too large"), "{error:?}");
+    client.request("rpc.discover", json!({})).await.unwrap();
+    client.close();
     gateway.shutdown().await.unwrap();
 }

@@ -1393,6 +1393,9 @@ mod dispatch;
 mod mcp;
 mod external_routine;
 mod images;
+pub(crate) const PDF_MAX_BYTES: u64 = 50 * 1024 * 1024;
+// Leave room for base64 expansion and the request envelope in a 6 MiB WebSocket frame.
+pub(crate) const PDF_INLINE_MAX_BYTES: usize = 4 * 1024 * 1024;
 mod model;
 mod native_cron;
 mod plugins_catalog;

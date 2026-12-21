@@ -687,7 +687,6 @@ impl Shared {
 // Renderer output and paths never reach error text.
 
 /// Upstream `_PDF_ATTACH_MAX_BYTES` / `_PDF_ATTACH_MAX_PAGES`.
-const PDF_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const PDF_MAX_PAGES: u32 = 25;
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(120);
 const RENDERER_MISSING: &str = "pdftoppm not installed (poppler-utils package required)";
@@ -726,7 +725,7 @@ fn decode_pdf_base64(raw: &str) -> std::result::Result<Vec<u8>, RpcError> {
         text = &rest[rest.find(',').unwrap() + 1..];
     }
     let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    let cap = PDF_MAX_BYTES as usize;
+    let cap = PDF_INLINE_MAX_BYTES;
     let padding = cleaned.len() - cleaned.trim_end_matches('=').len();
     if padding > 2 {
         return Err(RpcError::invalid("data is not valid base64"));
@@ -739,7 +738,7 @@ fn decode_pdf_base64(raw: &str) -> std::result::Result<Vec<u8>, RpcError> {
             .saturating_sub(padding);
         return Err(RpcError::invalid(format!(
             "PDF too large ({estimate} bytes; cap is {} MiB)",
-            PDF_MAX_BYTES / (1024 * 1024)
+            PDF_INLINE_MAX_BYTES / (1024 * 1024)
         )));
     }
     let data = STANDARD
@@ -752,7 +751,7 @@ fn decode_pdf_base64(raw: &str) -> std::result::Result<Vec<u8>, RpcError> {
         return Err(RpcError::invalid(format!(
             "PDF too large ({} bytes; cap is {} MiB)",
             data.len(),
-            PDF_MAX_BYTES / (1024 * 1024)
+            PDF_INLINE_MAX_BYTES / (1024 * 1024)
         )));
     }
     if !data.starts_with(b"%PDF-") {
@@ -805,7 +804,7 @@ fn previews_fit(
     session_dir: &Path,
     staged: &BTreeMap<String, Attachment>,
     previews: &[Attachment],
-) -> std::result::Result<(), RpcError> {
+) -> std::result::Result<BTreeMap<String, Attachment>, RpcError> {
     let mut virtual_staged = staged.clone();
     for preview in previews {
         let key = preview
@@ -817,7 +816,7 @@ fn previews_fit(
         }
         virtual_staged.insert(key, preview.clone());
     }
-    Ok(())
+    Ok(virtual_staged)
 }
 
 struct PdfSource {
@@ -828,10 +827,58 @@ struct PdfSource {
 }
 
 impl Shared {
+    // Hold the same publication gate as an image upload for the entire batch.
+    fn stage_pdf_pages(
+        &self,
+        session: &Arc<LiveSession>,
+        peer: &Peer,
+        rendered: &[crate::stock_plugins::RenderedPage],
+        previews: &[Attachment],
+    ) -> std::result::Result<usize, RpcError> {
+        let summary = lock(&session.summary).clone();
+        let mut view = lock(&session.view);
+        crate::authority::require_attachment_route(&view, crate::peer_routes::initial_route_generation())?;
+        let mut created = Vec::new();
+        let result = self.member_session_publication(peer.member, &summary, &["view_session", "attach_files"], || {
+            let mut next = view.authority.clone();
+            next.staged = previews_fit(&session.dir, &next.staged, previews)?;
+            for (page, preview) in rendered.iter().zip(previews) {
+                let opened = std::fs::File::open(&page.path)
+                    .map_err(|_| RpcError::invalid("rendered PDF page could not be read"))?;
+                let data = Attachment::read_validated(&preview.name, opened)
+                    .map_err(|_| RpcError::invalid("rendered PDF page could not be read"))?;
+                let (attachment, fresh) = Attachment::capture_bytes_with_status(&session.dir, preview.name.clone(), &data)
+                    .map_err(|_| RpcError::internal("could not store rendered PDF page"))?;
+                if fresh { created.push(attachment.blob_path(&session.dir)); }
+                if attachment != *preview {
+                    return Err(RpcError::invalid("rendered PDF page changed before staging"));
+                }
+            }
+            if next.staged != view.authority.staged {
+                next.persist(&session.writer, None).map_err(RpcError::internal)?;
+                view.authority = next;
+            }
+            Ok(view.authority.staged.len())
+        });
+        if result.is_err() {
+            for path in created {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        result
+    }
+
     /// Upstream `pdf.attach`: render the PDF's pages to PNG and queue
     /// them as images for the next turn, staged through the same
     /// session authority as `image.attach*`.
     pub(super) async fn native_pdf_attach(&self, params: &Value, peer: &Peer) -> RpcResult {
+        let Some(plugin) = self.document_plugin else {
+            return Err(RpcError::new(
+                -32601,
+                "method_not_found",
+                "Method not implemented by the Rust gateway: pdf.attach",
+            ));
+        };
         image_params(
             params,
             &[
@@ -876,13 +923,6 @@ impl Shared {
         }
         let session = self.attached(params, peer).await?;
         let (first_page, last_page) = pdf_page_range(params)?;
-        let Some(plugin) = self.document_plugin else {
-            return Err(RpcError::new(
-                -32601,
-                "method_not_found",
-                "Method not implemented by the Rust gateway: pdf.attach",
-            ));
-        };
         if !(plugin.available)() {
             return Err(render_failed(RENDERER_MISSING));
         }
@@ -932,27 +972,10 @@ impl Shared {
         }
         let _admissions = lock(&self.admissions);
         self.require_admission()?;
-        let summary = lock(&session.summary).clone();
-        {
-            let staged = lock(&session.view).authority.staged.clone();
-            previews_fit(&session.dir, &staged, &previews)?;
-        }
+        let count = self.stage_pdf_pages(&session, peer, &rendered, &previews)?;
         let mut pages: Vec<Value> = Vec::with_capacity(rendered.len());
-        let mut count = 0usize;
-        for (index, (page, preview)) in rendered.iter().zip(&previews).enumerate() {
-            let name = preview.name.clone();
-            let page_path = page.path.clone();
-            let dir = session.dir.clone();
-            let (staged_path, staged_count, attachment) =
-                self.stage_image(&session, peer, &summary, preview, || {
-                    let opened = std::fs::File::open(&page_path)
-                        .map_err(|_| RpcError::invalid("rendered PDF page could not be read"))?;
-                    let data = Attachment::read_validated(&name, opened)
-                        .map_err(|_| RpcError::invalid("rendered PDF page could not be read"))?;
-                    Attachment::capture_bytes(&dir, name.clone(), &data)
-                        .map_err(|e| RpcError::invalid(e.to_string()))
-                })?;
-            count = staged_count;
+        for (index, (page, attachment)) in rendered.iter().zip(&previews).enumerate() {
+            let staged_path = attachment.blob_path(&session.dir).to_string_lossy().into_owned();
             let mut entry = json!({
                 "path": staged_path,
                 "page": page.page,
