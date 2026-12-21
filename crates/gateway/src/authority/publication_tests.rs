@@ -576,7 +576,8 @@ fn enroll_members(shared: &Shared, names: &[&str]) -> Vec<MemberFixture> {
             definition: RoleDefinition {
                 name: format!("{name} participant"),
                 tier: 0,
-                permissions: [Permission::Access].into(),
+                permissions: [Permission::Access, teams::permission("view_approvals").unwrap(),
+                    teams::permission("respond_to_approval").unwrap()].into(),
                 scopes: [scope].into(),
             },
         });
@@ -611,7 +612,13 @@ fn withdraw_assignment(shared: &Shared, assignment: reliquary_governance::Assign
 /// A local native operator socket for this conversation.
 #[cfg(test)]
 fn operator_peer(live: &Arc<LiveSession>, sid: &str) -> Peer {
-    let peer = Peer {
+    let peer = local_operator();
+    peer.subscribe(live, sid);
+    peer
+}
+
+fn local_operator() -> Peer {
+    Peer {
         id: new_id(),
         events: Arc::default(),
         stop: CancellationToken::new(),
@@ -622,9 +629,7 @@ fn operator_peer(live: &Arc<LiveSession>, sid: &str) -> Peer {
         member: None,
         principal: None,
         allow_unattached: false,
-    };
-    peer.subscribe(live, sid);
-    peer
+    }
 }
 
 /// A socket the Teams ticket admitted for one member of this profile.
@@ -670,6 +675,100 @@ async fn teams_gateway(
 }
 
 #[tokio::test]
+async fn a_withdrawn_member_cannot_answer_a_pending_tool_request() {
+    let home = tempfile::tempdir().unwrap();
+    let (gateway, live, member) = teams_gateway(&home).await;
+    let shared = &gateway.shared;
+    let sid = lock(&live.summary).id.clone();
+    let who = member_peer(shared, &member.identity, &live, &sid);
+    let mut identity = crate::socket_tests::prompt_identity(shared, &live);
+    identity.actor = who.effect_actor();
+    let params = json!({"session_id":sid, "prompt_id":"pending", "choice":"once",
+        "execution_generation":identity.execution_generation});
+    let (answer, decision) = async_channel::bounded(1);
+    lock(&live.view).approvals.insert("pending".into(), Approval {
+        payload: json!({"prompt_id":"pending","choices":["once","deny"]}),
+        action: ApprovalAction::Tool(answer),
+        tool: Some("fixture_tool".into()),
+        expires_ms: i64::MAX,
+        timeout: CancellationToken::new(),
+        identity: Some(identity),
+    });
+    let pending = shared.dispatch("approval.pending", &json!({"session_id":sid}), &who).await.unwrap();
+    assert_eq!(pending["approvals"][0]["prompt_id"], "pending");
+    let summary = lock(&live.summary).clone();
+    let check = || shared.authorize_member_session(who.member.as_ref().unwrap(), &summary, &["respond_to_approval"]);
+    check().unwrap();
+    withdraw_assignment(shared, member.assignment);
+    assert!(check().is_err());
+    for method in ["approval.pending", "approval.respond"] {
+        let error = shared.dispatch(method, &params, &who).await.unwrap_err();
+        assert_eq!(error.data["reason"], "permission_denied", "{method} {error:?}");
+    }
+    assert!(decision.try_recv().is_err());
+    assert!(lock(&live.view).approvals.contains_key("pending"));
+    shared.expire_tool_approval(&live, &sid, &mut lock(&live.view), "pending");
+    assert_eq!(decision.try_recv(), Ok(false));
+    lock(&live.view).running = false;
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[test]
+fn pre_marker_recovery_keeps_missing_pinned_and_scheduled_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let external = root.path().join("other/sessions/chat/workspace");
+    for (source, cwd_explicit) in [("rust", true), ("scheduled", false)] {
+        let mut settings = Settings {
+            source: source.into(), cwd_explicit, cwd: Some(external.clone()), ..Default::default()
+        };
+        assert_eq!(settings.relocate_workspace(&root.path().join("sessions/chat"), "chat"), None);
+        assert_eq!(settings.cwd.as_ref(), Some(&external));
+    }
+}
+
+#[tokio::test]
+async fn pre_marker_receipts_follow_only_the_relocated_session_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let before = root.path().join("before");
+    let after = root.path().join("after");
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(&before, config.clone())).await.unwrap();
+    let created = gateway.shared.dispatch("session.create", &json!({"source":"gui"}), &local_operator()).await.unwrap();
+    let sid = created["session_id"].as_str().unwrap();
+    let session = gateway.shared.session(sid).await.unwrap();
+    let settings = Settings::read(&session.dir).unwrap();
+    assert!(settings.cwd.is_none());
+    let original = settings.shell_policy.unwrap().cwd;
+    let external = root.path().join("other").join("sessions").join(sid).join("workspace");
+    let row = |n: u64, path: &Path, status: &str| json!({
+        "id":format!("row-{n}"),"input_id":format!("input-{n}"),"text":"saved","attachments":[],
+        "model":"fixture","options":GenerationOptions::default(),"sequence":n,"generation":0,
+        "status":status,"workspace":path,"admitted_ns":1
+    });
+    session.writer.commit(None, &json!({"version":1,"generation":0,"receipts":[
+        row(1, &original, "parked"),row(2, &original, "queued"),row(3, &external, "parked")
+    ]})).unwrap();
+    drop(session);
+    gateway.shutdown().await.unwrap();
+    fs::rename(before, &after).unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(&after, config)).await.unwrap();
+    let session = gateway.shared.session(sid).await.unwrap();
+    let saved = session.writer.authority().unwrap();
+    for n in [0, 1] {
+        let row = &saved["receipts"][n];
+        assert_eq!(row["workspace"], json!(session.dir.join("workspace")));
+        assert_eq!(row["session_workspace"], true);
+    }
+    assert_eq!(saved["receipts"][2]["workspace"], json!(external));
+    let owner = operator_peer(&session, sid);
+    let error = gateway.shared.resume_queue(&json!({"session_id":sid}), &owner).await.unwrap_err();
+    assert_eq!(error.data["reason"], "stale_workspace");
+    drop(session);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn restart_parks_legacy_background_work_without_a_member_grant() {
     let home = tempfile::tempdir().unwrap();
     let (gateway, live, member) = teams_gateway(&home).await;
@@ -697,6 +796,70 @@ async fn restart_parks_legacy_background_work_without_a_member_grant() {
     assert_eq!(durable["receipts"][0]["status"], "parked");
     assert_eq!(durable["receipts"][0]["generation"], 0);
     assert!(!lock(&live.view).running);
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_completed_legacy_teams_root_still_holds_its_unverified_group_child() {
+    let home = tempfile::tempdir().unwrap();
+    let (gateway, live, member) = teams_gateway(&home).await;
+    let sid = lock(&live.summary).id.clone();
+    let input = format!("teams:{}:legacy", member.assignment.member);
+    let row = |id: &str, key: &str, first: bool| json!({
+        "id":id, "input_id":key, "text":"old group message", "attachments":[],
+        "model":"fixture", "options":GenerationOptions::default(), "sequence":if first {1} else {2},
+        "status":if first {"terminal"} else {"queued"}, "generation":if first {1} else {0},
+        "admitted_ns":1, "actor":{"kind":"producer","class":"delegated"}, "model_route_pinned":false,
+        "group":{"round":"root","name":id,"display":id,"title":"group","first":first}
+    });
+    live.writer.commit(None, &json!({"version":1, "generation":1, "receipts":[
+        row("root", &input, true), row("child", "group-child:root:1", false)
+    ]})).unwrap();
+    withdraw_assignment(&gateway.shared, member.assignment);
+    drop(live);
+    gateway.shutdown().await.unwrap();
+
+    let gateway = Gateway::start(teams_config(&home)).await.unwrap();
+    let live = gateway.shared.session(&sid).await.unwrap();
+    let owner = operator_peer(&live, &sid);
+    let params = json!({"session_id":sid,"admission_id":"child"});
+    for method in ["prompt.resume_queue", "prompt.resume_parked"] {
+        let error = gateway.shared.dispatch(method, &params, &owner).await.unwrap_err();
+        assert_eq!(error.data["reason"], "permission_denied", "{error:?}");
+    }
+    let saved = live.writer.authority().unwrap();
+    assert_eq!(saved["receipts"][0]["status"], "terminal");
+    assert_eq!(saved["receipts"][1]["status"], "parked");
+    assert_eq!(saved["receipts"][1]["generation"], 0);
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_verified_member_can_retry_an_older_background_receipt() {
+    let home = tempfile::tempdir().unwrap();
+    let (gateway, live, member) = teams_gateway(&home).await;
+    let sid = lock(&live.summary).id.clone();
+    let who = member_peer(&gateway.shared, &member.identity, &live, &sid);
+    lock(&live.view).running = true;
+    let params = json!({"session_id":sid,"submission_id":"previous","text":"original"});
+    let first = gateway.shared.submit_background_rpc(&params, &who).await.unwrap();
+    {
+        let mut view = lock(&live.view);
+        let row = &mut view.authority.receipts[0];
+        assert!(row.submitter.is_some());
+        row.member_turn = None;
+        row.verified_login = None;
+        row.actor = Some(EffectActor::producer("delegated"));
+    }
+    let replay = gateway.shared.submit_background_rpc(&params, &who).await.unwrap();
+    assert_eq!(replay["admission_id"], first["admission_id"]);
+    lock(&live.view).authority.receipts[0].submitter.as_mut().unwrap().identity.subject = "different".into();
+    let error = gateway.shared.submit_background_rpc(&params, &who).await.unwrap_err();
+    assert_eq!(error.data["reason"], "admission_conflict");
+    assert_eq!(lock(&live.view).authority.receipts.len(), 1);
+    lock(&live.view).running = false;
     drop(live);
     gateway.shutdown().await.unwrap();
 }

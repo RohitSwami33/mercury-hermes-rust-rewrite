@@ -406,6 +406,7 @@ fn install_host_plugins(config: &mut GatewayConfig, plugins: &GatewayConfig) {
     config.stock_adapters.clone_from(&plugins.stock_adapters);
     config.teams_plugin = plugins.teams_plugin.clone();
     config.optimization_plugin = plugins.optimization_plugin;
+    config.peer_adapter = plugins.peer_adapter;
     config.document_plugin = plugins.document_plugin;
 }
 
@@ -428,6 +429,7 @@ fn hosted_profiles_inherit_only_the_configured_stock_plugins() {
         refresh: |_, _, _, _| (0.0, 0.0, "fixture"),
         prepare_summary: |_, _| false,
     });
+    plugins.peer_adapter = Some(|_, _| Ok(Default::default()));
     plugins.document_plugin = Some(crate::stock_plugins::DocumentPlugin {
         available,
         render,
@@ -436,11 +438,14 @@ fn hosted_profiles_inherit_only_the_configured_stock_plugins() {
         let mut profile = GatewayConfig::new(home, Config::default());
         assert!(profile.optimization_plugin.is_none());
         assert!(profile.document_plugin.is_none());
+        assert!(profile.peer_adapter.is_none());
         install_host_plugins(&mut profile, &plugins);
+        assert!(profile.peer_adapter.is_some());
         assert_eq!((profile.optimization_plugin.unwrap().refresh)([0; 2], [0.0; 4], 0, 0).2, "fixture");
         assert!(profile.document_plugin.is_some_and(|plugin| (plugin.available)()));
         let bare = GatewayConfig::new(home, Config::default());
         install_host_plugins(&mut profile, &bare);
+        assert!(profile.peer_adapter.is_none());
         assert!(profile.optimization_plugin.is_none());
         assert!(profile.document_plugin.is_none());
     }

@@ -93,12 +93,18 @@ async fn resume_queue_releases_the_parked_fifo() {
 
     let mut other = peer(false);
     other.principal = Some(Principal::scoped(gateway.shared.profile_id.clone(), SessionGrant {
-        actor: "other".into(), sessions: [sid.clone()].into(), operations: [SessionOperation::Control].into(),
+        actor: "other".into(), sessions: [sid.clone()].into(), operations: [SessionOperation::Submit, SessionOperation::Control].into(),
     }));
     let live = gateway.shared.session(&sid).await.unwrap();
     other.subscribe(&live, &sid);
     let error = gateway.shared.resume_queue(&json!({"session_id":sid}), &other).await.unwrap_err();
     assert_eq!(error.data["reason"], "permission_denied");
+    let follower = gateway.shared.dispatch("prompt.submit", &json!({
+        "session_id":sid,"text":"another actor","queued":true,"submission_id":"follower"
+    }), &other).await.unwrap();
+    assert_eq!(follower["status"], "queued");
+    gateway.shared.start_next(live.clone()).unwrap();
+    gateway.shared.start_next_for(live.clone(), Some(&other)).unwrap();
     assert_eq!(lock(&live.view).generation, failed_generation);
     assert!(lock(&live.view).queued_claim_failure().is_some());
     drop(live);

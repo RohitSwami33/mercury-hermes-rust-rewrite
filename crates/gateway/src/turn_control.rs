@@ -481,7 +481,7 @@ impl Shared {
             next.persist(&session.writer, None)
                 .map_err(RpcError::internal)?;
             view.authority = next;
-            view.clear_claim_failure_for(admission);
+            // Editing text keeps the same queued head and its pending retry.
             view.revision += 1;
             result
         };
@@ -503,6 +503,7 @@ impl Shared {
     ) -> RpcResult {
         let sid = lock(&session.summary).id.clone();
         let result = {
+            let settings = lock(&session.settings);
             let mut view = lock(&session.view);
             if let Some(peer) = peer { peer.check_native_route(&view)?; }
             let receipt = view
@@ -547,6 +548,9 @@ impl Shared {
             }
             if let Some(peer) = peer {
                 Self::check_active_controller(&view, peer)?;
+            }
+            if !receipt.matches_workspace(&settings) {
+                return Err(authority::stale_workspace(&view));
             }
             let sender = view
                 .corrections
@@ -694,6 +698,40 @@ impl Shared {
         Ok(json!({"status":"resolved"}))
     }
 
+    /// The engine and gateway may wake in either order. Removing the request
+    /// under the view lock makes expiry a single replayable decision.
+    pub(super) fn expire_tool_approval(&self, session: &LiveSession, sid: &str, view: &mut View, id: &str) {
+        if let Some(approval) = view.approvals.remove(id) {
+            approval.timeout.cancel();
+            approval.decline();
+            self.emit_locked(session, sid, view, "approval.settled",
+                json!({"prompt_id":id,"request_id":id,"status":"expired"}));
+        }
+    }
+
+    pub(super) fn end_tool_approvals(&self, session: &LiveSession, sid: &str, view: &mut View, status: &Value) {
+        let now = chrono::Utc::now().timestamp_millis();
+        let pending: Vec<_> = view.approvals.iter()
+            .filter(|(_, approval)| matches!(approval.action, ApprovalAction::Tool(_)))
+            .map(|(id, approval)| (id.clone(), approval.expires_ms <= now)).collect();
+        let mut cancelled = Vec::new();
+        for (id, expired) in pending {
+            if expired {
+                self.expire_tool_approval(session, sid, view, &id);
+            } else if let Some(approval) = view.approvals.remove(&id) {
+                approval.timeout.cancel();
+                approval.decline();
+                cancelled.push(id);
+            }
+        }
+        if !cancelled.is_empty() {
+            self.emit_locked(session, sid, view, "approval.cancelled", json!({
+                "session_id":sid,"stored_session_id":sid,"reason":status,
+                "cancelled_count":cancelled.len(),"request_ids":cancelled
+            }));
+        }
+    }
+
     /// Settle a live tool approval. The caller must speak for the actor, profile,
     /// session and generation that asked for the tool, or the approval stays
     /// pending and the tool never runs.
@@ -713,22 +751,24 @@ impl Shared {
         };
         let identity = live.identity.as_ref().ok_or_else(|| refusal_error(Refusal::ReadOnly, view))?;
         self.check_prompt_identity(id, view, workspace, identity, settler)?;
-        // The adapter may persist a reusable grant here. Never write it before
-        // the native actor and effect scope have been authorized.
-        before()?;
-        if let Some(Approval { action: ApprovalAction::Tool(answer), timeout, .. }) =
-            view.approvals.remove(request)
-        {
-            timeout.cancel();
-            if answer.try_send(approve).is_ok() {
-                self.emit_locked(
-                    session, id, view, "approval.settled",
-                    json!({"request_id":request,"prompt_id":request,"status":"resolved"}),
-                );
-                return Ok(true);
-            }
+        if approve && !live.payload["choices"].as_array().is_some_and(|options| options.iter().any(|c| c == "once")) {
+            return Err(RpcError::invalid("This request only offers Deny"));
         }
-        Ok(false)
+        // Record the channel decision only after the actor and scope checks.
+        before()?;
+        // The engine can stop waiting while the adapter commits. Keep the
+        // request for the expiry or turn-end handler if delivery lost that race.
+        let ApprovalAction::Tool(answer) = &live.action else { return Ok(false) };
+        if !live.tool_is_live() || answer.try_send(approve).is_err() {
+            return Ok(false);
+        }
+        live.timeout.cancel();
+        view.approvals.remove(request);
+        self.emit_locked(
+            session, id, view, "approval.settled",
+            json!({"request_id":request,"prompt_id":request,"status":"resolved"}),
+        );
+        Ok(true)
     }
 
     /// Upstream `request.answer`: deliver a result to an open server request

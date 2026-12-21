@@ -57,7 +57,7 @@ async fn a_scoped_controller_cannot_settle_an_operators_tool_approval() {
     {
         let mut view = super::lock(&session.view);
         view.approvals.insert("tool-once".into(), Approval {
-            payload: json!({"prompt_id":"tool-once"}),
+            payload: json!({"prompt_id":"tool-once","choices":["once","deny"]}),
             action: ApprovalAction::Tool(answer),
             tool: Some("get_current_time".into()),
             expires_ms: i64::MAX,

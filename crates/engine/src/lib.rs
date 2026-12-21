@@ -111,7 +111,7 @@ pub enum Event {
     Snapshot(History),
     Text(String),
     Warning(String),
-    Approval { call: ToolCall, answer: Sender<bool> },
+    Approval { call: ToolCall, answer: Sender<bool>, expires_ms: i64 },
     Clarification { question: String, choices: Vec<String>, answer: Sender<String> },
     Correction { text: String },
     /// A delegated child agent changed state (Agents page spawn tree).
@@ -1909,8 +1909,14 @@ fn messages_have_images(messages: &[Value]) -> bool {
 
 async fn request_approval(call: ToolCall, events: &Sender<Event>, timeout:u64) -> Result<bool> {
     let (answer, decision) = async_channel::bounded(1);
-    events.send(Event::Approval { call, answer }).await.context("Conversation window closed")?;
-    match tokio::time::timeout(Duration::from_secs(timeout), decision.recv()).await { Ok(decision)=>decision.context("Approval dialog closed"), Err(_)=>Ok(false) }
+    let duration = Duration::from_secs(timeout);
+    let expires_ms = chrono::Utc::now().timestamp_millis() + duration.as_millis() as i64;
+    let deadline = tokio::time::Instant::now() + duration;
+    events.send(Event::Approval { call, answer, expires_ms }).await.context("Conversation window closed")?;
+    match tokio::time::timeout_at(deadline, decision.recv()).await {
+        Ok(decision) => decision.context("Approval dialog closed"),
+        Err(_) => Ok(false),
+    }
 }
 fn denied() -> (bool, String) {
     (false, denial_result().to_string())

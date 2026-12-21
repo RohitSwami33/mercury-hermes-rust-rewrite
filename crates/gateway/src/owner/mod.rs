@@ -776,7 +776,9 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                             .context("invalid peer session")?;
                         let generation = params["generation"].as_u64().context("invalid peer generation")?;
                         let _operation = shared.admit_operation().map_err(|error| anyhow::Error::msg(error.message))?;
-                        let route = shared.peer_route_grant(session_id, generation, verb == "rust.hosted-room-ticket").await?;
+                        let route = shared.peer_route_grant(session_id, generation, verb == "rust.hosted-room-ticket")
+                            .await.map_err(|error| anyhow::anyhow!("{}: {}",
+                                error.data["reason"].as_str().unwrap_or("unavailable"), error.message))?;
                         let ticket = shared.tickets.issue_scoped(crate::permissions::Principal::peer(shared.profile_id.clone(), route))
                             .context("too_many_tickets")?;
                         Ok(ticket_reply(ticket))

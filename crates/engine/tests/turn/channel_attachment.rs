@@ -65,7 +65,7 @@ async fn channel_attachment_rechecks_access_and_file_tools_after_approval() {
         );
         let respond = async {
             while let Ok(event) = rx.recv().await {
-                if let Event::Approval { call, answer } = event {
+                if let Event::Approval { call, answer, .. } = event {
                     assert_eq!(call.name, "read_channel_attachment");
                     if case == "revoked" {
                         current.store(false, Ordering::Release);

@@ -162,6 +162,68 @@ async fn request_answer_settles_clarification_by_id_across_sessions() {
 }
 
 #[tokio::test]
+async fn request_answer_respects_deny_only_and_replays_one_expiry() {
+    let (_dir, gateway) = started_gateway().await;
+    let shared = &gateway.shared;
+    let sid = created_session(shared).await;
+    let live = shared.session(&sid).await.unwrap();
+    let first = peer(true);
+    first.subscribe(&live, &sid);
+    let identity = prompt_identity(shared, &live);
+    // Ordinary text received before the reset question is queued as a prompt.
+    let input = shared.dispatch("prompt.submit", &json!({
+        "session_id":sid,"text":"yes","submission_id":"before-reset","queued":true
+    }), &first).await.unwrap();
+    let (answer, decision) = async_channel::bounded(1);
+    let viewer = peer(true);
+    viewer.subscribe(&live, &sid);
+    let cursor = {
+        let mut view = lock(&live.view);
+        view.approvals.insert("reset".into(), Approval {
+            payload: json!({"prompt_id":"reset","choices":["deny"]}),
+            action: ApprovalAction::Tool(answer),
+            tool: Some("fixture_tool".into()),
+            expires_ms: i64::MAX,
+            timeout: CancellationToken::new(),
+            identity: Some(identity.clone()),
+        });
+        json!({"session_id":sid,"last_sequence":view.sequence,"replay_epoch":view.replay_epoch})
+    };
+    let answer = |choice: &str| json!({"id":"reset","result":{"choice":choice}});
+    for choice in ["yes", "once"] {
+        assert!(shared.dispatch("request.answer", &answer(choice), &first).await.is_err());
+    }
+    let allow = json!({"session_id":sid,"prompt_id":"reset","choice":"once",
+        "execution_generation":identity.execution_generation});
+    assert!(shared.dispatch("approval.respond", &allow, &first).await.is_err());
+    assert!(decision.try_recv().is_err());
+    first.unsubscribe(&live, &sid);
+    lock(&live.view).approvals.get_mut("reset").unwrap().expires_ms = 0;
+    shared.expire_tool_approval(&live, &sid, &mut lock(&live.view), "reset");
+    let next = peer(true);
+    next.subscribe(&live, &sid);
+    let late = shared.dispatch("request.answer", &answer("once"), &next).await.unwrap();
+    assert_eq!(late["status"], "expired");
+    shared.expire_tool_approval(&live, &sid, &mut lock(&live.view), "reset");
+    assert_eq!(decision.try_recv(), Ok(false));
+    assert!(decision.try_recv().is_err());
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), viewer.events.next()).await.unwrap();
+    let seen: Value = serde_json::from_str(&frame).unwrap();
+    let replay = shared.dispatch("session.events.since", &cursor, &next).await.unwrap();
+    assert_eq!(replay["events"], json!([seen["params"]]));
+    assert_eq!(seen["params"]["type"], "approval.settled");
+    assert_eq!(seen["params"]["payload"]["status"], "expired");
+    {
+        let mut view = lock(&live.view);
+        let row = view.authority.receipts.iter().find(|row| input["admission_id"] == row.id).unwrap();
+        assert_eq!((row.text.as_str(), row.status.as_str()), ("yes", "queued"));
+        view.running = false;
+    }
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn request_answer_settles_tool_approval_by_choice() {
     let (_dir, gateway) = started_gateway().await;
     let shared = &gateway.shared;
@@ -184,7 +246,7 @@ async fn request_answer_settles_tool_approval_by_choice() {
             view.approvals.insert(
                 id.into(),
                 Approval {
-                    payload: json!({"prompt_id": id}),
+                    payload: json!({"prompt_id": id,"choices":["once","deny"]}),
                     action: ApprovalAction::Tool(send),
                     tool: Some("fixture_tool".into()),
                     expires_ms: i64::MAX,
@@ -253,12 +315,30 @@ async fn request_answer_settles_tool_approval_by_choice() {
     .await
     .unwrap();
     assert_eq!(review, json!({"status": "expired"}));
+
+    // Closing the engine receiver during adapter persistence must leave the
+    // request available to the one expiry handler, without a resolved event.
+    let live = shared.session(&sid).await.unwrap();
+    let generation = lock(&live.view).generation;
+    let result = shared.answer_prompt_checked(&live, "tool-keep", generation, &crate::messaging::Response::Approve,
+        None, &crate::EffectActor::operator(None), || {
+            keep_recv.close();
+            Ok(())
+        });
+    assert_eq!(result.unwrap_err().data["reason"], "prompt_stale");
     {
         let session = shared.session(&sid).await.unwrap();
         let mut view = lock(&session.view);
         assert!(view.approvals.contains_key("identity-review"));
         assert!(view.approvals.contains_key("tool-keep"));
         assert!(!view.approvals.contains_key("tool-once"));
+        view.approvals.get_mut("tool-keep").unwrap().expires_ms = 0;
+        shared.end_tool_approvals(&live, &sid, &mut view, &json!("complete"));
+        shared.expire_tool_approval(&live, &sid, &mut view, "tool-keep");
+        let decisions: Vec<_> = view.replay_after(0)
+            .filter(|event| event["payload"]["request_id"] == "tool-keep").collect();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0]["payload"]["status"], "expired");
         view.running = false;
     }
     gateway.shutdown().await.unwrap();
