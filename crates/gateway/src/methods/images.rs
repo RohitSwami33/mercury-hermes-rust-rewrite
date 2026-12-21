@@ -12,6 +12,9 @@
 //! that may attach files to the session (members included, behind the
 //! `attach_files` publication gate `file.attach` uses).
 //!
+//! `pdf.attach` renders PDF pages through the optional stock document plugin and
+//! stages each page as an image under the same caps and route fence.
+//!
 //! Upstream `media.attach` / `media.attach_bytes` stage an audio clip the
 //! same way, beside the images and under the same route fence, member
 //! publication and caps, and `image.detach` removes a staged clip like any
@@ -20,6 +23,9 @@
 //! says otherwise is refused. Video is not staged here.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Upstream `_IMAGE_EXTENSIONS` (upstream `cli.py`). `.bmp` stays listed for
 /// parity; the Mercury attachment substrate derives media from magic bytes
@@ -667,6 +673,404 @@ impl Shared {
     }
 }
 
+// Upstream `pdf.attach`: render a PDF's pages to PNG through the optional
+// stock document plugin (which uses the host's `pdftoppm` renderer; a
+// missing renderer answers 5028) and queue each page as an image in the
+// session's staged set, exactly like `image.attach` / `image.attach_bytes`
+// stage one image. Core owns the attachment limits, staging, cleanup,
+// credentials and provider selection; the plugin only checks renderer
+// availability and renders pages. The host-`path` variant names a file on
+// this host, so it is local-native only; the base64 variant stages through
+// the session like `image.attach_bytes` (members behind the `attach_files`
+// publication gate). Every page is previewed and folded against the staged
+// caps before any page is captured, so a refused call stages nothing.
+// Renderer output and paths never reach error text.
+
+/// Upstream `_PDF_ATTACH_MAX_BYTES` / `_PDF_ATTACH_MAX_PAGES`.
+const PDF_MAX_PAGES: u32 = 25;
+const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(120);
+const RENDERER_MISSING: &str = "pdftoppm not installed (poppler-utils package required)";
+
+fn render_failed(message: &'static str) -> RpcError {
+    RpcError::new(5028, "render_failed", message)
+}
+
+/// Decode a base64 PDF payload under the PDF cap. An optional
+/// `data:application/pdf;base64,` wrapper and all whitespace are
+/// stripped, mirroring the image payload decoder; the cap refuses
+/// before decoding when the base64 text is already too long. Error
+/// texts are static apart from a byte count.
+fn decode_pdf_base64(raw: &str) -> std::result::Result<Vec<u8>, RpcError> {
+    let mut text = raw.trim();
+    if text
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("data:"))
+    {
+        let rest = &text[5..];
+        let valid = rest.find(',').is_some_and(|comma| {
+            let header = &rest[..comma];
+            const MIME: &str = "application/pdf";
+            const SUFFIX: &str = ";base64";
+            header.len() == MIME.len() + SUFFIX.len()
+                && header
+                    .get(..MIME.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(MIME))
+                && header
+                    .get(MIME.len()..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(SUFFIX))
+        });
+        if !valid {
+            return Err(RpcError::invalid("data is not valid base64"));
+        }
+        text = &rest[rest.find(',').unwrap() + 1..];
+    }
+    let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let cap = PDF_INLINE_MAX_BYTES;
+    let padding = cleaned.len() - cleaned.trim_end_matches('=').len();
+    if padding > 2 {
+        return Err(RpcError::invalid("data is not valid base64"));
+    }
+    if cleaned.len() > 4 * cap.div_ceil(3) {
+        let estimate = cleaned
+            .len()
+            .saturating_mul(3)
+            .saturating_div(4)
+            .saturating_sub(padding);
+        return Err(RpcError::invalid(format!(
+            "PDF too large ({estimate} bytes; cap is {} MiB)",
+            PDF_INLINE_MAX_BYTES / (1024 * 1024)
+        )));
+    }
+    let data = STANDARD
+        .decode(&cleaned)
+        .map_err(|_| RpcError::invalid("data is not valid base64"))?;
+    if data.is_empty() {
+        return Err(RpcError::invalid("decoded PDF is empty"));
+    }
+    if data.len() > cap {
+        return Err(RpcError::invalid(format!(
+            "PDF too large ({} bytes; cap is {} MiB)",
+            data.len(),
+            PDF_INLINE_MAX_BYTES / (1024 * 1024)
+        )));
+    }
+    if !data.starts_with(b"%PDF-") {
+        return Err(RpcError::invalid("payload is not a PDF"));
+    }
+    Ok(data)
+}
+
+/// Upstream `_pdf_page_range`: 1-based inclusive bounds under the
+/// per-call page cap. Only JSON integers count; floats and strings
+/// refuse instead of truncating.
+fn pdf_page_range(params: &Value) -> std::result::Result<(u32, u32), RpcError> {
+    let integer = |name: &str| -> std::result::Result<Option<u64>, RpcError> {
+        match params.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| RpcError::invalid("first_page and last_page must be integers")),
+        }
+    };
+    let first = integer("first_page")?.unwrap_or(1);
+    if first < 1 {
+        return Err(RpcError::invalid("first_page must be >= 1"));
+    }
+    let first = u32::try_from(first)
+        .map_err(|_| RpcError::invalid("page range exceeds cap of 25 pages per attach call"))?;
+    let last = match integer("last_page")? {
+        Some(last) => u32::try_from(last)
+            .map_err(|_| RpcError::invalid("page range exceeds cap of 25 pages per attach call"))?,
+        None => first.checked_add(PDF_MAX_PAGES - 1).ok_or_else(|| {
+            RpcError::invalid("page range exceeds cap of 25 pages per attach call")
+        })?,
+    };
+    if last < first {
+        return Err(RpcError::invalid("last_page must be >= first_page"));
+    }
+    if last - first + 1 > PDF_MAX_PAGES {
+        return Err(RpcError::invalid(
+            "page range exceeds cap of 25 pages per attach call",
+        ));
+    }
+    Ok((first, last))
+}
+
+/// Fold every previewed page against the staged caps the way
+/// sequential staging would, but before anything is captured: a page
+/// set that cannot fit whole refuses here and stages nothing.
+fn previews_fit(
+    session_dir: &Path,
+    staged: &BTreeMap<String, Attachment>,
+    previews: &[Attachment],
+) -> std::result::Result<BTreeMap<String, Attachment>, RpcError> {
+    let mut virtual_staged = staged.clone();
+    for preview in previews {
+        let key = preview
+            .blob_path(session_dir)
+            .to_string_lossy()
+            .into_owned();
+        if let Some(error) = crate::authority::staged_cap_error(&virtual_staged, &key, preview) {
+            return Err(error);
+        }
+        virtual_staged.insert(key, preview.clone());
+    }
+    Ok(virtual_staged)
+}
+
+struct PdfSource {
+    /// The PDF to render: the caller's host file (canonicalized) for
+    /// the path variant, the tempdir materialization for bytes.
+    render_path: PathBuf,
+    display_name: String,
+}
+
+impl Shared {
+    // Hold the same publication gate as an image upload for the entire batch.
+    fn stage_pdf_pages(
+        &self,
+        session: &Arc<LiveSession>,
+        peer: &Peer,
+        rendered: &[crate::stock_plugins::RenderedPage],
+        previews: &[Attachment],
+    ) -> std::result::Result<usize, RpcError> {
+        let summary = lock(&session.summary).clone();
+        let mut view = lock(&session.view);
+        crate::authority::require_attachment_route(&view, crate::peer_routes::initial_route_generation())?;
+        let mut created = Vec::new();
+        let result = self.member_session_publication(peer.member, &summary, &["view_session", "attach_files"], || {
+            let mut next = view.authority.clone();
+            next.staged = previews_fit(&session.dir, &next.staged, previews)?;
+            for (page, preview) in rendered.iter().zip(previews) {
+                let opened = std::fs::File::open(&page.path)
+                    .map_err(|_| RpcError::invalid("rendered PDF page could not be read"))?;
+                let data = Attachment::read_validated(&preview.name, opened)
+                    .map_err(|_| RpcError::invalid("rendered PDF page could not be read"))?;
+                let (attachment, fresh) = Attachment::capture_bytes_with_status(&session.dir, preview.name.clone(), &data)
+                    .map_err(|_| RpcError::internal("could not store rendered PDF page"))?;
+                if fresh { created.push(attachment.blob_path(&session.dir)); }
+                if attachment != *preview {
+                    return Err(RpcError::invalid("rendered PDF page changed before staging"));
+                }
+            }
+            if next.staged != view.authority.staged {
+                next.persist(&session.writer, None).map_err(RpcError::internal)?;
+                view.authority = next;
+            }
+            Ok(view.authority.staged.len())
+        });
+        if result.is_err() {
+            for path in created {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        result
+    }
+
+    /// Upstream `pdf.attach`: render the PDF's pages to PNG and queue
+    /// them as images for the next turn, staged through the same
+    /// session authority as `image.attach*`.
+    pub(super) async fn native_pdf_attach(&self, params: &Value, peer: &Peer) -> RpcResult {
+        let Some(plugin) = self.document_plugin else {
+            return Err(RpcError::new(
+                -32601,
+                "method_not_found",
+                "Method not implemented by the Rust gateway: pdf.attach",
+            ));
+        };
+        image_params(
+            params,
+            &[
+                "session_id",
+                "profile",
+                "path",
+                "content_base64",
+                "data",
+                "filename",
+                "first_page",
+                "last_page",
+            ],
+            &["session_id"],
+        )?;
+        let raw_path = optional_string(params, "path")?
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let raw_b64 = [
+            optional_string(params, "content_base64")?,
+            optional_string(params, "data")?,
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_owned);
+        if raw_path.is_none() && raw_b64.is_none() {
+            return Err(RpcError::invalid("path or content_base64 required"));
+        }
+        // The path variant reads a host file: local-native only, and
+        // refused before the session resolves or the filesystem is
+        // touched, exactly like `image.attach`.
+        if raw_b64.is_none()
+            && (peer.grant().is_some() || peer.member.is_some() || !peer.local_native)
+        {
+            return Err(RpcError::new(
+                4403,
+                "permission_denied",
+                "This needs the private profile client",
+            ));
+        }
+        let session = self.attached(params, peer).await?;
+        let (first_page, last_page) = pdf_page_range(params)?;
+        if !(plugin.available)() {
+            return Err(render_failed(RENDERER_MISSING));
+        }
+        let temp = tempfile::tempdir()
+            .map_err(|_| RpcError::internal("could not create a staging directory"))?;
+        let temp_dir = temp.path().to_owned();
+        let (source, rendered) = {
+            let dir = temp_dir.clone();
+            let params = params.clone();
+            tokio::task::spawn_blocking(move || {
+                let source = blocking_source(raw_path, raw_b64, &params, &dir)?;
+                let rendered = (plugin.render)(
+                    &source.render_path,
+                    &dir,
+                    first_page,
+                    last_page,
+                    PDF_RENDER_TIMEOUT,
+                )
+                .map_err(|error| render_failed(error.message))?;
+                Ok::<_, RpcError>((source, rendered))
+            })
+            .await
+            .map_err(|error| RpcError::internal(error.to_string()))??
+        };
+        // Preview every rendered page (bounded read, magic-byte
+        // validation, dimensions) before staging any of them.
+        let mut previews: Vec<Attachment> = Vec::with_capacity(rendered.len());
+        let mut dimensions: Vec<Option<(u32, u32)>> = Vec::with_capacity(rendered.len());
+        for page in &rendered {
+            let name = format!("pdf_p{}.png", page.page);
+            let opened = std::fs::File::open(&page.path)
+                .map_err(|_| RpcError::invalid("rendered PDF page could not be read"))?;
+            let data = Attachment::read_validated(&name, opened)
+                .map_err(|_| RpcError::invalid("rendered PDF page could not be read"))?;
+            let media = Attachment::validate_bytes(&name, &data)
+                .map_err(|_| RpcError::invalid("rendered PDF page is not a readable image"))?;
+            if media != "image/png" {
+                return Err(RpcError::invalid(
+                    "rendered PDF page is not a readable image",
+                ));
+            }
+            previews.push(
+                Attachment::preview_bytes(name, &data)
+                    .map_err(|_| RpcError::invalid("rendered PDF page is not a readable image"))?,
+            );
+            dimensions.push(image_dimensions(&data));
+        }
+        let _admissions = lock(&self.admissions);
+        self.require_admission()?;
+        let count = self.stage_pdf_pages(&session, peer, &rendered, &previews)?;
+        let mut pages: Vec<Value> = Vec::with_capacity(rendered.len());
+        for (index, (page, attachment)) in rendered.iter().zip(&previews).enumerate() {
+            let staged_path = attachment.blob_path(&session.dir).to_string_lossy().into_owned();
+            let mut entry = json!({
+                "path": staged_path,
+                "page": page.page,
+                "name": attachment.name.clone(),
+            });
+            if let Some((width, height)) = dimensions[index] {
+                entry["width"] = json!(width);
+                entry["height"] = json!(height);
+                let tiles = if width > 0 && height > 0 {
+                    usize::try_from(width).unwrap_or(usize::MAX).div_ceil(512)
+                        * usize::try_from(height).unwrap_or(usize::MAX).div_ceil(512)
+                } else {
+                    0
+                };
+                entry["token_estimate"] = json!(tiles * 85);
+            }
+            pages.push(entry);
+        }
+        let pages_attached = pages.len();
+        Ok(json!({
+            "attached": true,
+            "filename": source.display_name,
+            "pages_attached": pages_attached,
+            "pages": pages,
+            "count": count,
+            "text": format!(
+                "[User attached PDF: {} ({pages_attached} page(s))]",
+                source.display_name
+            ),
+        }))
+    }
+}
+
+/// Materialize the PDF to render and its display name. The bytes
+/// variant decodes under the PDF cap into the tempdir; the path
+/// variant canonicalizes the host file (so `pdftoppm` never sees a
+/// leading-dash relative path) after the regular-file, suffix, and
+/// size checks. Error texts are fixed: the caller's path never echoes.
+fn blocking_source(
+    raw_path: Option<String>,
+    raw_b64: Option<String>,
+    params: &Value,
+    temp_dir: &Path,
+) -> std::result::Result<PdfSource, RpcError> {
+    if let Some(raw) = raw_b64 {
+        let data = decode_pdf_base64(&raw)?;
+        let render_path = temp_dir.join("input.pdf");
+        std::fs::write(&render_path, &data)
+            .map_err(|_| RpcError::internal("could not stage the uploaded PDF"))?;
+        let filename = optional_string(params, "filename")?
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let display_name = match filename {
+            Some(name) => sanitize_image_name(name),
+            None => "uploaded.pdf".to_owned(),
+        };
+        return Ok(PdfSource {
+            render_path,
+            display_name,
+        });
+    }
+    let Some(raw) = raw_path else {
+        return Err(RpcError::invalid("path or content_base64 required"));
+    };
+    let meta = std::fs::metadata(&raw).map_err(|_| RpcError::invalid("PDF not found"))?;
+    if !meta.is_file() {
+        return Err(RpcError::invalid("PDF not found"));
+    }
+    let canonical = std::fs::canonicalize(&raw).map_err(|_| RpcError::invalid("PDF not found"))?;
+    let display_name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let is_pdf = canonical
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+    if !is_pdf {
+        return Err(RpcError::invalid("not a PDF file"));
+    }
+    if meta.len() > PDF_MAX_BYTES {
+        return Err(RpcError::invalid(format!(
+            "PDF too large ({} bytes; cap is {} MiB)",
+            meta.len(),
+            PDF_MAX_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(PdfSource {
+        render_path: canonical,
+        display_name: sanitize_image_name(&display_name),
+    })
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,4 +1160,72 @@ mod tests {
         assert_eq!(sanitize_image_name(".."), "attachment");
     }
 
+}
+
+#[cfg(test)]
+mod pdf_tests {
+    use super::*;
+
+    #[test]
+    fn page_range_defaults_and_caps() {
+        assert_eq!(pdf_page_range(&json!({})).unwrap(), (1, 25));
+        assert_eq!(pdf_page_range(&json!({"first_page":3})).unwrap(), (3, 27));
+        assert_eq!(
+            pdf_page_range(&json!({"first_page":2,"last_page":5})).unwrap(),
+            (2, 5)
+        );
+        assert!(pdf_page_range(&json!({"first_page":0})).is_err());
+        assert!(pdf_page_range(&json!({"first_page":5,"last_page":4})).is_err());
+        assert!(pdf_page_range(&json!({"first_page":1,"last_page":26})).is_err());
+        assert!(pdf_page_range(&json!({"first_page":1.5})).is_err());
+        assert!(pdf_page_range(&json!({"first_page":"1"})).is_err());
+        assert!(pdf_page_range(&json!({"last_page":true})).is_err());
+        assert!(pdf_page_range(&json!({"first_page":u64::MAX})).is_err());
+        assert!(pdf_page_range(&json!({"first_page":2,"last_page":u64::MAX})).is_err());
+        assert!(pdf_page_range(&json!({"first_page":u64::from(u32::MAX)})).is_err());
+        assert_eq!(
+            pdf_page_range(&json!({"first_page":null,"last_page":null})).unwrap(),
+            (1, 25)
+        );
+    }
+
+    #[test]
+    fn decode_refuses_non_pdf_and_bad_base64() {
+        let text = STANDARD.encode(b"not a pdf at all");
+        let refused = decode_pdf_base64(&text).unwrap_err();
+        assert_eq!(refused.message, "payload is not a PDF", "{refused:?}");
+        assert!(decode_pdf_base64("!!!").is_err());
+        assert!(decode_pdf_base64("").is_err());
+        let pdf = STANDARD.encode(b"%PDF-1.4 fixture");
+        assert!(decode_pdf_base64(&pdf).unwrap().starts_with(b"%PDF-"));
+        let wrapped = format!("data:application/pdf;base64,{pdf}");
+        assert!(decode_pdf_base64(&wrapped).is_ok());
+        let wrong_wrap = format!("data:image/png;base64,{pdf}");
+        assert!(decode_pdf_base64(&wrong_wrap).is_err());
+    }
+
+    #[test]
+    fn previews_fold_refuses_over_cap_sets_before_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = |seed: u8, size: usize| {
+            let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+            data.resize(size.max(8), seed);
+            Attachment::preview_bytes("page.png".into(), &data).unwrap()
+        };
+        let previews: Vec<Attachment> = (0..3).map(|index| png(index, 3 * 1024 * 1024)).collect();
+        // Two 3 MiB pages fit the 8 MiB combined cap; the third does not.
+        assert!(previews_fit(dir.path(), &BTreeMap::new(), &previews[..2]).is_ok());
+        let refused = previews_fit(dir.path(), &BTreeMap::new(), &previews).unwrap_err();
+        assert!(refused.message.contains("combined limit"), "{refused:?}");
+        // Identical pages fold to one staged snapshot, never a refusal.
+        let duplicate = png(7, 1024);
+        assert!(
+            previews_fit(
+                dir.path(),
+                &BTreeMap::new(),
+                &[duplicate.clone(), duplicate]
+            )
+            .is_ok()
+        );
+    }
 }

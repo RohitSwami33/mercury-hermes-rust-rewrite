@@ -422,6 +422,7 @@ impl Mercury {
             if self.connections.config.mode != connections::Mode::Local {
                 self.chat.scope = summary.project_id.clone();
                 self.chat.scopes_available = self.chat.scope.is_some();
+                self.chat.roster_audience = summary.roster_audience.clone();
             }
             self.open_gateway_chat(summary);
         } else {
@@ -707,6 +708,18 @@ impl Mercury {
         self.approvals.clear(); self.subagents.clear(); self.rebuild_markdown(); self.terminal.clear_context(); self.slash.invalidate();
         self.open_gateway_chat(summary);
     }
+    pub(super) fn open_remote_roster_on_profile(&mut self, profile: &str, summary: SessionSummary) {
+        if self.running || self.draft_files.pending > 0 {
+            self.note(tr("Wait for the current work before switching chats."));
+            return;
+        }
+        if !self.connections.stock_profiles.iter().any(|candidate| candidate.name == profile) {
+            return;
+        }
+        if let Err(error) = self.save_draft() { self.error(error); return; }
+        self.connections.select_agent(profile);
+        self.route_to_chat(Some(summary));
+    }
     pub(super) fn close_deleted_roster(&mut self) {
         let directory=self.current.as_ref().map(|current|current.directory.clone());
         if let Some(detach)=self.chat.detach.take(){detach.cancel();}
@@ -910,6 +923,9 @@ impl Mercury {
     /// draft; a transcript resend hands over the old turn's own references.
     pub(super) fn submit_gateway_message(&mut self, prompt: String, files: Vec<mercury_engine::Attachment>, origin: Origin) -> Task<Message> {
         if self.chat.submitting {
+            return Task::none();
+        }
+        if self.slash.history_busy == Some(self.run_id) {
             return Task::none();
         }
         if !self.chat.ready && !self.chat.pause.active() {

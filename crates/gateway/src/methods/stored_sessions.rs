@@ -123,7 +123,12 @@ impl Shared {
             }
             let cwd = workspace_target(params)?;
             let project = self.authorize_workspace_destination(peer, &cwd, &["create_session", "set_session_cwd"])?;
-            Some((cwd, project))
+            let requested = optional_string(params, "expected_project_id")?;
+            if let (Some(expected), Some(allowed)) = (requested, project.as_deref())
+                && expected != allowed {
+                return Err(RpcError::invalid("The destination project changed"));
+            }
+            Some((cwd, project.or_else(|| requested.map(str::to_owned))))
         } else {
             None
         };

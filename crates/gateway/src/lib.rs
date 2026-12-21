@@ -265,6 +265,7 @@ pub struct GatewayConfig {
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
     pub worker_plugin: Option<stock_plugins::WorkerPlugin>,
+    pub document_plugin: Option<stock_plugins::DocumentPlugin>,
     pub optimization_plugin: Option<OptimizationPlugin>,
     pub peer_adapter: Option<peer_adapter::Loader>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
@@ -296,6 +297,7 @@ impl GatewayConfig {
             stock_adapters: Vec::new(),
             teams_plugin: None,
             worker_plugin: None,
+            document_plugin: None,
             optimization_plugin: None,
             peer_adapter: None,
             messaging_audio: None,
@@ -653,6 +655,7 @@ impl Gateway {
             optimization_plugin: config.optimization_plugin,
             worker_plugin: config.worker_plugin,
             forward: adapter.forward,
+            document_plugin: config.document_plugin,
             token: config.token,
             address,
             listen: bound,
@@ -883,6 +886,7 @@ struct Shared {
     forward: Option<peer_adapter::Forward>,
     optimization_plugin: Option<OptimizationPlugin>,
     worker_plugin: Option<stock_plugins::WorkerPlugin>,
+    document_plugin: Option<stock_plugins::DocumentPlugin>,
     authority_epoch: u64,
     hosted_rooms: bool,
     profile_id: String,
@@ -2093,8 +2097,29 @@ impl Shared {
             })
     }
 
+    fn discover(&self, peer: &Peer) -> Value {
+        let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
+        let methods: Vec<_> = static_methods()
+            .filter(|method| self.discovers_static_method(method))
+            .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
+            .chain(self.forward.as_ref().map(|_| "a2a.forward"))
+            .map(str::to_owned)
+            .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
+            .chain(self.worker_methods(peer).iter().copied().map(str::to_owned))
+            .filter(|method| peer.advertises(method)).filter(|method| self.allows_method(peer, method)).collect();
+        let mut result = json!({"implementation":"mercury","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
+            "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]});
+        if methods.iter().any(|method| method == "pdf.attach") {
+            result["pdf.attach"] = json!({"max_inline_bytes":methods::PDF_INLINE_MAX_BYTES,
+                "max_path_bytes":methods::PDF_MAX_BYTES});
+        }
+        result
+    }
+
     fn discovers_static_method(&self, method: &str) -> bool {
-        self.auth.teams.installed() || !teams::METHODS.contains(&method)
+        (self.auth.teams.installed() || !teams::METHODS.contains(&method))
+            && (method != "pdf.attach"
+                || self.document_plugin.is_some_and(|plugin| (plugin.available)()))
     }
 
     async fn worker_or_profile_method(
@@ -2178,19 +2203,7 @@ impl Shared {
                 }
                 Ok(result)
             },
-            "rpc.discover" => {
-                let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
-                let methods: Vec<_> = static_methods()
-                    .filter(|method| self.discovers_static_method(method))
-                    .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
-                    .chain(self.forward.as_ref().map(|_| "a2a.forward"))
-                    .map(str::to_owned)
-                    .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
-                    .chain(self.worker_methods(peer).iter().copied().map(str::to_owned))
-                    .filter(|method| peer.advertises(method)).filter(|method| self.allows_method(peer, method)).collect();
-                Ok(json!({"implementation":"mercury","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
-                    "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
-            }
+            "rpc.discover" => Ok(self.discover(peer)),
             "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true,
                 "client_mcp":client_mcp_enabled(peer),
                 "hosted_room_execution":self.can_execute_hosted_rooms(peer).await})),

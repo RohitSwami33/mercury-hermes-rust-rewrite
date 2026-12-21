@@ -8,6 +8,9 @@ use tokio::sync::{Notify, oneshot};
 
 type Requests = Arc<Mutex<Vec<Value>>>;
 
+#[path = "turn/channel_attachment.rs"]
+mod channel_attachment;
+
 #[tokio::test]
 async fn external_connector_revocation_keeps_the_advertised_prefix_until_refresh() {
     use mercury_engine::{connector, settings::ProfileSettings};
@@ -651,8 +654,12 @@ async fn fake_model(State(requests): State<Requests>, Json(body): Json<Value>)
 }
 
 async fn setup() -> (Config, Requests) {
+    setup_with(post(fake_model)).await
+}
+
+async fn setup_with(model: axum::routing::MethodRouter<Requests>) -> (Config, Requests) {
     let seen = Requests::default();
-    let server = Router::new().route("/v1/chat/completions", post(fake_model)).with_state(seen.clone());
+    let server = Router::new().route("/v1/chat/completions", model).with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, server).await.unwrap(); });

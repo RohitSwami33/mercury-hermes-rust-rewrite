@@ -5639,6 +5639,7 @@ dependencies = [
  "mercury-engine",
  "mercury-gateway",
  "mercury-library",
+ "mercury-onboarding-plugin",
  "mercury-reliquary-plugin",
  "mercury-telegram",
  "mercury-video-plugin",
@@ -5782,6 +5783,7 @@ dependencies = [
  "mercury-kanban-plugin",
  "mercury-library",
  "mercury-optimization-plugin",
+ "mercury-pdf-plugin",
  "mercury-reliquary-plugin",
  "mercury-signal-plugin",
  "mercury-slack-plugin",
@@ -5910,7 +5912,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-onboarding-plugin"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "mercury-optimization-plugin"
+version = "0.4.0"
+
+[[package]]
+name = "mercury-pdf-plugin"
 version = "0.4.0"
 
 [[package]]
