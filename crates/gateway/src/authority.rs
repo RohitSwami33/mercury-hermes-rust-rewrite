@@ -6,6 +6,8 @@ mod batch;
 pub(crate) use background::Submitter;
 pub(super) use batch::Claim;
 mod recovery;
+mod receipt;
+pub(super) use receipt::Receipt;
 use group::GroupMember;
 use crate::peer_routes::{
     PeerAdmission, PeerIdentity, PeerRouteGrant, RouteHandoff, SessionRoute,
@@ -38,93 +40,6 @@ pub(super) struct ChannelExecution {
     pub first_tool_feedback: Option<messaging::FirstToolFeedback>,
     #[serde(skip)]
     pub approval_context: Option<messaging::ToolApprovalContext>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Receipt {
-    pub(super) id: String,
-    pub(super) input_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) loop_occurrence: Option<LoopOccurrence>,
-    pub(super) text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    original_text_digest: Option<[u8; 32]>,
-    pub(super) attachments: Vec<Attachment>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rewound_attachments_digest: Option<[u8; 32]>,
-    pub(super) model: String,
-    pub(super) options: GenerationOptions,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) admitted_endpoint: Option<provider_catalog::ModelEndpoint>,
-    sequence: u64,
-    pub(super) generation: u64,
-    #[serde(default = "initial_route_generation", skip_serializing_if = "is_initial_route_generation")]
-    pub(super) route_generation: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) peer_admission: Option<PeerAdmission>,
-    /// A connection may lend the executing turn tools, never a restart or a retry.
-    #[serde(skip)]
-    pub(super) client_turn: Option<ClientTurn>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    owner_epoch: Option<u64>,
-    /// An interrupting send's own admission: it takes the next execution slot ahead of
-    /// older queued work. Parking releases that claim, because the queue it claimed against
-    /// was suspended; the admission is still a replacement and still runs alone.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) priority: bool,
-    /// The admission replaced a running turn, so it never joins another prompt's batch.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) replacement: bool,
-    pub(super) status: String,
-    pub(super) outcome: Option<String>,
-    pub(super) result: Option<Value>,
-    pub(super) turn_index: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    legacy_turn_hint: Option<usize>,
-    pub(super) admitted_ns: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) committed_ns: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) python_selection: Option<python_memory::PythonSelection>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) python_delivery: Option<python_memory::PythonDelivery>,
-    #[serde(default)]
-    pub(super) unattended: bool,
-    /// Distinguish new internal jobs from older RPCs that also ran as `delegated`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    internal_background: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) model_route_pinned: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) channel: Option<ChannelExecution>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) capture: Option<PendingMemoryCapture>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) memory_retention: Option<mercury_engine::memory_capture::MemoryRetentionBinding>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) ordinary_chat: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) group: Option<GroupMember>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) member_turn: Option<teams::MemberTurn>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) verified_login: Option<auth::mercury::VerifiedLogin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) governed_memory: Option<governed_memory::ProtectedRoute>,
-    /// Who asked for this turn and where it runs. Recorded at admission so every
-    /// later effect the owner performs for it, including after restart, can prove
-    /// which profile, session, workspace, actor and generation it speaks for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) actor: Option<EffectActor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) workspace: Option<String>,
-    /// The member this background submission speaks for, recorded from the credential
-    /// that submitted it. The claim rechecks it; a submission ID never proves it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) submitter: Option<Submitter>,
-    /// Only the session's own workspace travels with a restored profile.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    session_workspace: bool,
 }
 
 fn session_workspace(cwd: Option<&Path>, dir: &Path) -> bool {
