@@ -233,12 +233,12 @@ impl Authority {
             unattended: receipt.unattended,
         };
         if Self::produced(receipt) {
-            // A scheduled run or a webhook delivery keeps its own execution: its provider
-            // binding, delivery receipt and unattended policy belong to that run.
+            // Scheduled runs and webhook deliveries have individual receipts.
+            // Each inbound request also needs its own answer and usage.
             let own_execution = receipt
                 .input_id
                 .as_deref()
-                .is_none_or(|id| id.starts_with("cron:") || id.starts_with("webhook:"));
+                .is_none_or(|id| id.starts_with("cron:") || id.starts_with("webhook:") || id.starts_with("inbound:"));
             if receipt.model_route_pinned == Some(true) || own_execution {
                 return None;
             }

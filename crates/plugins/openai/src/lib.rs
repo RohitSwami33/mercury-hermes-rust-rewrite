@@ -264,11 +264,10 @@ fn completion_request_key(headers: &HeaderMap) -> Result<Option<String>, ApiErro
     Ok(idempotency_key)
 }
 
-async fn chat_completions_inner(
-    shared: Service,
+fn submission(
     headers: &HeaderMap,
     body: Result<Json<Value>, JsonRejection>,
-) -> Result<Response, ApiError> {
+) -> Result<Submission, ApiError> {
     let body = completion_body(body)?;
     let Some(body) = body.as_object() else {
         return Err(ApiError::invalid(
@@ -290,21 +289,24 @@ async fn chat_completions_inner(
         ));
     };
     let parsed = parse_messages(messages)?;
-    let prompt_text = parsed.prompt_text();
-    let continuation = continuation_session(headers)?;
-    let idempotency_key = completion_request_key(headers)?;
+    Ok(Submission {
+        session: continuation_session(headers)?,
+        key: completion_request_key(headers)?,
+        requested_model,
+        prompt: parsed.prompt_text(),
+        images: parsed.prompt_images,
+        history: parsed.pairs,
+    })
+}
 
+async fn chat_completions_inner(
+    shared: Service,
+    headers: &HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let input = submission(headers, body)?;
     let created = now();
-    let finished = shared
-        .submit(Submission {
-            session: continuation,
-            key: idempotency_key,
-            requested_model,
-            prompt: prompt_text,
-            images: parsed.prompt_images,
-            history: parsed.pairs,
-        })
-        .await?;
+    let finished = shared.submit(input).await?;
     let completion_id = format!("chatcmpl-{}", finished.id);
     let session_id = finished.session_id;
     let model = finished.model;

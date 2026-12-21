@@ -1888,7 +1888,10 @@ pub mod inbound {
             };
             let model = lock(&session.config).model.clone();
             check_model(&model, requested_model.as_deref())?;
+            // Release decoded payloads before waiting for the queued turn.
+            drop(history);
             let attachments = capture_images(&session.dir, &images)?;
+            drop(images);
             shared
                 .submit_background_attachments(
                     session.clone(),

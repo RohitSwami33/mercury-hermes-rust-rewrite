@@ -200,6 +200,23 @@ mod tests {
     }
 
     #[test]
+    fn inbound_completions_keep_distinct_prompts_and_replies() {
+        let inbound = |id: &str, key: &str| {
+            let mut row = producer(id, id);
+            row.input_id = Some(key.into());
+            row.unattended = true;
+            row.internal_background = true;
+            row.model_route_pinned = Some(false);
+            row
+        };
+        let first = inbound("first", "inbound:idem:one");
+        let second = inbound("second", "inbound:two");
+        let mut authority = queue(vec![first, second]);
+        assert_eq!(ids(&claim(&mut authority)), ["first"]);
+        assert_eq!(authority.receipts[1].status, "queued");
+    }
+
+    #[test]
     fn scheduled_results_keep_their_own_execution() {
         let mut pinned = producer("b", "job");
         pinned.model_route_pinned = Some(true);
