@@ -1,6 +1,8 @@
 //! Optional A2A v1 transport. Mercury owns admission, authorization and task state.
 mod inbound;
 mod outbound;
+#[cfg(test)]
+mod tests;
 
 use a2a::{
     AgentCapabilities, AgentCard, AgentInterface, AgentSkill, HttpAuthSecurityScheme,
