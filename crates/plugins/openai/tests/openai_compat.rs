@@ -672,6 +672,7 @@ async fn idempotency_key_changed_history_fails_without_mutating_the_transcript()
     let body: Value = changed.json().await.unwrap();
     assert_openai_error(&body, "invalid_request_error");
     assert_eq!(body["error"]["code"], "admission_conflict");
+    assert_eq!(body["error"]["param"], "Idempotency-Key");
     assert_eq!(provider.requests.load(Ordering::Relaxed), calls_after_first);
 
     let seen = transcript_seen_by_provider(&client, &gateway, &provider, &session_id).await;

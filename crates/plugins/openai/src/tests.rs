@@ -159,6 +159,19 @@ fn accepts_valid_image_parts_on_user_messages_only() {
 }
 
 #[test]
+fn accepts_double_padding_and_enforces_the_image_count_per_message() {
+    // One-pixel GIF, small enough that only the image count can reach its limit.
+    let url = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    let image = json!({"type": "image_url", "image_url": {"url": url}});
+    let submit = |count| messages(json!([{"role": "user", "content": vec![image.clone(); count]}]));
+    let accepted = submit(MAX_ATTACHMENTS).unwrap();
+    assert_eq!(accepted.prompt_images.len(), MAX_ATTACHMENTS);
+    assert_eq!(accepted.prompt_images[0].media_type, "image/gif");
+    let refused = submit(MAX_ATTACHMENTS + 1).unwrap_err();
+    assert_eq!(refused.code.as_deref(), Some("too_many_images"));
+}
+
+#[test]
 fn refuses_oversize_unsupported_and_mismatched_image_parts() {
     use base64::Engine as _;
     let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
