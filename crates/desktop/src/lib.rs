@@ -1060,9 +1060,22 @@ impl Mercury {
     /// reply it names. Both wait for a loading attachment, so no file is left behind. Idle, both
     /// are the ordinary send: a slash command is answered here and a prompt the sign-up flow
     /// holds stays held, so neither may reach the provider as gateway text.
+    /// Whether a running reply can be replaced right now: the connection speaks the interrupting
+    /// admission, and the running turn named the admission an interruption would stop.
+    fn can_interrupt(&self) -> bool {
+        self.running
+            && self.chat.active_admission.is_some()
+            && self.chat.connection.as_ref().is_some_and(|connection| !connection.is_stock())
+    }
     fn deliver_from_composer(&mut self, delivery: chat_view::Delivery) -> Task<Message> {
         let prompt = self.composer.text().trim().to_owned();
-        if delivery == chat_view::Delivery::Interrupt && self.running { return self.submit_gateway_interrupt(prompt); }
+        if delivery == chat_view::Delivery::Interrupt && self.running {
+            if !self.can_interrupt() {
+                self.note(tr("This reply cannot be interrupted. Wait for it to finish, or queue the message."));
+                return Task::none();
+            }
+            return self.submit_gateway_interrupt(prompt);
+        }
         if !self.running { return self.send(); }
         if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before queueing.")); return Task::none(); }
         self.submit_gateway(prompt)

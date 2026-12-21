@@ -878,7 +878,16 @@ impl Mercury {
             self.note(tr("Wait for the attachment to finish before queueing."));
             return Task::none();
         }
+        // A stock gateway has no interrupting admission: Send now is refused, never queued.
+        if self.chat.connection.as_ref().is_some_and(|conn| conn.is_stock()) {
+            self.note(tr("This reply cannot be interrupted. Wait for it to finish, or queue the message."));
+            return Task::none();
+        }
         let target = self.chat.active_admission.clone().filter(|_| self.running);
+        if self.running && target.is_none() {
+            self.note(tr("This reply cannot be interrupted. Wait for it to finish, or queue the message."));
+            return Task::none();
+        }
         let files = self.draft_files.files.clone();
         self.submit_gateway_message(prompt, files, Origin::Composer, target)
     }
@@ -930,8 +939,6 @@ impl Mercury {
         else {
             return Task::none();
         };
-        // A stock gateway has no interruption admission, so its send stays an ordinary one.
-        let interrupt = interrupt.filter(|_| !conn.is_stock());
         let mut params = json!({"session_id":sid,"text":prompt});
         if !files.is_empty() {
             params["attachments"] = json!(files);
@@ -962,8 +969,9 @@ impl Mercury {
             params["client_provider"] = json!(provider.base_url);
         }
         // An idle retry of an uncertain interrupt goes back out as that interrupt, naming its target.
-        let interrupt = interrupt
-            .or_else(|| retry_interrupt(self.chat.pending.as_ref(), &params, origin, self.running));
+        let interrupt = interrupt.or_else(|| {
+            retry_interrupt(self.chat.pending.as_ref(), &params, origin, self.running, conn.is_stock())
+        });
         // A retry keeps the turn its interrupted submission named: replaying that receipt must
         // never stop the turn which replaced it.
         let interrupt = interrupt.map(|target| kept_target(self.chat.pending.as_ref(), &params, origin, &target));

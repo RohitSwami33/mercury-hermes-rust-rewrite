@@ -46,8 +46,9 @@ pub(crate) fn retry_interrupt(
     params: &Value,
     origin: Origin,
     running: bool,
+    stock: bool,
 ) -> Option<String> {
-    if running {
+    if running || stock {
         return None;
     }
     let pending = pending.filter(|pending| pending.interrupts() && pending.same_submission(params, origin))?;

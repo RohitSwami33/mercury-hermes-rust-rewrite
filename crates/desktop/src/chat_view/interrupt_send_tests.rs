@@ -471,15 +471,19 @@ fn a_queued_send_keeps_its_identity_across_offline_and_reconnect() {
             assert_eq!(app.draft_files.files.len(), 1, "with its attachment");
             assert_eq!(app.chat.pending.as_ref().map(|p| p.id.clone()), Some(first_id.clone()),
                 "the restore does not drop the admission");
-            app.chat.active_admission = Some("turn-two".into()); // a new reply is running now
-
-            // Switching delivery after the reconnect is still refused, and the unchanged retry
-            // replays the queued admission instead of minting a second one.
+            // The snapshot names no started admission, so Send now has nothing it could stop: it
+            // is refused with feedback and keeps the draft, the file and the uncertain receipt.
+            assert!(!app.can_interrupt(), "a reply without a started admission cannot be interrupted");
             let _switch = app.update(Message::Submit(Delivery::Interrupt));
+            assert!(!app.chat.submitting, "Send now does not fall back to retrying the queue");
             assert_eq!(app.chat.pending.as_ref().unwrap().id, first_id, "no second identity");
-            assert!(!app.chat.pending.as_ref().unwrap().interrupts());
+            assert!(!app.chat.pending.as_ref().unwrap().interrupts(), "the queued submission is not repurposed");
             assert_eq!(app.banner.as_ref().map(|b| b.text.as_str()),
-                Some(tr("Your last message is still being confirmed. Retry it, or edit it to send something new.")));
+                Some(tr("This reply cannot be interrupted. Wait for it to finish, or queue the message.")));
+            assert_eq!(app.composer.text().trim(), "keep this", "the draft stays");
+            assert_eq!(app.draft_files.files.len(), 1, "and its attachment");
+
+            // The unchanged retry replays the queued admission instead of minting a second one.
             let _retry = app.update(Message::Submit(Delivery::Queue));
             let pending = app.chat.pending.as_ref().unwrap();
             assert_eq!(pending.id, first_id, "the retry replays the queued admission");
@@ -540,22 +544,111 @@ fn a_refused_interrupt_keeps_the_reply_draft_and_files() {
 }
 
 #[test]
-fn the_composer_offers_send_now_only_while_a_reply_runs() {
+fn the_composer_offers_send_now_only_while_a_reply_can_be_replaced() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
         let label = crate::tr_format!("Send now", "立即发送", "立即傳送");
         let texts = |app: &Mercury, payload: bool, show_stop: bool| {
             crate::interaction_tests::element_texts(
                 app.portal_composer(iced::widget::Space::new().into(), payload, show_stop))
         };
+        app.chat.connection = Some(remote::Connection::new(root.clone(), remote::Route::Local, app.config.clone()));
         app.running = true;
+        app.chat.active_admission = Some("turn-one".into());
         assert!(texts(&app, true, false).iter().any(|text| text == &label),
-            "a running reply offers the interrupt beside Queue");
+            "a running reply with a started admission offers the interrupt beside Queue");
+        let composer = app.portal_composer(iced::widget::Space::new().into(), true, false);
+        assert!(matches!(crate::interaction_tests::click_label(composer, &label).as_slice(),
+            [Message::Submit(Delivery::Interrupt)]), "Send now asks for an interrupting delivery");
+
+        app.chat.active_admission = None;
+        assert!(!texts(&app, true, false).iter().any(|text| text == &label),
+            "without a started admission there is nothing an interrupt could stop");
+
+        app.chat.active_admission = Some("turn-one".into());
+        app.chat.connection = Some(remote::Connection::new(root.clone(), remote::Route::Remote {
+            origin: "http://127.0.0.1:9".into(), stock_base: Some("http://127.0.0.1:9".into()), profile: None,
+            token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
+        }, app.config.clone()));
+        assert!(!texts(&app, true, false).iter().any(|text| text == &label),
+            "a stock gateway has no interrupting admission to offer");
+
+        app.chat.connection = Some(remote::Connection::new(root, remote::Route::Local, app.config.clone()));
         app.running = false;
         assert!(!texts(&app, true, false).iter().any(|text| text == &label),
             "nothing is replaced while the chat is idle");
         app.running = true;
         assert!(!texts(&app, false, true).iter().any(|text| text == &label),
             "an empty draft has nothing to send now");
+    });
+}
+
+#[test]
+fn an_interrupt_without_a_started_admission_sends_nothing() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let (mut app, _boot) = Mercury::new();
+            let (conn, host) = attach(&mut app, "replace this", Some("layout.txt")).await;
+            app.running = true; // a reply is streaming, but no admission has started yet
+
+            assert!(!app.can_interrupt(), "a reply without an admission has nothing to stop");
+            let _send = app.update(Message::Submit(Delivery::Interrupt));
+            assert!(!app.chat.submitting, "Send now sends nothing when it cannot stop the reply");
+            assert!(app.chat.pending.is_none(), "and journals no submission");
+            assert_eq!(app.banner.as_ref().map(|b| b.text.as_str()),
+                Some(tr("This reply cannot be interrupted. Wait for it to finish, or queue the message.")));
+            assert_eq!(app.composer.text().trim(), "replace this", "the draft stays");
+            assert_eq!(app.draft_files.files.len(), 1, "and its attachment");
+            conn.close();
+            host.shutdown().await.unwrap();
+        });
+    });
+}
+
+#[test]
+fn a_stock_gateway_refuses_an_interrupt_and_keeps_the_draft() {
+    use axum::{Json, Router, extract::WebSocketUpgrade, routing::{get, post}};
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let router = Router::new()
+                    .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket":"fixture"})) }))
+                    .route("/api/ws", get(|ws: WebSocketUpgrade| async move {
+                        ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
+                            while socket.recv().await.is_some() {}
+                        })
+                    }));
+                axum::serve(listener, router).await.unwrap();
+            });
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            gateway_oauth::save_stock_fixture_login(&root, &origin);
+            app.connections.config.mode = connections::Mode::Remote;
+            app.connections.config.url.clone_from(&origin);
+            app.refresh_gateway_route();
+            let connection = app.chat.connection().unwrap();
+            assert!(connection.is_stock(), "the fixture speaks the stock gateway's dialect");
+            connection.connect().await.unwrap();
+            let key = connection.route.view_key().unwrap();
+            let summary = remote::remote_summary(&root, &key, &json!({"id":"stock","title":"Stock chat"})).unwrap();
+            app.open_gateway_chat(summary);
+            app.chat.ready = true;
+            app.composer = text_editor::Content::with_text("replace this");
+            app.running = true;
+            app.chat.active_admission = Some("turn-one".into());
+
+            assert!(!app.can_interrupt(), "a stock gateway has no interrupting admission");
+            let _send = app.update(Message::Submit(Delivery::Interrupt));
+            assert!(!app.chat.submitting, "Send now sends nothing on a stock gateway");
+            assert!(app.chat.pending.is_none(), "and never queues the send as a substitute");
+            assert_eq!(app.banner.as_ref().map(|b| b.text.as_str()),
+                Some(tr("This reply cannot be interrupted. Wait for it to finish, or queue the message.")));
+            assert_eq!(app.composer.text().trim(), "replace this", "the draft stays");
+            connection.close();
+            server.abort();
+        });
     });
 }

@@ -1138,7 +1138,7 @@ impl Mercury {
             button(icon("add", 16, muted)).padding(4).style(quiet_button).on_press(Message::ToggleAttach),
             microphone, Space::new().width(Fill),
         ];
-        if self.running && has_payload {
+        if self.can_interrupt() && has_payload {
             foot = foot.push(send_now);
         }
         let foot = foot.push(send).spacing(8).align_y(Alignment::Center);
