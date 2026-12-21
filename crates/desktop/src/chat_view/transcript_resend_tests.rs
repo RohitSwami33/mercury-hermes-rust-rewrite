@@ -387,7 +387,8 @@ fn reply_pause_events_follow_the_gateway_and_drop_with_the_chat() {
         assert!(app.chat.pending.is_some(), "a held message survives the gateway restart");
         app.chat.pause = Default::default();
         let _ = app.gateway_update(remote::Update::Offline("gone".into()));
-        assert!(app.chat.pending.is_none());
+        assert_eq!(app.chat.pending.as_ref().map(|p| p.id.as_str()), Some("held"),
+            "an uncertain admission keeps its identity across the drop, paused or not");
 
         let group = mercury_library::RosterAudience::Group { group_id: "g1".into() };
         app.open_gateway_chat(summary.clone());

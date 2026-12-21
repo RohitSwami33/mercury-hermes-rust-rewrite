@@ -194,7 +194,7 @@ mod tests {
         let (answer, decided) = async_channel::bounded(1);
         let identity = crate::socket_tests::prompt_identity(&gateway.shared, &session);
         lock(&session.view).approvals.insert("1-tool".into(), Approval {
-            payload: json!({"prompt_id":"1-tool"}), tool: Some("terminal".into()),
+            payload: json!({"prompt_id":"1-tool","choices":["once","deny"]}), tool: Some("terminal".into()),
             expires_ms: chrono::Utc::now().timestamp_millis() + 300_000, timeout: CancellationToken::new(), identity: Some(identity),
             action: ApprovalAction::Tool(answer),
         });

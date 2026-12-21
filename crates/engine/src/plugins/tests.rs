@@ -637,7 +637,7 @@ def register(ctx):
     let confirm = async |allow: bool| {
         let approval = async {
             while let Ok(event) = reader.recv().await {
-                if let crate::Event::Approval { call, answer } = event {
+                if let crate::Event::Approval { call, answer, .. } = event {
                     let review: Value = serde_json::from_str(&call.arguments).unwrap();
                     assert_eq!(review["arguments"], json!({}));
                     assert_eq!(review["plugin_approval"], json!(["Confirm this plugin action"]));

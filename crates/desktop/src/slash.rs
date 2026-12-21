@@ -748,7 +748,7 @@ fn send_command_prompt(app: &mut Mercury, prompt: String, from_composer: bool, q
     if from_composer {
         app.composer = text_editor::Content::with_text(&prompt);
         app.slash.reset_picker();
-        app.update(if queued { Message::QueueCurrent } else { Message::Send })
+        app.update(if queued { Message::Submit(crate::chat_view::Delivery::Queue) } else { Message::Send })
     } else if queued && app.running {
         app.submit_gateway_prompt(prompt, false)
     } else {

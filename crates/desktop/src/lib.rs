@@ -489,7 +489,7 @@ enum Message {
     Attachment(attachments::Action),
     ToggleBackdrop, BackdropLoaded(Result<iced::widget::image::Handle,String>),
     DraftIdle(u64), IntroSize(iced::Size),
-    QueueCurrent, QueueResume, QueuePause,
+    Submit(chat_view::Delivery), QueueResume, QueuePause,
     SessionMenu(String), TogglePin(String), ArchiveSession(String, bool), UndoArchive(String),
     ArchiveUndoDone(String, Result<serde_json::Value, String>),
     MessageMenu(u64, usize, usize), Resend(u64, usize), ToggleToolRun(u64, usize, usize, bool), TogglePinnedSection, ToggleAgentChats(String), ToggleFolder(String),
@@ -546,7 +546,7 @@ impl fmt::Debug for Message {
             Self::Terminal(_) => "Terminal", Self::OpenAgentTerminal(_) => "OpenAgentTerminal", Self::Artifacts(_) => "Artifacts",
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
-            Self::QueueCurrent => "QueueCurrent", Self::QueueResume => "QueueResume", Self::QueuePause => "QueuePause",
+            Self::Submit(delivery) => return write!(f, "Submit({delivery:?})"), Self::QueueResume => "QueueResume", Self::QueuePause => "QueuePause",
             Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) | Self::UndoArchive(_) | Self::ArchiveUndoDone(..) => "ArchiveSession",
             Self::MessageMenu(..) => "MessageMenu", Self::Resend(..) => "Resend", Self::ToggleToolRun(..) => "ToggleToolRun", Self::TogglePinnedSection => "TogglePinnedSection", Self::ToggleAgentChats(_) => "ToggleAgentChats", Self::ToggleFolder(_) => "ToggleFolder",
             Self::ComposerMenu => "ComposerMenu", Self::ComposerCut => "ComposerCut", Self::ComposerCopy => "ComposerCopy", Self::ComposerPaste => "ComposerPaste", Self::ComposerSelectAll => "ComposerSelectAll", Self::PasteIntoComposer(..) => "PasteIntoComposer",
@@ -1058,6 +1058,30 @@ impl Mercury {
         let prompt = self.composer.text().trim().to_owned();
         self.send_prompt(prompt, true)
     }
+    /// The composer's two sends: Queue waits for the reply to finish, Interrupt replaces the
+    /// reply it names. Both wait for a loading attachment, so no file is left behind. Idle, both
+    /// are the ordinary send: a slash command is answered here and a prompt the sign-up flow
+    /// holds stays held, so neither may reach the provider as gateway text.
+    /// Whether a running reply can be replaced right now: the connection speaks the interrupting
+    /// admission, and the running turn named the admission an interruption would stop.
+    fn can_interrupt(&self) -> bool {
+        self.running
+            && self.chat.active_admission.is_some()
+            && self.chat.connection.as_ref().is_some_and(|connection| !connection.is_stock())
+    }
+    fn deliver_from_composer(&mut self, delivery: chat_view::Delivery) -> Task<Message> {
+        let prompt = self.composer.text().trim().to_owned();
+        if delivery == chat_view::Delivery::Interrupt && self.running {
+            if !self.can_interrupt() {
+                self.note(tr("This reply cannot be interrupted. Wait for it to finish, or queue the message."));
+                return Task::none();
+            }
+            return self.submit_gateway_interrupt(prompt);
+        }
+        if !self.running { return self.send(); }
+        if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before queueing.")); return Task::none(); }
+        self.submit_gateway(prompt)
+    }
     fn send_prompt(&mut self, prompt: String, from_composer: bool) -> Task<Message> {
         if self.slash.history_busy == Some(self.run_id) {
             self.note(tr("Wait for the chat history update to finish."));
@@ -1100,7 +1124,7 @@ impl Mercury {
             Command::Terminal => self.update(Message::Navigate(Screen::Terminal)),
             Command::NewTerminal => { self.screen = Screen::Chat; self.right_pane = Some(RightPane::Terminal); self.sync_terminal_context(); self.terminal.update(terminal::Action::New).map(Message::Terminal) }
             Command::Stop => self.update(Message::Stop),
-            Command::QueueCurrent => self.update(Message::QueueCurrent),
+            Command::QueueCurrent => self.update(Message::Submit(chat_view::Delivery::Queue)),
             Command::ResumeQueue => self.update(Message::QueueResume),
             Command::Shortcuts => self.update(Message::SettingsView(settings::View::Shortcuts)),
             Command::Welcome => { self.onboarding.open = true; Task::none() }
@@ -2483,12 +2507,7 @@ impl Mercury {
                 }
                 return match result { Ok(task) => task.map(Message::Appearance), Err(error) => { self.error(crate::tr_format!("Could not save appearance settings: {error}", "无法保存外观设置：{error}", "無法儲存外觀設定：{error}")); Task::none() } };
             }
-            Message::QueueCurrent => {
-                if !self.running { return self.send(); }
-                // The admission carries only finished files, so a loading one would be left behind.
-                if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before queueing.")); return Task::none(); }
-                return self.submit_gateway(self.composer.text().trim().to_owned());
-            }
+            Message::Submit(delivery) => return self.deliver_from_composer(delivery),
             Message::QueueResume => {
                 let Some(current) = self.current.as_ref() else { return Task::none(); };
                 let current_id = current.id.clone();

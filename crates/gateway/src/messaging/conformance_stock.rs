@@ -19,6 +19,28 @@ fn handoff(id: &str, items: Vec<InboundEvent>, advance: Option<Advance>) -> Hand
 }
 
 #[tokio::test]
+async fn pending_text_before_reset_remains_ordinary_input() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let driver = Driver::new(Transport::Poll, "reset-order", false);
+    let gateway = model.gateway(root.path(), vec![driver.config(policy())]).await;
+    let ingress = driver.ready().await;
+    let reset = InboundEvent {
+        body: InboundBody::Command(Command::Reset),
+        ..dm("reset", "one", "")
+    };
+    // Controls are processed first, even when earlier text arrived in the same batch.
+    ingress.stage_handoff(handoff("batch", vec![dm("earlier", "one", "yes"), reset.clone()],
+        Some(advance(None, "next")))).await.unwrap();
+    applied(&gateway, "reset", "command_complete").await;
+    assert_eq!(ingress.invocation_outcome(reset.id, reset.room, reset.sender).await.unwrap(),
+        Some(InvocationOutcome::Busy));
+    assert_eq!(reply(&driver.sent().await.attempt), "answer yes");
+    assert_eq!(model.requests().len(), 1);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn durable_preparation_orders_routes_and_reopens_before_hydration() {
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
@@ -1073,6 +1095,65 @@ async fn answer_card(
         .push(control(id, "one", Control::Respond { action_id: action.into(), response }))
         .await;
     applied(gateway, id, outcome).await;
+}
+
+#[tokio::test]
+async fn a_failed_channel_receipt_write_keeps_the_original_reply_claimed() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let driver = Driver::new(Transport::Push, "receipt-write", true);
+    let gateway = model.gateway(root.path(), vec![driver.config(approval_policy())]).await;
+    let ingress = driver.ready().await;
+    driver.push(dm("first", "one", "approval")).await;
+    let card = driver.sent().await;
+    let action = prompt_id(&card.attempt).to_owned();
+    card.finish(confirmed("card"));
+    ingress.store.write(|tx| {
+        tx.execute_batch("CREATE TRIGGER reject_reuse BEFORE INSERT ON messaging_tool_approvals
+            BEGIN SELECT RAISE(ABORT, 'fixture rejected final write'); END;")?;
+        Ok(())
+    }).unwrap();
+    let response = control("approve", "one", Control::Respond {
+        action_id: action, response: Response::ApprovePersistently,
+    });
+    // The failed write restarts the adapter, which can drop its frame acknowledgement.
+    let intake = ingress.submit(vec![response.clone()], None).await.unwrap();
+    assert!(!intake.receipts[0].repeated);
+    let ingress = driver.ready().await;
+    applied(&gateway, "approve", "already_claimed").await;
+    assert!(driver.push(response.clone()).await.repeated);
+    assert_eq!(ingress.invocation_outcome(response.id, response.room, response.sender).await.unwrap(),
+        Some(InvocationOutcome::AlreadyClaimed));
+    assert_eq!(ingress.store.read(|db| Ok(db.query_row(
+        "SELECT COUNT(*) FROM messaging_tool_approvals", [], |row| row.get::<_, i64>(0),
+    )?)).unwrap(), 0);
+    driver.sent().await.finish(confirmed("reply"));
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_late_channel_answer_cannot_turn_an_expiry_into_an_applied_receipt() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    mercury_engine::settings::ProfileSettings::update(
+        root.path(), serde_json::json!({"approval_timeout":2}).as_object().unwrap(),
+    ).unwrap();
+    let driver = Driver::new(Transport::Push, "late-card", true);
+    let gateway = model.gateway(root.path(), vec![driver.config(approval_policy())]).await;
+    let ingress = driver.ready().await;
+    driver.push(dm("first", "one", "approval")).await;
+    let card = driver.sent().await;
+    let action = prompt_id(&card.attempt).to_owned();
+    card.finish(confirmed("card"));
+    // A native timeout closes the card with a denial marker. A late denial
+    // must not be mistaken for a successful reply just because it matches.
+    driver.sent().await.finish(confirmed("reply"));
+    answer_card(&driver, &gateway, "late-deny", &action, Response::Deny, "expired").await;
+    answer_card(&driver, &gateway, "late-approve", &action, Response::ApprovePersistently, "expired").await;
+    let event = dm("late-approve", "one", "");
+    assert_eq!(ingress.invocation_outcome(event.id, event.room, event.sender).await.unwrap(),
+        Some(InvocationOutcome::Expired));
+    gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]

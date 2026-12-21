@@ -6,6 +6,8 @@ mod batch;
 pub(crate) use background::Submitter;
 pub(super) use batch::Claim;
 mod recovery;
+mod receipt;
+pub(super) use receipt::Receipt;
 use group::GroupMember;
 use crate::peer_routes::{
     PeerAdmission, PeerIdentity, PeerRouteGrant, RouteHandoff, SessionRoute,
@@ -14,9 +16,9 @@ use crate::peer_routes::{
 use super::session_loop::{LoopMutation, LoopOccurrence, LoopState};
 
 
-enum QueueClaimSource {
+enum QueueClaimSource<'a> {
     Connector,
-    NativeWake,
+    NativeWake(Option<&'a Peer>),
     Worker,
 }
 
@@ -40,85 +42,6 @@ pub(super) struct ChannelExecution {
     pub approval_context: Option<messaging::ToolApprovalContext>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Receipt {
-    pub(super) id: String,
-    pub(super) input_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) loop_occurrence: Option<LoopOccurrence>,
-    pub(super) text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    original_text_digest: Option<[u8; 32]>,
-    pub(super) attachments: Vec<Attachment>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rewound_attachments_digest: Option<[u8; 32]>,
-    pub(super) model: String,
-    pub(super) options: GenerationOptions,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) admitted_endpoint: Option<provider_catalog::ModelEndpoint>,
-    sequence: u64,
-    pub(super) generation: u64,
-    #[serde(default = "initial_route_generation", skip_serializing_if = "is_initial_route_generation")]
-    pub(super) route_generation: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) peer_admission: Option<PeerAdmission>,
-    /// A connection may lend the executing turn tools, never a restart or a retry.
-    #[serde(skip)]
-    pub(super) client_turn: Option<ClientTurn>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    owner_epoch: Option<u64>,
-    pub(super) status: String,
-    pub(super) outcome: Option<String>,
-    pub(super) result: Option<Value>,
-    pub(super) turn_index: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    legacy_turn_hint: Option<usize>,
-    pub(super) admitted_ns: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) committed_ns: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) python_selection: Option<python_memory::PythonSelection>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) python_delivery: Option<python_memory::PythonDelivery>,
-    #[serde(default)]
-    pub(super) unattended: bool,
-    /// Distinguish new internal jobs from older RPCs that also ran as `delegated`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    internal_background: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) model_route_pinned: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) channel: Option<ChannelExecution>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) capture: Option<PendingMemoryCapture>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) memory_retention: Option<mercury_engine::memory_capture::MemoryRetentionBinding>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) ordinary_chat: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) group: Option<GroupMember>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) member_turn: Option<teams::MemberTurn>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) verified_login: Option<auth::mercury::VerifiedLogin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) governed_memory: Option<governed_memory::ProtectedRoute>,
-    /// Who asked for this turn and where it runs. Recorded at admission so every
-    /// later effect the owner performs for it, including after restart, can prove
-    /// which profile, session, workspace, actor and generation it speaks for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) actor: Option<EffectActor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) workspace: Option<String>,
-    /// The member this background submission speaks for, recorded from the credential
-    /// that submitted it. The claim rechecks it; a submission ID never proves it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) submitter: Option<Submitter>,
-    /// Only the session's own workspace travels with a restored profile.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    session_workspace: bool,
-}
-
 fn session_workspace(cwd: Option<&Path>, dir: &Path) -> bool {
     cwd.and_then(|path| path.strip_prefix(dir).ok()) == Some(Path::new("workspace"))
 }
@@ -137,9 +60,12 @@ impl Receipt {
     }
 
     pub(super) fn check_controller(&self, peer: &Peer) -> Result<(), RpcError> {
-        let controller = peer.effect_actor();
+        self.check_actor(&peer.effect_actor())
+    }
+
+    pub(super) fn check_actor(&self, controller: &EffectActor) -> Result<(), RpcError> {
         let allowed = match &self.actor {
-            Some(actor) => actor.admit_controller(&controller).is_ok(),
+            Some(actor) => actor.admit_controller(controller).is_ok(),
             None => matches!(controller, EffectActor::Operator { .. }),
         };
         if !allowed {
@@ -148,7 +74,7 @@ impl Receipt {
         Ok(())
     }
 
-    fn matches_workspace(&self, settings: &Settings) -> bool {
+    pub(super) fn matches_workspace(&self, settings: &Settings) -> bool {
         // Pre-binding receipts inherit the current workspace in run_turn.
         self.workspace.as_deref().is_none_or(|bound| settings.cwd.as_deref() == Some(Path::new(bound)))
     }
@@ -179,28 +105,6 @@ impl Receipt {
         Ok(mercury_engine::inference::ProviderRoute::new(current, self.options.provider_group.clone()))
     }
 
-    // A legacy Teams key identifies member work but cannot prove its grant.
-    fn unverified_member_background(&self) -> bool {
-        !self.internal_background && self.submitter.is_none() && self.member_turn.is_none()
-            && matches!(&self.actor, Some(EffectActor::Producer { class }) if class == "delegated")
-            && self.input_id.as_deref().is_some_and(|id| id.starts_with("teams:"))
-    }
-
-    fn restore_queue_bindings(&mut self, dir: &Path) -> bool {
-        let mut changed = false;
-        if self.status == "queued" && self.unverified_member_background() {
-            self.status = "parked".into();
-            changed = true;
-        }
-        if self.session_workspace && matches!(self.status.as_str(), "queued" | "parked")
-            && !session_workspace(self.workspace.as_deref().map(Path::new), dir)
-        {
-            self.workspace = Some(dir.join("workspace").to_string_lossy().into_owned());
-            changed = true;
-        }
-        changed
-    }
-
     fn legacy_background_rpc(&self) -> bool {
         // Old RPCs and manual, unpinned cron runs shared the delegated actor.
         // Never recover a producer's key, a member's namespace or a group child.
@@ -216,8 +120,12 @@ impl Receipt {
         // somebody else's key. Pre-identity receipts are recoverable by the
         // profile owner or by the authenticated producer on its original route.
         let same_actor = match &self.actor {
-            // Only the local owner retrying prompt.background can recover an
-            // old RPC. Return the original receipt without changing its actor.
+            // Pre-upgrade member RPCs carried a producer actor plus a verified submitter.
+            Some(EffectActor::Producer { class }) if class == "delegated"
+                && !self.internal_background && self.submitter.is_some()
+                && matches!(candidate.actor, Some(EffectActor::Member { .. }))
+                => self.submitter == candidate.submitter,
+            // Older RPCs without a submitter can be recovered by the local owner.
             Some(EffectActor::Producer { class }) if class == "delegated"
                 && matches!(candidate.actor, Some(EffectActor::Operator { account: None }))
                 && matches!(origin, AdmissionOrigin::Background { client: Some(peer), .. } if peer.local_native)
@@ -239,7 +147,12 @@ impl Receipt {
             }),
             None => self.attachments == candidate.attachments,
         };
+        // A replacement and a queued send are different deliveries of the same identity: replaying
+        // one as the other would return the stored receipt as if the new delivery had been admitted.
+        // `replacement` is the durable marker for that: `priority` is only the scheduling hint and
+        // parking clears it, so a resumed replacement still replays under its own identity.
         text_matches && attachments_match && self.unattended == candidate.unattended
+            && self.replacement == candidate.replacement
     }
 
     fn remember_original_text(&mut self) {
@@ -364,6 +277,7 @@ impl Authority {
         writer: &ConversationWriter,
         dir: &Path,
         settings: &Settings,
+        relocated_from: Option<&Path>,
         turns: usize,
         hosted_rooms: bool,
     ) -> Result<Self> {
@@ -376,13 +290,12 @@ impl Authority {
             authority.version == 1,
             "Unsupported gateway admission record"
         );
-        let mut changed = false;
+        let mut changed = authority.restore_queue_bindings(dir, relocated_from);
         authority.generation = authority
             .generation
             .max(settings.execution_generation)
             .max(turns as u64);
         for receipt in &mut authority.receipts {
-            changed |= receipt.restore_queue_bindings(dir);
             if receipt.admitted_endpoint.is_none()
                 && receipt.status != "terminal"
                 && receipt.channel.is_none()
@@ -443,6 +356,8 @@ impl Authority {
                 loop_occurrence: None,
                 id: new_id(),
                 input_id: Some(format!("legacy-queue-v1-{}", entry.id)),
+                priority: false,
+                replacement: false,
                 sequence: self.receipts.len() as u64 + 1,
                 text: entry.text,
                 original_text_digest: None,
@@ -517,7 +432,7 @@ impl Authority {
         let receipt = match active {
             Some(id) => self.receipts.iter().find(|receipt| receipt.id == id),
             // A parked or unknown head blocks the queue; do not skip it.
-            None => self.receipts.iter().find(|receipt| receipt.status != "terminal")
+            None => self.next_receipt()
                 .filter(|receipt| receipt.status == "queued"),
         }?;
         receipt.group.as_ref().map(|group| group.round.as_str())
@@ -590,9 +505,21 @@ impl Authority {
         }
     }
 
+    /// A replacement admitted while a parked row waited claimed a slot that row holds. Once the
+    /// row returns to the queue it keeps its place ahead of the replacement, so the replacement
+    /// loses that claim; it still carries `replacement`, so it never joins a batch either way.
+    fn release_parked_claims(next: &mut Authority, resumed: usize) {
+        for later in next.receipts.iter_mut().skip(resumed + 1) {
+            later.priority = false;
+        }
+    }
+
     pub(super) fn park_queued(&mut self) {
         for receipt in self.receipts.iter_mut().filter(|receipt| receipt.status == "queued") {
             receipt.status = "parked".into();
+            // Parking suspends the queue the replacement claimed its slot against, so the claim
+            // does not survive the resume: the resumed queue runs in admission order again.
+            receipt.priority = false;
         }
     }
 
@@ -649,7 +576,7 @@ impl Authority {
             return Ok(None);
         }
         let allows_scheduled_work = self.allows_background();
-        let Some(head_index) = self.receipts.iter().position(|item| item.status != "terminal") else {
+        let Some(head_index) = self.next_execution() else {
             return Ok(None);
         };
         let head = &self.receipts[head_index];
@@ -665,16 +592,48 @@ impl Authority {
         if !admits(head) {
             return Ok(None);
         }
-        let plan = if drain {
+        // An interrupting admission is a whole execution of its own: the turn it replaced
+        // stopped for it, and the waiting batch drains unchanged afterwards.
+        let plan = if drain && !head.priority && !head.replacement {
             self.drain_plan(head_index, admits)
         } else {
             vec![head_index]
         };
         Ok(Some(self.start_execution(&plan, turns, authority_epoch)))
     }
+
+    pub(super) fn next_receipt(&self) -> Option<&Receipt> {
+        self.receipts.get(self.next_execution()?)
+    }
+
+    /// The admission the next execution starts. An interrupting send takes the slot ahead
+    /// of older queued work; every other case leaves the first unfinished admission where
+    /// it is, so a parked or unknown head still blocks the queue instead of being skipped.
+    ///
+    /// A replacement that a lost worker left unresolved keeps that slot even when it was
+    /// stored behind older rows, because the waiting batch must not run in the place it
+    /// took before a client resolves it. Parking is a deliberate suspension and keeps the
+    /// old behaviour: `park_queued` parks the queue with it.
+    fn next_execution(&self) -> Option<usize> {
+        if let Some(unresolved) = self
+            .receipts
+            .iter()
+            .position(|item| item.priority && item.status == "unknown")
+        {
+            return Some(unresolved);
+        }
+        let first = self.receipts.iter().position(|item| item.status != "terminal")?;
+        if self.receipts[first].status != "queued" {
+            return Some(first);
+        }
+        self.receipts
+            .iter()
+            .position(|item| item.priority && item.status == "queued")
+            .or(Some(first))
+    }
 }
 
-fn stale_workspace(view: &View) -> RpcError {
+pub(super) fn stale_workspace(view: &View) -> RpcError {
     RpcError::fenced(Refusal::StaleWorkspace.reason(), Refusal::StaleWorkspace.message(), view)
 }
 
@@ -957,7 +916,10 @@ impl Shared {
             ));
         }
         let queue = params["queued"].as_bool().unwrap_or(false);
+        // An interrupting send names the running admission it replaces: it is admitted beside
+        // that turn and is never one more member of the waiting batch.
         let canonical = peer.is_none_or(|peer| peer.canonical);
+        let interrupt = super::turn_control::Interrupting::parse(params, queue, canonical)?;
         if queue && !canonical {
             return Err(RpcError::unsupported(
                 "Queueing requires the native gateway protocol",
@@ -990,10 +952,14 @@ impl Shared {
             ));
             AdmissionOrigin::Chat { login, expected_route_generation, actor, local_native, client_turn }
         };
+        // Check the stop after capturing the member revision that publication fences.
+        interrupt.authorize(self, peer, params)?;
         let input = member.zip(input.as_deref()).map_or(input.clone(), |(actor, id)| {
             Some(format!("teams:{}:{id}", actor.member()))
         });
-        let receipt = self.admit(session, text, attachments, input, queue, origin, fence).await?;
+        let receipt = self
+            .admit(session, text, attachments, input, queue, &interrupt, origin, fence)
+            .await?;
         if canonical { Ok(receipt) } else { Ok(json!({"status":"streaming","admission_id":receipt["admission_id"]})) }
     }
 
@@ -1022,13 +988,13 @@ impl Shared {
             admission: PeerAdmission { identity: grant.identity.clone(), request_id: request_id.into() },
             grant: grant.clone(),
         };
-        self.admit(session, text.into(), Vec::new(), None, true, origin, None).await
+        self.admit(session, text.into(), Vec::new(), None, true, &Default::default(), origin, None).await
     }
 
     pub(super) async fn submit_loop(
         self: &Arc<Self>, session: Arc<LiveSession>, occurrence: LoopOccurrence,
     ) -> RpcResult {
-        self.admit(session, String::new(), Vec::new(), None, true, AdmissionOrigin::Loop(occurrence), None).await
+        self.admit(session, String::new(), Vec::new(), None, true, &Default::default(), AdmissionOrigin::Loop(occurrence), None).await
     }
 
     pub(super) async fn submit_channel(
@@ -1038,7 +1004,7 @@ impl Shared {
         if (text.trim().is_empty() && attachments.is_empty()) || text.len() > MAX_PROMPT_BYTES {
             return Err(RpcError::invalid("Invalid channel input"));
         }
-        self.admit(session, text, attachments, Some(id), true, AdmissionOrigin::Channel, None).await
+        self.admit(session, text, attachments, Some(id), true, &Default::default(), AdmissionOrigin::Channel, None).await
     }
 
     pub(super) fn start_channel_turn(
@@ -1084,7 +1050,7 @@ impl Shared {
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
             return Err(RpcError::invalid("Invalid Telegram submission"));
         }
-        self.admit(session, text, Vec::new(), Some(submission_id), true, AdmissionOrigin::Telegram, None).await
+        self.admit(session, text, Vec::new(), Some(submission_id), true, &Default::default(), AdmissionOrigin::Telegram, None).await
     }
 
     pub(super) fn start_telegram_turn(self: &Arc<Self>, session: Arc<LiveSession>) -> Result<()> {
@@ -1148,7 +1114,7 @@ impl Shared {
         authority.generation += 1;
         authority.receipts.push_back(Receipt {
             loop_occurrence: None,
-            id: new_id(), input_id: Some(source), text: turn.prompt.clone(), original_text_digest: None, attachments: turn.attachments.clone(),
+            id: new_id(), input_id: Some(source), text: turn.prompt.clone(), priority: false, replacement: false, original_text_digest: None, attachments: turn.attachments.clone(),
             rewound_attachments_digest: None,
             model: turn.model.clone(), options: GenerationOptions::default(), admitted_endpoint: None, sequence: authority.receipts.len() as u64 + 1,
             generation: authority.generation, owner_epoch: Some(self.authority_epoch), status: "terminal".into(), outcome: Some("published".into()),
@@ -1196,7 +1162,7 @@ impl Shared {
         Ok(RosterGuards { _bots: bots, _group: group })
     }
 
-    async fn admit(self: &Arc<Self>, session: Arc<LiveSession>, text:String, attachments:Vec<Attachment>, input:Option<String>, queue: bool, origin: AdmissionOrigin<'_>, fence: Option<SubmissionFence>) -> RpcResult {
+    async fn admit(self: &Arc<Self>, session: Arc<LiveSession>, text:String, attachments:Vec<Attachment>, input:Option<String>, queue: bool, interrupt: &super::turn_control::Interrupting, origin: AdmissionOrigin<'_>, fence: Option<SubmissionFence>) -> RpcResult {
         let channel = matches!(origin, AdmissionOrigin::Channel);
         let telegram = matches!(origin, AdmissionOrigin::Telegram);
         let (session_is_channel, session_is_telegram) = {
@@ -1251,6 +1217,8 @@ impl Shared {
                 _ => None,
             },
             text,
+            priority: interrupt.priority(),
+            replacement: interrupt.priority(),
             original_text_digest: None,
             attachments,
             rewound_attachments_digest: None,
@@ -1345,12 +1313,13 @@ impl Shared {
                     return Err(RpcError::new(
                         4001,
                         "admission_conflict",
-                        "Submission identity was reused with a different payload",
+                        "Submission identity was reused with a different payload or delivery",
                     ));
                 }
                 return Ok(self.admission_value(existing, &sid));
             }
             self.require_admission()?;
+            interrupt.check_controller(&view, &origin.actor())?;
             if let Some(fence) = &fence {
                 if fence.instance != self.instance_id {
                     return Err(RpcError::fenced("owner_changed", "The gateway restarted; reconnect before sending", &view));
@@ -1398,7 +1367,9 @@ impl Shared {
                 .iter()
                 .filter(|r| r.status != "terminal")
                 .count();
-            if pending > 0 && !queue {
+            // An interrupting send is admitted beside the work it replaces; everything else
+            // that is not a deliberate queue entry has to wait for the session.
+            if interrupt.waits_behind_pending(pending, queue, &view) {
                 return Err(RpcError::fenced(
                     "session_busy",
                     "Session has pending work",
@@ -1455,7 +1426,7 @@ impl Shared {
             // A scheduled loop submission already holds the catalog fence. A
             // regular submit may encounter an older loop at the head of the queue.
             let mut catalog = None;
-            let claim = if view.running || channel || telegram {
+            let claim = if channel || telegram || !view.can_claim_on_submit(&settings)? {
                 None
             } else {
                 next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, &settings, true, || {
@@ -1496,6 +1467,7 @@ impl Shared {
         if !started {
             self.emit(&session, "session.info", self.info(&session));
         }
+        interrupt.committed(&session);
         Ok(self.admission_value(&candidate, &sid))
     }
 
@@ -1526,7 +1498,7 @@ impl Shared {
         Ok(())
     }
 
-    fn claim_next(&self, session: &LiveSession, source: QueueClaimSource) -> Result<Option<Claim>> {
+    fn claim_next(&self, session: &LiveSession, source: QueueClaimSource<'_>) -> Result<Option<Claim>> {
         let connector_owned = {
             let settings = lock(&session.settings);
             settings.channel_route.is_some() || settings.is_telegram_session()
@@ -1538,8 +1510,12 @@ impl Shared {
     }
 
     pub(super) fn start_next(self: &Arc<Self>, session: Arc<LiveSession>) -> Result<()> {
+        self.start_next_for(session, None)
+    }
+
+    pub(super) fn start_next_for(self: &Arc<Self>, session: Arc<LiveSession>, peer: Option<&Peer>) -> Result<()> {
         let _admissions = lock(&self.admissions);
-        if let Some(first) = self.claim_next(&session, QueueClaimSource::NativeWake)? {
+        if let Some(first) = self.claim_next(&session, QueueClaimSource::NativeWake(peer))? {
             self.register_worker(session, first);
         }
         Ok(())
@@ -1559,7 +1535,7 @@ impl Shared {
     }
 
     fn claim_pending_locked(
-        &self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>, source: QueueClaimSource,
+        &self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>, source: QueueClaimSource<'_>,
     ) -> Result<Option<Claim>> {
         // Summary preparation and session reads take summary before view. Snapshot
         // it once so neither queue settlement nor the claim reverses that order.
@@ -1574,6 +1550,11 @@ impl Shared {
                     json!({"message":format!("Could not claim queued turn: {error:#}")}));
             }
         })?;
+        if let Some(head) = view.failed_queue_head()
+            && !matches!(source, QueueClaimSource::NativeWake(Some(peer)) if head.check_controller(peer).is_ok())
+        {
+            return Ok(None);
+        }
         if view.running || !self.is_accepting_work() {
             return Ok(None);
         }
@@ -1690,7 +1671,7 @@ impl Shared {
         &self, next: &mut Authority, index: usize, peer: &Peer, summary: &SessionSummary,
     ) -> Result<Receipt, RpcError> {
         let mut root = next.receipts[index].clone();
-        if root.unverified_member_background() {
+        if next.unverified_background(&root) {
             return Err(teams::denied());
         }
         root.member_turn = self.refresh_member_turn(root.member_turn.as_ref(), peer, summary)?;
@@ -1741,6 +1722,7 @@ impl Shared {
             let mut sequence = root.sequence;
             for receipt in next.receipts.iter_mut().skip(index + 1) { sequence += 1; receipt.sequence = sequence; }
         }
+        Authority::release_parked_claims(next, index);
         Ok(root)
     }
 
@@ -1794,7 +1776,7 @@ impl Shared {
             view.revision += 1;
             result
         };
-        self.start_next(session.clone()).map_err(RpcError::internal)?;
+        self.start_next_for(session.clone(), Some(peer)).map_err(RpcError::internal)?;
         self.emit(&session, "session.info", self.info(&session));
         Ok(result)
     }
@@ -1822,8 +1804,8 @@ impl Shared {
             if view.authority.route.hosted_room.is_some() {
                 return Err(stale_route(&view));
             }
-            let retry_claim = view.queued_claim_failure().is_some();
-            if retry_claim && let Some(head) = view.authority.receipts.iter().find(|receipt| receipt.status != "terminal") {
+            let retry_claim = view.failed_queue_head().is_some();
+            if let Some(head) = view.failed_queue_head() {
                 head.check_controller(peer)?;
                 if !head.matches_workspace(&settings) {
                     return Err(stale_workspace(&view));
@@ -1840,7 +1822,7 @@ impl Shared {
             } else {
                 self.require_admission()?;
                 let mut next = view.authority.clone();
-                if next.receipts.iter().find(|receipt| receipt.status != "terminal")
+                if next.next_receipt()
                     .is_some_and(|head| !next.route.matches_receipt(head))
                     || next.receipts.iter().any(|receipt| receipt.status == "parked" && !next.route.matches_receipt(receipt))
                 {
@@ -1882,7 +1864,7 @@ impl Shared {
             }
         };
         if should_wake {
-            self.start_next(session.clone()).map_err(RpcError::internal)?;
+            self.start_next_for(session.clone(), Some(peer)).map_err(RpcError::internal)?;
             self.emit(&session, "session.info", self.info(&session));
         }
         let view = lock(&session.view);
@@ -1986,7 +1968,7 @@ impl Shared {
             result
         };
         self.emit(&session, "session.info", self.info(&session));
-        self.start_next(session).map_err(RpcError::internal)?;
+        self.start_next_for(session, Some(peer)).map_err(RpcError::internal)?;
         Ok(result)
     }
 }

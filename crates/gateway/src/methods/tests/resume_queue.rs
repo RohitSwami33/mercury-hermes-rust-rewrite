@@ -82,25 +82,42 @@ async fn resume_queue_releases_the_parked_fifo() {
          BEGIN SELECT RAISE(ABORT, 'fixture rejected resumed claim'); END;",
     ).unwrap();
     assert!(call("prompt.resume_queue", json!({"session_id":sid})).await.is_err());
-    let failed_generation = {
+    let (failed_generation, failure) = {
         let session = gateway.shared.session(&sid).await.unwrap();
         let view = lock(&session.view);
         assert!(view.authority.receipts.iter().all(|receipt| receipt.status == "queued"));
-        assert!(view.queued_claim_failure().is_some());
-        view.generation
+        (view.generation, view.queued_claim_failure().unwrap().clone())
     };
     db.execute_batch("DROP TRIGGER reject_resumed_claim;").unwrap();
 
     let mut other = peer(false);
     other.principal = Some(Principal::scoped(gateway.shared.profile_id.clone(), SessionGrant {
-        actor: "other".into(), sessions: [sid.clone()].into(), operations: [SessionOperation::Control].into(),
+        actor: "other".into(), sessions: [sid.clone()].into(), operations: [SessionOperation::Submit, SessionOperation::Control].into(),
     }));
     let live = gateway.shared.session(&sid).await.unwrap();
     other.subscribe(&live, &sid);
     let error = gateway.shared.resume_queue(&json!({"session_id":sid}), &other).await.unwrap_err();
     assert_eq!(error.data["reason"], "permission_denied");
-    assert_eq!(lock(&live.view).generation, failed_generation);
-    assert!(lock(&live.view).queued_claim_failure().is_some());
+    // A replacement naming an ended turn must not move ahead of the failed head
+    // and hide the controller's retry. Ordinary submissions can still wait behind it.
+    let replacement = json!({
+        "session_id":sid,"text":"replacement","interrupt_admission_id":"finished"
+    });
+    let busy = gateway.shared.dispatch("prompt.submit", &replacement, &other).await.unwrap_err();
+    assert_eq!(busy.data["reason"], "session_busy");
+    let follower = gateway.shared.dispatch("prompt.submit", &json!({
+        "session_id":sid,"text":"another actor","queued":true,"submission_id":"follower"
+    }), &other).await.unwrap();
+    assert_eq!(follower["status"], "queued");
+    gateway.shared.start_next(live.clone()).unwrap();
+    gateway.shared.start_next_for(live.clone(), Some(&other)).unwrap();
+    {
+        let view = lock(&live.view);
+        assert_eq!(view.generation, failed_generation);
+        assert_eq!(view.queued_claim_failure(), Some(&failure));
+        assert_eq!(view.authority.receipts.len(), 3);
+        assert_eq!(failure["admission_id"], view.authority.receipts[0].id);
+    }
     drop(live);
 
     let handle = call("prompt.resume_queue", json!({"session_id":sid})).await.unwrap();
@@ -117,6 +134,8 @@ async fn resume_queue_releases_the_parked_fifo() {
     {
         let session = gateway.shared.session(&sid).await.unwrap();
         let view = lock(&session.view);
+        assert!(view.queued_claim_failure().is_none());
+        assert_eq!(view.authority.receipts[0].generation, failed_generation + 1);
         assert!(
             view.authority.receipts.iter().all(|receipt| receipt.status != "parked"),
             "no receipt stays parked after the queue resumes"

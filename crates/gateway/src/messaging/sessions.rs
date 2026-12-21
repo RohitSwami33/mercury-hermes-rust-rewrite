@@ -680,52 +680,7 @@ async fn apply_control(
             response,
         } = control
         {
-            let Some(action) = db(scope.store.action(&work.route, action_id))? else {
-                return finish_control(scope, work, "stale");
-            };
-            let clarification = matches!(response, Response::Clarify(_));
-            if action.session != lock(&session.summary).id
-                || action.route != work.route.id
-                || action.recipient != work.event.sender.id
-                || clarification != (action.kind == "clarification")
-                || (!clarification && !operator)
-            {
-                return finish_control(scope, work, "forbidden");
-            }
-            if let Some(old) = action.resolved.as_ref() {
-                return finish_control(
-                    scope,
-                    work,
-                    if old == response { "applied" } else { "stale" },
-                );
-            }
-            if action.expires <= chrono::Utc::now().timestamp_millis() {
-                return finish_control(scope, work, "expired");
-            }
-            if !response_permitted(scope, state, work, &action.id, response)? {
-                return finish_control(scope, work, "forbidden");
-            }
-            let policy = db(store::key("approval-policy", &(&state.policy, state.revision, scope.installation())))?;
-            let result = outcome(owner.answer_prompt_checked(
-                session,
-                &action.request,
-                action.generation,
-                response,
-                None,
-                // The adapter already proved this response belongs to the operator.
-                &crate::permissions::EffectActor::operator(None),
-                || {
-                    scope.store.settle_action(
-                        &work.route,
-                        &work.event.id,
-                        &action,
-                        response,
-                        &policy,
-                        scope.capabilities().effects.durable_presentation,
-                    ).map_err(crate::RpcError::internal)
-                },
-            ))?;
-            return if result == "applied" { Ok(()) } else { finish_control(scope, work, result) };
+            return apply_response(owner, session, scope, state, work, operator, action_id, response);
         }
         if !operator {
             return finish_control(scope, work, "forbidden");
@@ -767,6 +722,89 @@ async fn apply_control(
     }
 }
 
+fn apply_response(
+    owner: &Shared,
+    session: &LiveSession,
+    scope: &Ingress,
+    state: &super::runtime::State,
+    work: &PendingInput,
+    operator: bool,
+    action_id: &str,
+    response: &Response,
+) -> Result<(), GatewayError> {
+    let Some(action) = db(scope.store.action(&work.route, action_id))? else {
+        return finish_control(scope, work, "stale");
+    };
+    let clarification = matches!(response, Response::Clarify(_));
+    if action.session != lock(&session.summary).id
+        || action.route != work.route.id
+        || action.recipient != work.event.sender.id
+        || clarification != (action.kind == "clarification")
+        || (!clarification && !operator)
+    {
+        return finish_control(scope, work, "forbidden");
+    }
+    if action.resolved.is_some() || action.expires <= chrono::Utc::now().timestamp_millis() {
+        return finish_closed_response(scope, work, &action);
+    }
+    if !response_permitted(scope, state, work, &action.id, response)? {
+        return finish_control(scope, work, "forbidden");
+    }
+    let reusable = matches!(response, Response::ApproveForSession | Response::ApprovePersistently);
+    if reusable && action.tool.is_none() {
+        return finish_control(scope, work, "forbidden");
+    }
+    let result = outcome(owner.answer_prompt_checked(
+        session,
+        &action.request,
+        action.generation,
+        response,
+        None,
+        // The adapter already proved this response belongs to the operator.
+        &crate::permissions::EffectActor::operator(None),
+        || {
+            scope.store.claim_action(
+                &work.route,
+                &work.event.id,
+                &action,
+                response,
+                scope.capabilities().effects.durable_presentation,
+            ).map_err(crate::RpcError::internal)
+        },
+    ))?;
+    if result != "applied" {
+        let expired = action.expires <= chrono::Utc::now().timestamp_millis();
+        return finish_control(scope, work, if expired { "expired" } else { result });
+    }
+    // The engine can time out while the channel claims the card. Publish
+    // success and reusable authority together, only after native delivery.
+    db(scope.store.write(|tx| {
+        if reusable {
+            let policy = store::key("approval-policy", &(&state.policy, state.revision, scope.installation()))?;
+            super::approvals::record(tx, &work.route, &action, response, &policy)?;
+        }
+        record_control(tx, work, "applied")
+    }))
+}
+
+fn finish_closed_response(scope: &Ingress, work: &PendingInput, action: &Action) -> Result<(), GatewayError> {
+    db(scope.store.write(|tx| {
+        let claimed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messaging_ingress
+             WHERE route=?1 AND event=?2 AND reason='approval_claimed')",
+            [&work.route.id, &work.event.id], |row| row.get(0),
+        )?;
+        let result = if claimed {
+            "already_claimed"
+        } else if action.expires <= chrono::Utc::now().timestamp_millis() {
+            "expired"
+        } else {
+            "stale"
+        };
+        record_control(tx, work, result)
+    }))
+}
+
 /// Room policy allows the answer's reach, and an approval needs its whole command shown.
 fn response_permitted(
     scope: &Ingress, state: &super::runtime::State, work: &PendingInput, action: &str, response: &Response,
@@ -784,16 +822,19 @@ fn outcome(result: crate::RpcResult) -> Result<&'static str, GatewayError> {
 }
 
 fn finish_control(scope: &Ingress, work: &PendingInput, result: &str) -> Result<(), GatewayError> {
+    db(scope.store.write(|tx| record_control(tx, work, result)))
+}
+
+fn record_control(tx: &rusqlite::Transaction<'_>, work: &PendingInput, result: &str) -> anyhow::Result<()> {
     let outcome = match result {
         "applied" => super::InvocationOutcome::Applied,
+        "already_claimed" => super::InvocationOutcome::AlreadyClaimed,
         "expired" => super::InvocationOutcome::Expired,
         "forbidden" => super::InvocationOutcome::Forbidden,
         _ => super::InvocationOutcome::Stale,
     };
-    db(scope.store.write(|tx| {
-        super::commands::record_invocation(tx, &work.route, &work.event.id, &work.event.sender.id, outcome)?;
-        store::set_input(tx, &work.route, &work.event.id, "done", Some(result))
-    }))
+    super::commands::record_invocation(tx, &work.route, &work.event.id, &work.event.sender.id, outcome)?;
+    store::set_input(tx, &work.route, &work.event.id, "done", Some(result))
 }
 
 fn capture(
