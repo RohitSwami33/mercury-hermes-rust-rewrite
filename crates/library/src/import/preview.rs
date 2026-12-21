@@ -74,6 +74,9 @@ pub struct ImportPreview {
     /// Digests of the supported attachment files included in this preview.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attachment_digests: BTreeMap<String, String>,
+    /// Bind reviewed persona, note and settings files to their original bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_text_digests: BTreeMap<String, String>,
 }
 
 impl ImportPreview {
@@ -137,7 +140,8 @@ fn read_preview(root: &Path) -> Result<ImportPreview> {
         items.extend(conversation_items(&history, &projects)?);
     }
     items.extend(projects.iter().map(Project::item));
-    items.extend(file_items(root)?);
+    let mut profile_text_digests = BTreeMap::new();
+    items.extend(file_items(root, &mut profile_text_digests)?);
     let mut attachment_digests = BTreeMap::new();
     let mut attachment_bytes = 0;
     for item in items.iter_mut().filter(|item| item.kind == PreviewKind::Attachment) {
@@ -159,6 +163,7 @@ fn read_preview(root: &Path) -> Result<ImportPreview> {
         schema_version,
         items,
         attachment_digests,
+        profile_text_digests,
     })
 }
 
@@ -177,13 +182,18 @@ fn profile_stamps(root: &Path) -> Result<BTreeMap<PathBuf, Option<Stamp>>> {
         "gateway.json",
         ".env",
         "auth.json",
-        "SOUL.md",
         "cron/jobs.json",
     ] {
         let path = root.join(name);
         stamps.insert(path.clone(), stamp(&path)?);
     }
-    for directory in ["memories", "skills", "attachments"] {
+    for path in memory::profile_files(root)?.0 {
+        let path = root.join(path);
+        if fs::symlink_metadata(&path)?.is_file() {
+            stamps.insert(path.clone(), stamp(&path)?);
+        }
+    }
+    for directory in ["skills", "attachments"] {
         for path in walk(&root.join(directory), 4)? {
             stamps.insert(path.clone(), stamp(&path)?);
         }
@@ -192,12 +202,12 @@ fn profile_stamps(root: &Path) -> Result<BTreeMap<PathBuf, Option<Stamp>>> {
 }
 
 fn conversation_items(history: &UpstreamHistory, projects: &[Project]) -> Result<Vec<PreviewItem>> {
-    let sessions = history.sessions()?;
+    let Lineage { sessions, origins, continues } = Lineage::read(history)?;
     let by_id: HashMap<&str, &UpstreamSession> = sessions
         .iter()
         .map(|session| (session.id.as_str(), session))
         .collect();
-    let continues = history.compression_continuations()?;
+    let skip_reason = |session: &UpstreamSession| skip_reason(session, origins[&session.id]);
     let mut items = vec![];
     for session in &sessions {
         let origin = format!("upstream:session:{}", session.id);
@@ -273,8 +283,8 @@ fn conversation_items(history: &UpstreamHistory, projects: &[Project]) -> Result
 }
 
 /// Why a session is not offered as a conversation, when it is not.
-fn skip_reason(session: &UpstreamSession) -> Option<&'static str> {
-    if session.source == "tool" {
+fn skip_reason(session: &UpstreamSession, origin: Origin) -> Option<&'static str> {
+    if origin.worker || session.source == "tool" {
         Some("A subagent run, not a conversation of its own")
     } else if session.hidden {
         Some("Hidden in the source profile, so it is not offered as a conversation")
@@ -310,56 +320,6 @@ fn conversation_root<'a>(
     bail!("Invalid or excessively deep upstream compression lineage")
 }
 
-impl UpstreamHistory {
-    /// Sessions that continue a compressed parent rather than start a
-    /// conversation: their parent ended with `compression` and they are not an
-    /// explicit branch, delegate or reset.
-    fn compression_continuations(&self) -> Result<HashSet<String>> {
-        if !self.session_columns.contains("parent_session_id")
-            || !self.session_columns.contains("end_reason")
-        {
-            return Ok(HashSet::new());
-        }
-        let config = if self.session_columns.contains("model_config") {
-            "child.model_config"
-        } else {
-            "NULL"
-        };
-        let mut statement = self.connection.prepare(&format!(
-            "SELECT child.id, child.source, {config} FROM sessions child \
-             JOIN sessions parent ON parent.id = child.parent_session_id \
-             WHERE parent.end_reason = 'compression'"
-        ))?;
-        let mut rows = statement.query([])?;
-        let mut continuations = HashSet::new();
-        while let Some(row) = rows.next()? {
-            ensure!(
-                continuations.len() < MAX_SESSIONS,
-                "This database has too many compression continuations to preview safely"
-            );
-            let raw = row_map(row, &["id".into(), "source".into(), "model_config".into()])?;
-            let session = UpstreamSession {
-                id: text(&raw, "id").unwrap_or_default(),
-                title: String::new(),
-                model: None,
-                source: text(&raw, "source").unwrap_or_default(),
-                cwd: None,
-                started_at: 0.0,
-                last_activity_at: 0.0,
-                message_count: 0,
-                archived: false,
-                hidden: false,
-                parent_session_id: None,
-                end_reason: None,
-                raw,
-            };
-            if !explicit_fork(&session) {
-                continuations.insert(session.id);
-            }
-        }
-        Ok(continuations)
-    }
-}
 
 struct Project {
     id: String,
@@ -525,7 +485,7 @@ fn read_projects(root: &Path) -> Result<Vec<Project>> {
     Ok(projects)
 }
 
-fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
+fn file_items(root: &Path, digests: &mut BTreeMap<String, String>) -> Result<Vec<PreviewItem>> {
     let mut items = vec![];
     let file =
         |kind, relative: &str, disposition, destination: Option<&str>, reason: &str| PreviewItem {
@@ -538,18 +498,11 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
             destination: destination.map(str::to_owned),
             reason: reason.to_owned(),
         };
-    if root.join("SOUL.md").is_file() {
-        items.push(file(
-            PreviewKind::Persona,
-            "SOUL.md",
-            Disposition::Preserve,
-            Some("SOUL.md"),
-            "The persona is copied as it is",
-        ));
-    }
     // Model review and the messaging and skill plans must see the same source bytes.
-    let config_bytes = read_small(&root.join("config.yaml"))?;
+    let config_bytes = memory::config_bytes(root)?;
+    memory::review(root, config_bytes.as_deref(), digests, &mut items)?;
     if let Some(bytes) = config_bytes.as_deref() {
+        digests.insert("config.yaml".into(), crate::native_backup::sha256(bytes));
         let mut reason =
             "Supported settings carry over. Choose models and sign in again in Mercury".to_owned();
         match serde_yaml::from_slice::<Value>(bytes) {
@@ -582,24 +535,15 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
         .and_then(|bytes| serde_yaml::from_slice::<serde_yaml::Value>(&bytes).ok())
         .unwrap_or_default();
     items.extend(messaging::items(root, &config)?);
-    for (kind, directory, reason) in [
-        (PreviewKind::Memory, "memories", "Memory is copied as it is"),
-        (
+    for path in walk(&root.join("attachments"), 4)? {
+        let relative = relative(root, &path);
+        items.push(file(
             PreviewKind::Attachment,
-            "attachments",
+            &relative,
+            Disposition::Preserve,
+            Some(&relative),
             "The attached file is copied into the profile",
-        ),
-    ] {
-        for path in walk(&root.join(directory), 4)? {
-            let relative = relative(root, &path);
-            items.push(file(
-                kind,
-                &relative,
-                Disposition::Preserve,
-                Some(&relative),
-                reason,
-            ));
-        }
+        ));
     }
     let disabled = disabled_skills(&config);
     for path in walk(&root.join("skills"), 4)? {

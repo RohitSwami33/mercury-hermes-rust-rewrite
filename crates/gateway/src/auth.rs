@@ -1019,11 +1019,14 @@ pub(super) async fn landing(
         Err(response) => return response,
     };
     match auth.authorize(&shared.token, shared.address, &headers, peer) {
-        Ok(_) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Html("<!doctype html><title>Mercury</title><h1>Signed in to Mercury</h1>"),
-        )
-            .into_response(),
+        Ok(_) => {
+            let nonce = secret();
+            let html = include_str!("auth/workspace.html").replace("__NONCE__", &nonce);
+            ([(header::CACHE_CONTROL, "no-store"),
+                (header::REFERRER_POLICY, "no-referrer"),
+                (header::CONTENT_SECURITY_POLICY, &format!("default-src 'none'; connect-src 'self'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"))],
+                Html(html)).into_response()
+        }
         Err(_) if auth.password.is_some() || auth.oauth.configured() => {
             Redirect::to(&format!("{}/login", published.prefix)).into_response()
         }
@@ -1617,6 +1620,19 @@ pub(super) async fn logout(
     response
 }
 
+impl Access {
+    pub(super) fn run_scope(&self) -> String {
+        let scope = json!([self.identity.provider, self.identity.user, self.effect_actor()]);
+        blake3::hash(scope.to_string().as_bytes()).to_hex().to_string()
+    }
+
+    /// An HTTP event stream can outlive the credential that opened it.
+    pub(super) fn inactive(&self) -> bool {
+        self.expires.is_some_and(|until| until <= Instant::now())
+            || self.revoked.as_ref().is_some_and(|token| token.is_cancelled())
+    }
+}
+
 pub(super) struct Ticket {
     issued: Instant,
     audience: Audience,
@@ -1630,7 +1646,10 @@ pub(super) struct Ticket {
 }
 
 #[derive(Default)]
-pub(super) struct Tickets(StdMutex<HashMap<String, Ticket>>);
+pub(super) struct Tickets {
+    sockets: StdMutex<HashMap<String, Ticket>>,
+    jobs: StdMutex<HashMap<String, (String, Instant)>>,
+}
 impl Tickets {
     #[cfg(test)]
     pub(super) fn issue_native(&self) -> Option<String> {
@@ -1670,8 +1689,30 @@ impl Tickets {
         })
     }
 
+    /// Private socket grants for job changes are separate from WebSocket
+    /// tickets. Neither kind can be used in place of the other.
+    pub(super) fn issue_job(&self, profile: &str) -> Option<String> {
+        let mut jobs = lock(&self.jobs);
+        jobs.retain(|_, (_, issued)| issued.elapsed() < TICKET_TTL);
+        if jobs.len() >= 256 {
+            return None;
+        }
+        let token = secret();
+        jobs.insert(token.clone(), (profile.to_owned(), Instant::now()));
+        Some(token)
+    }
+
+    pub(super) fn redeem_job(&self, token: &str, profile: &str) -> bool {
+        let mut jobs = lock(&self.jobs);
+        if !jobs.get(token).is_some_and(|(owner, issued)| owner == profile && issued.elapsed() < TICKET_TTL) {
+            return false;
+        }
+        jobs.remove(token);
+        true
+    }
+
     fn store(&self, ticket: Ticket) -> Option<String> {
-        let mut tickets = lock(&self.0);
+        let mut tickets = lock(&self.sockets);
         tickets.retain(|_, ticket| ticket.valid());
         if tickets.len() >= 256 {
             return None;
@@ -1682,7 +1723,7 @@ impl Tickets {
     }
 
     pub(super) fn redeem(&self, token: &str, audience: Audience, profile: &str, scoped_native: bool) -> Option<Ticket> {
-        let mut tickets = lock(&self.0);
+        let mut tickets = lock(&self.sockets);
         let ticket = tickets.get(token)?;
         if ticket.audience != audience || !ticket.valid() {
             return None;
@@ -1774,6 +1815,22 @@ mod remote_tests;
 mod scoped_ticket_tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn job_grants_are_bound_to_the_profile_and_cannot_open_a_socket() {
+        let tickets = Tickets::default();
+        let job = tickets.issue_job("first").unwrap();
+        assert!(!tickets.redeem_job(&job, "other"));
+        assert!(tickets.redeem(&job, Audience::Local, "first", true).is_none());
+        assert!(tickets.redeem_job(&job, "first"));
+        assert!(!tickets.redeem_job(&job, "first"));
+        let session = tickets.issue_owner("first").unwrap();
+        assert!(!tickets.redeem_job(&session, "first"));
+        assert!(tickets.redeem(&session, Audience::Local, "first", false).is_some());
+        let expired = tickets.issue_job("first").unwrap();
+        lock(&tickets.jobs).get_mut(&expired).unwrap().1 -= TICKET_TTL;
+        assert!(!tickets.redeem_job(&expired, "first"));
+    }
 
     #[test]
     fn scoped_ticket_checks_context_before_consuming() {

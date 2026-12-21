@@ -16,7 +16,7 @@ fn offline_remote_chat(app: &mut Mercury) -> SessionSummary {
 }
 
 fn snapshot() -> remote::Update {
-    remote::Update::Snapshot(json!({"messages":[],"info":{"model":"remote-model"},"running":false}))
+    remote::Update::snapshot(json!({"messages":[],"info":{"model":"remote-model"},"running":false}))
 }
 
 #[test]
@@ -147,7 +147,7 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
                 "expected_generation": initial["execution_generation"],
                 "payload": {"model":"remote-model","generation_options":{"temperature":0.25,"fast":true}},
             })).await.unwrap();
-            let _ = app.gateway_update(remote::Update::Snapshot(resume().await.unwrap()));
+            let _ = app.gateway_update(remote::Update::snapshot(resume().await.unwrap()));
             assert_eq!(app.chat.remote_model.as_deref(), Some("remote-model"));
             assert_eq!(app.composer_config().model, "remote-model", "the composer names the model the gateway runs");
             assert_eq!(app.composer_config().base_url, app.config.base_url);
@@ -289,6 +289,57 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
 }
 
 #[test]
+fn a_model_picked_in_the_endpoint_form_reaches_the_chat_only_when_saved() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        app.config.kind = mercury_engine::ProviderKind::Auto;
+        app.config.base_url = "http://127.0.0.1:1/v1".into();
+        app.config.api_key.clear();
+        app.connections.config.mode = connections::Mode::Local;
+        app.chat.connection = Some(remote::Connection::new(root, remote::Route::Local, app.config.clone()));
+        app.chat.sid = Some("local-chat".into());
+        app.models.catalog = ["first", "second", "third"].into_iter()
+            .map(|id| mercury_engine::models::Model { id: id.into(), ..Default::default() }).collect();
+        let pick = |app: &mut Mercury, id: &str| {
+            let _ = app.update(Message::Models(models::Action::Open));
+            let _ = app.update(Message::Models(models::Action::Select(id.into(), None)));
+        };
+
+        // Opening the form, typing in it, picking and leaving never apply settings to the chat.
+        let working = app.config.model.clone();
+        let _ = app.update(Message::Models(models::Action::Preset(models::Preset::Custom)));
+        let _ = app.update(Message::BaseUrl("http://127.0.0.1:1/v1".into()));
+        app.models.catalog = ["first", "second", "third"].into_iter()
+            .map(|id| mercury_engine::models::Model { id: id.into(), ..Default::default() }).collect();
+        pick(&mut app, "first");
+        assert_eq!(app.config.model, "first");
+        assert_eq!(app.chat.settings_revision, 0, "a pick in the form is a draft");
+        let _ = app.update(Message::Navigate(Screen::Chat));
+        assert_eq!(app.config.model, working, "leaving puts the model in use back");
+        assert_eq!(app.chat.settings_revision, 0, "and the chat was never told otherwise");
+
+        app.models.catalog = ["first", "second", "third"].into_iter()
+            .map(|id| mercury_engine::models::Model { id: id.into(), ..Default::default() }).collect();
+        app.screen = Screen::Provider;
+        app.settings_view = settings::View::CustomEndpoints;
+        pick(&mut app, "first");
+        assert_eq!(app.chat.settings_revision, 0);
+        let _ = app.update(Message::Models(models::Action::SaveEndpoint));
+        assert_eq!(app.chat.settings_revision, 1, "saving applies it");
+
+        // The same pick on another settings page, or from the chat, applies at once.
+        app.settings_view = settings::View::Models;
+        pick(&mut app, "second");
+        assert_eq!(app.chat.settings_revision, 2);
+        app.screen = Screen::Chat;
+        app.settings_view = settings::View::CustomEndpoints;
+        pick(&mut app, "third");
+        assert_eq!(app.chat.settings_revision, 3);
+    });
+}
+
+#[test]
 fn a_local_settings_draft_leaves_the_session_alone_until_settings_are_saved() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
@@ -374,5 +425,268 @@ fn a_clipboard_read_started_before_the_gateway_went_offline_lands_nowhere() {
         let out = app.update_inner(Message::PastedImage(app.run_id, read, false, Ok(Some(path.clone()))));
         assert!(iced_runtime::task::into_stream(out).is_none(), "the old image starts no capture");
         assert!(!path.exists(), "and its copy is removed");
+    });
+}
+
+fn channel_snapshot(channel: Value) -> remote::Update {
+    remote::Update::snapshot(json!({
+        "messages": [],
+        "info": {"model": "profile-model", "generation_options": {}, "channel_model": channel},
+        "running": false,
+    }))
+}
+
+#[test]
+fn a_messaging_chat_names_the_model_its_channel_route_runs() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "kimi-k3".into(),
+            name: "Kimi K3".into(),
+            supported_parameters: vec!["reasoning_effort".into()],
+            reasoning_efforts: vec!["low".into(), "high".into()],
+            ..Default::default()
+        }];
+        let kind = serde_json::to_value(mercury_engine::ProviderKind::CliProxyApi).unwrap();
+        let _ = app.gateway_update(channel_snapshot(json!({
+            "model": "kimi-k3", "provider": "work-team", "provider_kind": kind,
+            "source": "selected", "available": true,
+        })));
+        let channel = app.channel_model().expect("the route reported the model its next turn runs");
+        assert_eq!(channel.model, "kimi-k3");
+        assert_eq!(channel.provider, "work-team");
+        assert_eq!(channel.source, "selected");
+        assert!(channel.available);
+        assert_eq!(app.chat.remote_model.as_deref(), Some("profile-model"), "the chat's own model is not rewritten");
+        assert_eq!(app.composer_config().model, "kimi-k3", "the composer names the channel route's model");
+        assert_eq!(app.composer_config().kind, mercury_engine::ProviderKind::CliProxyApi, "the route's provider travels with it");
+        assert!(reasoning::supports(&app), "the route's own catalog entry advertises its effort");
+        let shown = crate::interaction_tests::element_texts(app.composer_view());
+        assert!(shown.iter().any(|text| text.contains("Kimi K3")), "the pill shows the route model's name: {shown:?}");
+        assert_eq!(Mercury::channel_hint(channel), "Channel route on work-team", "the pill's hint names the route's provider");
+    });
+}
+
+#[test]
+fn a_projection_without_a_model_name_labels_nothing() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        let _ = app.gateway_update(channel_snapshot(json!({
+            "model": "", "provider": "work-team", "source": "selected", "available": true,
+        })));
+        assert!(app.channel_model().is_none(), "an empty model name is not a route to describe");
+        assert_eq!(app.composer_config().model, "profile-model", "the chat's own model still labels the composer");
+    });
+}
+
+#[test]
+fn a_route_whose_saved_endpoint_changed_says_why_and_offers_no_efforts() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        let _ = app.gateway_update(channel_snapshot(json!({
+            "model": "kimi-k3", "source": "selected", "available": false,
+            "reason": "The selected model endpoint changed. Ask a channel operator to reopen /model and select a model.",
+        })));
+        let channel = app.channel_model().expect("the saved pick is still named");
+        assert!(!channel.available);
+        assert!(channel.provider_kind.is_none(), "an endpoint that cannot load names no provider");
+        assert_eq!(app.composer_config().model, "kimi-k3", "a stale pick is shown, not replaced by the profile default");
+        assert_eq!(app.composer_config().kind, app.config.kind, "a pick with no provider kind borrows this window's");
+        assert!(!reasoning::supports(&app), "an unavailable route advertises no effort levels");
+        let shown = crate::interaction_tests::element_texts(app.composer_view());
+        assert!(shown.iter().any(|text| text.contains("Ask a channel operator to reopen /model")), "{shown:?}");
+    });
+}
+
+#[test]
+fn a_chat_without_a_channel_route_keeps_the_sessions_own_model() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        let _ = app.gateway_update(snapshot());
+        assert!(app.channel_model().is_none(), "a chat whose route overrides nothing reports nothing");
+        assert_eq!(app.composer_config().model, "remote-model", "the session's own model still labels the composer");
+    });
+}
+
+#[test]
+fn an_unavailable_channel_route_offers_no_effort_even_when_the_model_advertises_one() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "kimi-k3".into(),
+            supported_parameters: vec!["reasoning_effort".into()],
+            reasoning_efforts: vec!["low".into(), "high".into()],
+            ..Default::default()
+        }];
+        let _ = app.gateway_update(channel_snapshot(json!({
+            "model": "kimi-k3", "source": "selected", "available": false,
+            "reason": "The selected model endpoint changed.",
+        })));
+        assert!(
+            !reasoning::supports(&app),
+            "a route whose endpoint cannot load runs no level, whatever the catalog says about the ID",
+        );
+    });
+}
+
+#[test]
+fn a_route_model_without_effort_in_its_catalog_entry_has_no_effort_control() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "pinned-model".into(),
+            supported_parameters: vec!["temperature".into()],
+            ..Default::default()
+        }];
+        let _ = app.gateway_update(channel_snapshot(json!({
+            "model": "pinned-model", "source": "pinned", "available": true,
+        })));
+        assert!(
+            !reasoning::supports(&app),
+            "being available is not an effort capability: the entry advertises only temperature",
+        );
+    });
+}
+
+#[test]
+fn one_model_id_takes_its_capabilities_from_the_routes_group() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        use mercury_engine::models::ModelMetadata;
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "kimi-k3".into(),
+            supported_parameters: vec!["temperature".into()],
+            group_metadata: [
+                ("team".to_string(), ModelMetadata {
+                    supports_reasoning: Some(true),
+                    reasoning_efforts: Some(vec!["low".into(), "high".into()]),
+                    ..Default::default()
+                }),
+                ("plain".to_string(), ModelMetadata { supports_reasoning: Some(false), ..Default::default() }),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }];
+        // A snapshot carries this window's own options, so the profile's group is the one the
+        // composer would otherwise read. Each case gives the two groups opposite capabilities.
+        let snapshot = |group: &str, profile_group: &str| {
+            remote::Update::snapshot(json!({
+                "messages": [],
+                "info": {
+                    "model": "profile-model",
+                    "generation_options": {"provider_group": profile_group},
+                    "channel_model": {"model": "kimi-k3", "group": group, "source": "selected", "available": true},
+                },
+                "running": false,
+            }))
+        };
+        let _ = app.gateway_update(snapshot("team", "plain"));
+        assert_eq!(app.channel_model().and_then(|channel| channel.group.as_deref()), Some("team"));
+        assert_eq!(app.composer_options().provider_group.as_deref(), Some("plain"));
+        assert!(
+            reasoning::supports(&app),
+            "the route's group advertises an effort even though this window's group does not",
+        );
+        let _ = app.gateway_update(snapshot("plain", "team"));
+        assert_eq!(app.composer_options().provider_group.as_deref(), Some("team"));
+        assert!(
+            !reasoning::supports(&app),
+            "the route's own group is read, and it advertises no effort",
+        );
+    });
+}
+
+#[test]
+fn an_ungrouped_channel_route_does_not_borrow_the_profiles_group() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        use mercury_engine::models::ModelMetadata;
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        let snapshot = |profile_group: &str| {
+            remote::Update::snapshot(json!({
+                "messages": [],
+                "info": {
+                    "model": "profile-model",
+                    "generation_options": {"provider_group": profile_group},
+                    // The gateway leaves `group` out of an ungrouped pick.
+                    "channel_model": {"model": "kimi-k3", "source": "selected", "available": true},
+                },
+                "running": false,
+            }))
+        };
+        // The profile's group advertises an effort; the base model does not.
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "kimi-k3".into(),
+            supported_parameters: vec!["temperature".into()],
+            group_metadata: [("team".to_string(), ModelMetadata {
+                supports_reasoning: Some(true),
+                reasoning_efforts: Some(vec!["low".into(), "high".into()]),
+                ..Default::default()
+            })]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }];
+        let _ = app.gateway_update(snapshot("team"));
+        assert!(app.channel_model().is_some_and(|channel| channel.group.is_none()));
+        assert_eq!(app.composer_options().provider_group.as_deref(), Some("team"));
+        assert!(
+            !reasoning::supports(&app),
+            "an ungrouped route runs the base model, so this window's group must not lend it an effort",
+        );
+        // The other way round: the base model advertises an effort and the profile's group does not.
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "kimi-k3".into(),
+            supported_parameters: vec!["reasoning_effort".into()],
+            reasoning_efforts: vec!["low".into(), "high".into()],
+            group_metadata: [("team".to_string(), ModelMetadata { supports_reasoning: Some(false), ..Default::default() })]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        }];
+        let _ = app.gateway_update(snapshot("team"));
+        assert!(
+            reasoning::supports(&app),
+            "the ungrouped route keeps the base model's own effort, which this window's group would remove",
+        );
+    });
+}
+
+#[test]
+fn a_chat_without_a_channel_route_reads_the_profiles_group() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        use mercury_engine::models::ModelMetadata;
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "remote-model".into(),
+            supported_parameters: vec!["temperature".into()],
+            group_metadata: [("team".to_string(), ModelMetadata {
+                supports_reasoning: Some(true),
+                reasoning_efforts: Some(vec!["low".into(), "high".into()]),
+                ..Default::default()
+            })]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }];
+        let _ = app.gateway_update(remote::Update::snapshot(json!({
+            "messages": [],
+            "info": {"model": "remote-model", "generation_options": {"provider_group": "team"}},
+            "running": false,
+        })));
+        assert!(app.channel_model().is_none(), "this chat's route overrides nothing");
+        assert!(
+            reasoning::supports(&app),
+            "a chat with no channel route still reads the profile's own group",
+        );
     });
 }

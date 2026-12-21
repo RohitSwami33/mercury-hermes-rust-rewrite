@@ -161,7 +161,7 @@ pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
         tr("Idle")
     };
     let mut content = column![
-        text(tr("Local")).size(18).font(medium()),
+        text(tr("Local")).size(18).font(ui::medium()),
         text(state)
             .size(12)
             .color(if app.running { p.accent } else { p.muted }),
@@ -183,7 +183,7 @@ pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
     if let Some(session) = &app.current {
         content = content
             .push(Space::new().height(16))
-            .push(text(&session.title).size(14).font(medium()))
+            .push(text(&session.title).size(14).font(ui::medium()))
             .push(metadata(tr("Session"), session.id.clone(), p))
             .push(metadata(
                 tr("Source"),
@@ -232,7 +232,7 @@ pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
             .unwrap_or_else(|_| approval.call.arguments.clone());
         content = content
             .push(Space::new().height(18))
-            .push(text(tr("Approval required")).size(14).font(medium()))
+            .push(text(tr("Approval required")).size(14).font(ui::medium()))
             .push(text(&approval.call.name).size(12).font(Font::MONOSPACE))
             .push(
                 scrollable(
@@ -317,7 +317,7 @@ fn session_row<'a>(app: &'a Mercury, session: &'a SessionSummary) -> Element<'a,
     }
     let mut open = button(
         column![
-            text(short(&session.title, 100)).size(14).font(medium()),
+            text(short(&session.title, 100)).size(14).font(ui::medium()),
             text(details).size(11).color(p.muted),
             text(&session.id)
                 .size(10)
@@ -465,12 +465,6 @@ fn provider_label(app: &Mercury) -> &'static str {
         tr("Custom endpoint")
     }
 }
-fn medium() -> Font {
-    Font {
-        weight: iced::font::Weight::Medium,
-        ..Font::DEFAULT
-    }
-}
 fn glyph(value: char, size: u16, color: Color) -> iced::widget::Text<'static> {
     text(value.to_string())
         .font(Font::with_name("codicon"))
@@ -504,7 +498,7 @@ fn choice_style(p: ui::Palette, selected: bool, status: button::Status) -> butto
 fn spawn_tree(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let list = &app.subagents;
-    let mut col = column![text(tr("Spawn tree")).size(14).font(medium()), text(tr("Live subagent activity for the current turn.")).size(12).color(p.muted)].spacing(6);
+    let mut col = column![text(tr("Spawn tree")).size(14).font(ui::medium()), text(tr("Live subagent activity for the current turn.")).size(12).color(p.muted)].spacing(6);
     if list.is_empty() {
         return col.push(container(column![ui::icon("hubot", 20, p.muted), text(tr("No live subagents")).size(13), text(tr("When a turn delegates work, child agents stream their progress here.")).size(12).color(p.muted)]
             .spacing(5).align_x(Alignment::Center)).padding(24).center_x(Fill)).into();
@@ -516,7 +510,7 @@ fn spawn_tree(app: &Mercury) -> Element<'_, Message> {
     let groups = list.iter().map(|s| s.delegation_id.as_str()).filter(|id| seen.insert(*id));
     let now = chrono::Utc::now().timestamp();
     for (n, group) in groups.enumerate() {
-        col = col.push(text(crate::tr_format!("DELEGATION {}", "委派 {}", "委派 {}", n + 1)).size(10).font(medium()).color(p.muted));
+        col = col.push(text(crate::tr_format!("DELEGATION {}", "委派 {}", "委派 {}", n + 1)).size(10).font(ui::medium()).color(p.muted));
         for agent in list.iter().filter(|s| s.delegation_id == group) {
             let (glyph, color) = match agent.status.as_str() {
                 "completed" => ("check", Color::from_rgb8(0x1f, 0x8a, 0x65)),
@@ -668,4 +662,390 @@ fn the_spawn_tree_groups_interleaved_delegations_and_reads_only_local_child_hist
         let visible = element_texts(spawn_tree(&app));
         assert!(visible.iter().all(|line| !line.contains("local-fixture-tool")));
     });
+}
+
+pub(super) mod archive_undo {
+    //! Undo the last successful archive from its notice, under the same profile and gateway.
+    use crate::{Banner, Mercury, Message, remote};
+    use crate::i18n::tr;
+    use iced::Task;
+    use std::path::PathBuf;
+
+    pub(crate) fn shortcut(app: &mut Mercury, action: crate::shortcuts::Action) -> Task<Message> {
+        if action == crate::shortcuts::Action::UndoArchive { return undo_latest(app); }
+        app.current.as_ref().map(|current| (current.id.clone(), !current.archived))
+            .map(|(id, archived)| archive(app, id, archived)).unwrap_or_else(Task::none)
+    }
+
+    fn may_archive(app: &mut Mercury, id: &str, archived: bool) -> bool {
+        if !app.current.as_ref().is_some_and(|current| current.id == id) { return true; }
+        let blocked = if app.running {
+            Some(tr("Stop the current response before archiving this session."))
+        } else if app.draft_files.archiving(id, app.run_id) {
+            Some(tr("This chat is still being archived."))
+        } else if archived && app.draft_files.pending > 0 {
+            Some(tr("Wait for the attachment to finish before archiving this session."))
+        } else if archived && app.draft_files.picking(id, app.run_id) {
+            Some(tr("Finish choosing the attachment before archiving this session."))
+        } else { None };
+        if let Some(note) = blocked { app.note(note); return false; }
+        if let Err(error) = app.save_draft() { app.error(error); return false; }
+        true
+    }
+
+    pub(crate) fn archive(app: &mut Mercury, id: String, archived: bool) -> Task<Message> {
+        if !may_archive(app, &id, archived) { return Task::none(); }
+        let summary = app.find_chat(&id);
+        if summary.as_ref().is_some_and(|summary| summary.source == mercury_library::SessionSource::Native) {
+            return match app.set_gateway_archive(id.clone(), archived) {
+                Ok(task) => {
+                    if archived && app.current.as_ref().is_some_and(|current| current.id == id) {
+                        app.draft_files.archive_pending = Some((id, app.run_id));
+                    }
+                    task
+                }
+                Err(error) => { app.error(error); Task::none() }
+            };
+        }
+        if !app.chat.is_remote() && let Some(library) = &app.library {
+            match library.set_archived(&id, archived) {
+                Ok(_) => committed(app, id, archived, false),
+                Err(error) => app.error(crate::tr_format!("Could not archive session: {error:#}", "无法归档会话：{error:#}", "無法封存工作階段：{error:#}")),
+            }
+        }
+        Task::none()
+    }
+
+    fn committed(app: &mut Mercury, id: String, archived: bool, native: bool) {
+        let is_current = app.current.as_ref().is_some_and(|current| current.id == id);
+        app.session_menu = None;
+        if archived && is_current {
+            app.current = None;
+            app.session = None;
+            app.history = mercury_engine::History::default();
+            app.rebuild_markdown();
+            app.composer = iced::widget::text_editor::Content::new();
+            app.draft_files = crate::attachments::DraftFiles::default();
+            app.archive_filter = mercury_library::ArchiveFilter::Active;
+            app.search.clear();
+            app.create_chat();
+        } else if is_current && let Some(current) = &mut app.current {
+            current.archived = archived;
+        }
+        app.refresh_sessions();
+        record(app, id, archived, native);
+    }
+
+    pub(crate) fn changed(
+        app: &mut Mercury, epoch: u64, id: String, archived: bool, result: Result<serde_json::Value, String>,
+    ) {
+        if app.draft_files.archiving(&id, epoch) { app.draft_files.archive_pending = None; }
+        match result {
+            Ok(_) => committed(app, id, archived, true),
+            Err(error) => app.error(crate::tr_format!("Could not archive session: {error}", "无法归档会话：{error}", "無法封存工作階段：{error}")),
+        }
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct Archived {
+        pub token: String,
+        id: String,
+        root: PathBuf,
+        route: remote::Route,
+        native: bool,
+    }
+
+    impl Archived {
+        fn belongs_to(&self, app: &Mercury) -> bool {
+            app.library.as_ref().is_some_and(|library| library.root() == self.root.as_path())
+                && remote::Route::selected(&self.root, &app.connections).is_ok_and(|route| route == self.route)
+        }
+    }
+
+    pub(crate) fn available(app: &Mercury) -> Option<&Archived> {
+        if app.archive_restore.is_some() { return None; }
+        app.banner.as_ref()?.undo.as_ref().filter(|undo| undo.belongs_to(app))
+    }
+
+    pub(crate) fn record(app: &mut Mercury, id: String, archived: bool, native: bool) {
+        if !archived {
+            if app.banner.as_ref().and_then(|banner| banner.undo.as_ref()).is_some_and(|undo| undo.id == id) {
+                app.note(tr("Chat restored."));
+            }
+            return;
+        }
+        let Some(library) = &app.library else { return };
+        let root = library.root().to_owned();
+        let Ok(route) = remote::Route::selected(&root, &app.connections) else { return };
+        app.banner = Some(Banner {
+            text: tr("Chat archived.").into(),
+            error: false,
+            undo: Some(Archived { token: uuid::Uuid::new_v4().to_string(), id, root, route, native }),
+        });
+    }
+
+    pub(crate) fn undo_latest(app: &mut Mercury) -> Task<Message> {
+        let Some(token) = available(app).map(|undo| undo.token.clone()) else { return Task::none() };
+        undo(app, &token)
+    }
+
+    pub(crate) fn undo(app: &mut Mercury, token: &str) -> Task<Message> {
+        let Some(undo) = available(app).filter(|undo| undo.token == token).cloned() else {
+            return Task::none();
+        };
+        app.archive_restore = Some(undo.clone());
+        if undo.native {
+            let connection = match app.chat_connection() {
+                Ok(connection) => connection,
+                Err(error) => { finished(app, token, Err(error)); return Task::none() }
+            };
+            let token = token.to_owned();
+            return Task::perform(async move {
+                connection.request("catalog.session.set", serde_json::json!({"session_id":undo.id,"archived":false})).await
+            }, move |result| Message::ArchiveUndoDone(token.clone(), result));
+        }
+        let result = app.library.as_ref().unwrap().set_archived(&undo.id, false)
+            .map(|_| serde_json::Value::Null).map_err(|error| error.to_string());
+        finished(app, token, result);
+        Task::none()
+    }
+
+    pub(crate) fn finished(app: &mut Mercury, token: &str, result: Result<serde_json::Value, String>) {
+        let Some(undo) = app.archive_restore.as_ref().filter(|undo| undo.token == token).cloned() else { return };
+        app.archive_restore = None;
+        if !undo.belongs_to(app) { return; }
+        let notice_matches = app.banner.as_ref().and_then(|banner| banner.undo.as_ref())
+            .is_some_and(|notice| notice.token == token);
+        match result {
+            Ok(_) => {
+                if let Some(current) = &mut app.current && current.id == undo.id { current.archived = false; }
+                app.refresh_sessions();
+                if notice_matches { app.note(tr("Chat restored.")); }
+            }
+            Err(error) if notice_matches => {
+                let banner = app.banner.as_mut().unwrap();
+                banner.text = crate::tr_format!("Could not restore this chat ({error}).", "无法恢复聊天：{error}", "無法還原聊天：{error}");
+                banner.error = true;
+            }
+            Err(_) => {},
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn archive_shortcuts_toggle_the_current_chat_and_undo_uses_the_latest_notice() {
+            use crate::shortcuts::Action;
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let chat = library.create_session(None, Some("Shortcut chat")).unwrap();
+            app.current = Some(chat.clone());
+            app.sessions = vec![chat.clone()];
+            let _ = shortcut(&mut app, Action::ArchiveSession);
+            assert!(app.draft_files.archiving(&chat.id, app.run_id));
+            assert!(!library.session(&chat.id).unwrap().archived, "the native owner request is queued");
+            app.draft_files.archive_pending = None;
+            library.set_archived(&chat.id, true).unwrap();
+            let archived = library.session(&chat.id).unwrap();
+            app.current = Some(archived.clone());
+            app.sessions = vec![archived];
+            let _ = shortcut(&mut app, Action::ArchiveSession);
+            assert!(app.draft_files.archive_pending.is_none(), "the same shortcut requests restoration for an archived chat");
+            let draft = library.create_session(None, Some("New draft")).unwrap();
+            app.current = Some(draft.clone());
+            record(&mut app, chat.id.clone(), true, false);
+            let _ = shortcut(&mut app, Action::UndoArchive);
+            assert!(!library.session(&chat.id).unwrap().archived);
+            assert_eq!(app.current.as_ref().unwrap().id, draft.id);
+            assert!(app.draft_files.archive_pending.is_none());
+        }
+
+        #[test]
+        fn restoration_notices_clear_only_the_matching_archive() {
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let first = library.create_session(None, Some("First archive")).unwrap();
+            let second = library.create_session(None, Some("Another restored chat")).unwrap();
+            record(&mut app, first.id.clone(), true, false);
+            let token = available(&app).unwrap().token.clone();
+            record(&mut app, second.id, false, false);
+            assert_eq!(available(&app).unwrap().token, token, "another restore preserves the available Undo");
+            record(&mut app, first.id, false, false);
+            assert!(available(&app).is_none(), "restoring the matching chat retires its Undo");
+        }
+
+        #[test]
+        fn a_failed_pending_restore_preserves_a_dismissed_or_replaced_notice() {
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let chat = library.create_session(None, Some("Pending restore")).unwrap();
+            for replace in [false, true] {
+                record(&mut app, chat.id.clone(), true, false);
+                let operation = available(&app).unwrap().clone();
+                app.archive_restore = Some(operation.clone());
+                if replace { app.note("Keep the newer notice"); } else { app.banner = None; }
+                let notice = app.banner.as_ref().map(|banner| (banner.text.clone(), banner.error));
+                finished(&mut app, &operation.token, Err("fixture restore failure".into()));
+                assert!(app.archive_restore.is_none());
+                assert_eq!(app.banner.as_ref().map(|banner| (banner.text.clone(), banner.error)), notice);
+            }
+        }
+
+        #[test]
+        fn uncached_native_archives_require_the_owner_and_remote_views_leave_local_rows_alone() {
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let chat = library.create_session(None, Some("Uncached native chat")).unwrap();
+            assert_eq!(chat.source, mercury_library::SessionSource::Native);
+            app.current = None;
+            app.sessions.clear();
+            app.chat = Default::default();
+            assert_eq!(app.find_chat(&chat.id).unwrap().source, mercury_library::SessionSource::Native);
+            let _ = archive(&mut app, chat.id.clone(), true);
+            assert!(!library.session(&chat.id).unwrap().archived, "a native chat must be archived through its owner");
+            assert!(app.chat.connection.is_some(), "a native archive queues work on the profile gateway");
+            assert!(available(&app).is_none());
+            app.banner = None;
+            let root = library.root().to_owned();
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = "https://archive-fixture.example".into();
+            crate::connections::save_test_token(&root, "https://archive-fixture.example", "fixture").unwrap();
+            let route = remote::Route::selected(&root, &app.connections).unwrap();
+            app.chat.connection = Some(remote::Connection::new(root, route, mercury_engine::Config::default()));
+            let mut stale = chat.clone();
+            stale.source = mercury_library::SessionSource::LegacyRust;
+            app.sessions = vec![stale];
+            let _ = archive(&mut app, chat.id.clone(), true);
+            assert!(!library.session(&chat.id).unwrap().archived, "a remote view cannot change a same-ID local row");
+            assert!(app.banner.is_none());
+        }
+
+        #[test]
+        fn successful_restore_updates_only_the_matching_current_chat() {
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let restored = library.create_session(None, Some("Restored chat")).unwrap();
+            let other = library.create_session(None, Some("Another archived chat")).unwrap();
+            library.set_archived(&other.id, true).unwrap();
+            for (id, archived) in [(&restored.id, false), (&other.id, true)] {
+                let mut current = library.session(id).unwrap();
+                current.archived = true;
+                app.current = Some(current);
+                record(&mut app, restored.id.clone(), true, false);
+                let operation = available(&app).unwrap().clone();
+                app.archive_restore = Some(operation.clone());
+                finished(&mut app, &operation.token, Ok(serde_json::Value::Null));
+                assert_eq!(app.current.as_ref().unwrap().id, *id);
+                assert_eq!(app.current.as_ref().unwrap().archived, archived);
+                assert!(app.archive_restore.is_none());
+            }
+        }
+
+        #[test]
+        fn undo_restores_only_the_latest_archive_and_keeps_the_draft() {
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let first = library.create_session(None, Some("First")).unwrap();
+            let second = library.create_session(None, Some("Second")).unwrap();
+            let draft = library.create_session(None, Some("Current draft")).unwrap();
+            app.current = Some(draft.clone());
+            app.composer = iced::widget::text_editor::Content::with_text("Keep writing");
+            for chat in [&first, &second] { library.set_archived(&chat.id, true).unwrap(); }
+            record(&mut app, first.id.clone(), true, false);
+            let old_token = available(&app).unwrap().token.clone();
+            record(&mut app, second.id.clone(), true, false);
+            let _ = undo(&mut app, &old_token);
+            assert!(library.session(&first.id).unwrap().archived);
+            assert!(library.session(&second.id).unwrap().archived);
+            let _ = undo_latest(&mut app);
+            assert!(!library.session(&second.id).unwrap().archived);
+            assert!(library.session(&first.id).unwrap().archived);
+            assert_eq!(app.current.as_ref().unwrap().id, draft.id);
+            assert_eq!(app.composer.text(), "Keep writing");
+            assert!(available(&app).is_none());
+            assert!(!mercury_library::Library::open(library.root()).unwrap().session(&second.id).unwrap().archived);
+            record(&mut app, first.id.clone(), true, false);
+            let token = available(&app).unwrap().token.clone();
+            app.dismiss(Message::Dismiss);
+            let _ = undo(&mut app, &token);
+            assert!(library.session(&first.id).unwrap().archived);
+        }
+
+        #[test]
+        fn undo_refuses_another_owner_and_a_failed_restore_can_be_retried() {
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let chat = library.create_session(None, Some("Archived")).unwrap();
+            library.set_archived(&chat.id, true).unwrap();
+            record(&mut app, chat.id.clone(), true, false);
+            let token = available(&app).unwrap().token.clone();
+            let other = tempfile::tempdir().unwrap();
+            app.library = Some(mercury_library::Library::open(other.path()).unwrap());
+            assert!(available(&app).is_none());
+            let _ = undo(&mut app, &token);
+            finished(&mut app, &token, Ok(serde_json::Value::Null));
+            assert!(library.session(&chat.id).unwrap().archived);
+            app.library = Some(library.clone());
+            let selected = app.connections.config.clone();
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = "https://another-gateway.example".into();
+            assert!(available(&app).is_none());
+            let _ = undo(&mut app, &token);
+            assert!(library.session(&chat.id).unwrap().archived);
+            app.connections.config = selected;
+            app.archive_restore = app.banner.as_ref().and_then(|banner| banner.undo.clone());
+            finished(&mut app, &token, Err("Store unavailable".into()));
+            assert!(app.banner.as_ref().unwrap().error);
+            assert_eq!(available(&app).unwrap().token, token);
+            let _ = undo(&mut app, &token);
+            assert!(!library.session(&chat.id).unwrap().archived);
+            assert!(available(&app).is_none());
+        }
+
+        #[test]
+        fn a_pending_completion_cannot_refresh_a_different_profile_or_route() {
+            if !crate::interaction_tests::in_isolated_profile() { return; }
+            let (mut app, _boot) = Mercury::new();
+            let library = app.library.as_ref().unwrap().clone();
+            let chat = library.create_session(None, Some("Archived")).unwrap();
+            record(&mut app, chat.id.clone(), true, false);
+            let operation = available(&app).unwrap().clone();
+            let other = tempfile::tempdir().unwrap();
+            app.library = Some(mercury_library::Library::open(other.path()).unwrap());
+            app.archive_restore = Some(operation.clone());
+            app.note("Other profile notice");
+            finished(&mut app, &operation.token, Ok(serde_json::Value::Null));
+            assert_eq!(app.banner.as_ref().unwrap().text, "Other profile notice");
+            assert!(app.archive_restore.is_none());
+            app.library = Some(library);
+            app.archive_restore = Some(operation.clone());
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = "https://another-gateway.example".into();
+            finished(&mut app, &operation.token, Ok(serde_json::Value::Null));
+            assert_eq!(app.banner.as_ref().unwrap().text, "Other profile notice");
+            assert!(app.archive_restore.is_none());
+        }
+
+        #[test]
+        fn the_archive_shortcut_leaves_text_editor_undo_to_the_editor() {
+            use crate::shortcuts::{Action, Bindings};
+            use iced::keyboard::{Key, Modifiers, key::Physical};
+            let bindings = Bindings::default();
+            let key = Key::Character("z".into());
+            let physical = Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified);
+            let command = if cfg!(target_os = "macos") { Modifiers::LOGO } else { Modifiers::CTRL };
+            assert_eq!(bindings.action_for_key(&key, physical, command, false), Some(Action::UndoArchive));
+            assert_eq!(bindings.action_for_key(&key, physical, command, true), None);
+        }
+    }
+
 }

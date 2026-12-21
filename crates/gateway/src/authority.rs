@@ -1,20 +1,18 @@
 //! Durable admission and ordered execution for a gateway-owned session.
 use super::*;
+mod group;
+mod background;
+mod batch;
+pub(crate) use background::Submitter;
+pub(super) use batch::Claim;
 mod recovery;
+use group::GroupMember;
 use crate::peer_routes::{
     PeerAdmission, PeerIdentity, PeerRouteGrant, RouteHandoff, SessionRoute,
     initial_route_generation, is_initial_route_generation,
 };
 use super::session_loop::{LoopMutation, LoopOccurrence, LoopState};
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct GroupMember {
-    pub(super) round: String,
-    pub(super) name: String,
-    pub(super) display: String,
-    pub(super) title: String,
-    pub(super) first: bool,
-}
 
 enum QueueClaimSource {
     Connector,
@@ -64,6 +62,9 @@ pub(super) struct Receipt {
     pub(super) route_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) peer_admission: Option<PeerAdmission>,
+    /// A connection may lend the executing turn tools, never a restart or a retry.
+    #[serde(skip)]
+    pub(super) client_turn: Option<ClientTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_epoch: Option<u64>,
     pub(super) status: String,
@@ -109,6 +110,10 @@ pub(super) struct Receipt {
     pub(super) actor: Option<EffectActor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) workspace: Option<String>,
+    /// The member this background submission speaks for, recorded from the credential
+    /// that submitted it. The claim rechecks it; a submission ID never proves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) submitter: Option<Submitter>,
     /// Only the session's own workspace travels with a restored profile.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     session_workspace: bool,
@@ -148,7 +153,7 @@ impl Receipt {
         self.workspace.as_deref().is_none_or(|bound| settings.cwd.as_deref() == Some(Path::new(bound)))
     }
 
-    fn group_round_outcome(&self, running: bool) -> GroupRoundOutcome<'_> {
+    pub(super) fn group_round_outcome(&self, running: bool) -> GroupRoundOutcome<'_> {
         let status = match self.status.as_str() {
             "queued" => "pending",
             "started" if running => "pending",
@@ -172,6 +177,28 @@ impl Receipt {
         }
         current.model.clone_from(&self.model);
         Ok(mercury_engine::inference::ProviderRoute::new(current, self.options.provider_group.clone()))
+    }
+
+    // A legacy Teams key identifies member work but cannot prove its grant.
+    fn unverified_member_background(&self) -> bool {
+        !self.internal_background && self.submitter.is_none() && self.member_turn.is_none()
+            && matches!(&self.actor, Some(EffectActor::Producer { class }) if class == "delegated")
+            && self.input_id.as_deref().is_some_and(|id| id.starts_with("teams:"))
+    }
+
+    fn restore_queue_bindings(&mut self, dir: &Path) -> bool {
+        let mut changed = false;
+        if self.status == "queued" && self.unverified_member_background() {
+            self.status = "parked".into();
+            changed = true;
+        }
+        if self.session_workspace && matches!(self.status.as_str(), "queued" | "parked")
+            && !session_workspace(self.workspace.as_deref().map(Path::new), dir)
+        {
+            self.workspace = Some(dir.join("workspace").to_string_lossy().into_owned());
+            changed = true;
+        }
+        changed
     }
 
     fn legacy_background_rpc(&self) -> bool {
@@ -266,7 +293,7 @@ impl Receipt {
             result["loop_occurrence"] = json!(occurrence);
         }
         if let Some(group) = &self.group {
-            result["group_round_id"] = json!(group.round);
+            group.attribute(&mut result);
         }
         if include_result {
             result["result"] = json!(self.result);
@@ -355,12 +382,7 @@ impl Authority {
             .max(settings.execution_generation)
             .max(turns as u64);
         for receipt in &mut authority.receipts {
-            if receipt.session_workspace && matches!(receipt.status.as_str(), "queued" | "parked")
-                && !session_workspace(receipt.workspace.as_deref().map(Path::new), dir)
-            {
-                receipt.workspace = Some(dir.join("workspace").to_string_lossy().into_owned());
-                changed = true;
-            }
+            changed |= receipt.restore_queue_bindings(dir);
             if receipt.admitted_endpoint.is_none()
                 && receipt.status != "terminal"
                 && receipt.channel.is_none()
@@ -436,6 +458,7 @@ impl Authority {
                 },
                 route_generation: self.route.generation,
                 peer_admission: None,
+                client_turn: None,
                 owner_epoch: turn_index.is_some().then_some(1),
                 status: if turn_index.is_some() {
                     "unknown"
@@ -462,6 +485,7 @@ impl Authority {
                 capture: None,
                 memory_retention: None,
                 group: None,
+                submitter: None,
                 actor: Some(EffectActor::producer("legacy-queue")),
                 workspace: settings.cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned()),
                 session_workspace: session_workspace(settings.cwd.as_deref(), dir),
@@ -499,11 +523,17 @@ impl Authority {
         receipt.group.as_ref().map(|group| group.round.as_str())
     }
 
-    pub(super) fn group_round(&self, round: &str, running: bool) -> Option<GroupRoundOutcome<'_>> {
-        let mut members = self.receipts.iter()
-            .skip_while(|receipt| receipt.id != round)
-            .take_while(|receipt| receipt.group.as_ref().is_some_and(|group| group.round == round))
-            .peekable();
+    /// Both the round outcome and the reconnect roster cover the contiguous
+    /// admissions starting at the root. A child ID never selects a partial round.
+    pub(super) fn round_receipts<'a>(&'a self, round: &'a str) -> impl Iterator<Item = &'a Receipt> {
+        self.receipts.iter()
+            .skip_while(move |receipt| receipt.id != round)
+            .take_while(move |receipt| receipt.group.as_ref()
+                .is_some_and(|group| group.round == round))
+    }
+
+    pub(super) fn group_round<'a>(&'a self, round: &'a str, running: bool) -> Option<GroupRoundOutcome<'a>> {
+        let mut members = self.round_receipts(round).peekable();
         members.peek()?;
         // Use the first unfinished or unsuccessful member, not the last receipt:
         // a failure can cancel several later members in the same commit.
@@ -603,34 +633,44 @@ impl Authority {
         })
     }
 
-    /// A workspace mismatch blocks the FIFO without consuming a generation.
-    /// Return the blocked head so a wake can expose a retryable claim failure.
-    fn claim(
-        &mut self, turns: usize, authority_epoch: u64, hosted_rooms: bool, settings: &Settings,
-        allow_loop: impl FnOnce() -> bool,
-    ) -> Result<Option<Receipt>, &Receipt> {
+    // Admission and a deferred FIFO claim can straddle a new delegation.
+    fn loop_ready(&self, session: &LiveSession) -> bool {
+        self.session_loop.as_ref().is_some_and(|state| !state.waiting_for_child(session))
+    }
+
+    /// Start the FIFO head and the compatible queued prefix behind it as one execution,
+    /// at one generation, in one durable write. `allow_loop` is answered once, for a
+    /// scheduled head only; a loop wake is never batched with anything else.
+    /// A stale workspace returns the blocked index without consuming a generation.
+    fn claim(&mut self, turns: usize, authority_epoch: u64, hosted_rooms: bool,
+        settings: &Settings, drain: bool, allow_loop: impl FnOnce() -> bool,
+        admits: &dyn Fn(&Receipt) -> bool) -> Result<Option<Claim>, usize> {
         if self.route.check_hosted_execution(hosted_rooms).is_err() {
             return Ok(None);
         }
         let allows_scheduled_work = self.allows_background();
-        let Some(head) = self.receipts.iter_mut().find(|item| item.status != "terminal") else {
+        let Some(head_index) = self.receipts.iter().position(|item| item.status != "terminal") else {
             return Ok(None);
         };
+        let head = &self.receipts[head_index];
         if head.status != "queued" || !self.route.matches_receipt(head)
             || (head.loop_occurrence.is_some() && (!allows_scheduled_work || !allow_loop()))
         {
             return Ok(None);
         }
         if !head.matches_workspace(settings) {
-            return Err(head);
+            return Err(head_index);
         }
-        self.generation += 1;
-        head.generation = self.generation;
-        head.owner_epoch = Some(authority_epoch);
-        head.status = "started".into();
-        head.turn_index = Some(turns);
-        if head.admitted_ns == 0 { head.admitted_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0); }
-        Ok(Some(head.clone()))
+        // A submitter's permission is rechecked at claim time, not only at admission.
+        if !admits(head) {
+            return Ok(None);
+        }
+        let plan = if drain {
+            self.drain_plan(head_index, admits)
+        } else {
+            vec![head_index]
+        };
+        Ok(Some(self.start_execution(&plan, turns, authority_epoch)))
     }
 }
 
@@ -658,19 +698,34 @@ struct LegacyEntry {
 
 enum AdmissionOrigin<'a> {
     Loop(LoopOccurrence),
-    Chat { login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64>, actor: EffectActor, local_native: bool },
+    Chat {
+        login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64>,
+        actor: EffectActor, local_native: bool, client_turn: Option<ClientTurn>,
+    },
     Member {
         actor: teams::MemberTurn,
         login: auth::mercury::VerifiedLogin,
         expected_route_generation: Option<u64>,
     },
-    Background { unattended: bool, scheduled_route: Option<&'a provider_catalog::Selection>, client: Option<&'a Peer> },
+    Background {
+        unattended: bool,
+        scheduled_route: Option<&'a provider_catalog::Selection>,
+        submitter: Option<Submitter>,
+        client: Option<&'a Peer>,
+    },
     Channel,
     Telegram,
     Peer { admission: PeerAdmission, grant: PeerRouteGrant },
 }
 
 impl AdmissionOrigin<'_> {
+    fn client_turn(&self) -> Option<ClientTurn> {
+        match self {
+            Self::Chat { client_turn, .. } => client_turn.clone(),
+            _ => None,
+        }
+    }
+
     /// A local-native desktop client captures draft blobs itself and
     /// submits full objects without gateway staging, so the staged
     /// digest fence does not apply to its Chat admissions; admission
@@ -791,72 +846,22 @@ pub(super) fn staged_cap_error(
 }
 
 impl Shared {
-    pub(super) async fn submit(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
-        self.submit_chat(params, Some(peer), peer.verified_identity.clone()).await
-    }
-
     pub(super) async fn submit_http(
         self: &Arc<Self>,
         params: &Value,
         login: Option<auth::mercury::VerifiedLogin>,
     ) -> RpcResult {
         required_string(params, "submission_id")?;
-        self.submit_chat(params, None, login).await
+        reject_options(params, &["client_mcp"])?;
+        self.submit_chat(params, None, login, None).await
     }
 
-    pub(super) async fn submit_background_rpc(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
-        reject_options(
-            params,
-            &[
-                "api_text",
-                "model_override",
-                "turn_author",
-                "voice_context",
-                "voice_turn",
-                "truncate_before_row_id",
-                "truncate_before_user_ordinal",
-                "truncate_before_message_id",
-                "confirm_truncate",
-                "display_kind",
-            ],
-        )?;
-        let text = required_string(params, "text")?.trim().to_owned();
-        let session = self.attached(params, peer).await?;
-        if text.is_empty() || text.len() > MAX_PROMPT_BYTES {
-            return Err(RpcError::invalid(
-                "Enter a message or a staged attachment within the prompt limit",
-            ));
-        }
-        let submission_id = optional_string(params, "submission_id")?
-            .or(optional_string(params, "input_id")?)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("bg_{}", &new_id()[..6]));
-        if submission_id.is_empty() || submission_id.len() > 256 {
-            return Err(RpcError::invalid(
-                "submission identity must contain 1-256 bytes",
-            ));
-        }
-        // Background RPCs retain the client's actor and grant; only internal
-        // jobs run as producers.
-        let input_id = peer.member.map_or_else(|| submission_id.clone(), |member| {
-            format!("teams:{}:{submission_id}", member.member())
-        });
-        let origin = AdmissionOrigin::Background { unattended: false, scheduled_route: None, client: Some(peer) };
-        let receipt = self.admit(session, text, Vec::new(), Some(input_id), true, origin, None).await?;
-        let mut result = if peer.canonical {
-            receipt
-        } else {
-            json!({"status":"streaming","admission_id":receipt["admission_id"]})
-        };
-        result["task_id"] = json!(submission_id);
-        Ok(result)
-    }
-
-    async fn submit_chat(
+    pub(super) async fn submit_chat(
         self: &Arc<Self>,
         params: &Value,
         peer: Option<&Peer>,
         login: Option<auth::mercury::VerifiedLogin>,
+        client_turn: Option<ClientTurn>,
     ) -> RpcResult {
         reject_options(
             params,
@@ -983,7 +988,7 @@ impl Shared {
             let actor = peer.map(Peer::effect_actor).unwrap_or_else(|| EffectActor::operator(
                 login.as_ref().map(|login| EffectActor::account(login.identity())),
             ));
-            AdmissionOrigin::Chat { login, expected_route_generation, actor, local_native }
+            AdmissionOrigin::Chat { login, expected_route_generation, actor, local_native, client_turn }
         };
         let input = member.zip(input.as_deref()).map_or(input.clone(), |(actor, id)| {
             Some(format!("teams:{}:{id}", actor.member()))
@@ -1020,13 +1025,6 @@ impl Shared {
         self.admit(session, text.into(), Vec::new(), None, true, origin, None).await
     }
 
-    pub(crate) async fn submit_background(self: &Arc<Self>, session: Arc<LiveSession>, text: String, submission_id: String, unattended: bool, scheduled_route: Option<&provider_catalog::Selection>) -> RpcResult {
-        if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES || submission_id.is_empty() || submission_id.len() > 256 {
-            return Err(RpcError::invalid("Invalid background submission"));
-        }
-        self.admit(session, text, Vec::new(), Some(submission_id), true, AdmissionOrigin::Background { unattended, scheduled_route, client: None }, None).await
-    }
-
     pub(super) async fn submit_loop(
         self: &Arc<Self>, session: Arc<LiveSession>, occurrence: LoopOccurrence,
     ) -> RpcResult {
@@ -1053,7 +1051,7 @@ impl Shared {
         Ok(())
     }
 
-    pub(super) fn claim_channel(&self, session: &LiveSession, id: &str, permissions: ChannelExecution) -> Result<Option<Receipt>> {
+    pub(super) fn claim_channel(&self, session: &LiveSession, id: &str, permissions: ChannelExecution) -> Result<Option<Claim>> {
         ensure!(lock(&session.settings).channel_route.is_some(), "Expected a channel session");
         self.claim_pending_locked(session, Some((id, permissions)), QueueClaimSource::Connector)
     }
@@ -1097,7 +1095,7 @@ impl Shared {
         Ok(())
     }
 
-    pub(super) fn claim_telegram_turn(&self, session: &LiveSession) -> Result<Option<Receipt>> {
+    pub(super) fn claim_telegram_turn(&self, session: &LiveSession) -> Result<Option<Claim>> {
         ensure!(lock(&session.settings).is_telegram_session(), "Expected a Telegram conversation");
         self.claim_pending_locked(session, None, QueueClaimSource::Connector)
     }
@@ -1154,12 +1152,13 @@ impl Shared {
             rewound_attachments_digest: None,
             model: turn.model.clone(), options: GenerationOptions::default(), admitted_endpoint: None, sequence: authority.receipts.len() as u64 + 1,
             generation: authority.generation, owner_epoch: Some(self.authority_epoch), status: "terminal".into(), outcome: Some("published".into()),
-            route_generation: authority.route.generation, peer_admission: None,
+            route_generation: authority.route.generation, peer_admission: None, client_turn: None,
             result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, model_route_pinned: None, channel: None,
             committed_ns: None, python_selection: None, python_delivery: None, internal_background: false,
             capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None, member_turn: None, verified_login: None, governed_memory: None,
             actor: Some(producer),
             workspace,
+            submitter: None,
             session_workspace: false,
         });
         authority.persist(&session.writer, Some(&history))?;
@@ -1261,6 +1260,7 @@ impl Shared {
             sequence: 0,
             generation: 0,
             route_generation: initial_route_generation(),
+            client_turn: origin.client_turn(),
             peer_admission: match &origin {
                 AdmissionOrigin::Peer { admission, .. } => Some(admission.clone()),
                 _ => None,
@@ -1294,6 +1294,7 @@ impl Shared {
             governed_memory,
             actor: Some(actor),
             workspace: None,
+            submitter: origin.submitter(),
             session_workspace: false,
         };
         let started = {
@@ -1364,11 +1365,10 @@ impl Shared {
                 {
                     return Ok(existing.value(&self.profile_id, &sid, self.authority_epoch, false));
                 }
-                let blocked = summary.archived || summary.bot.as_deref().is_some_and(|bot| bot.starts_with("group:"));
                 let due = view.authority.session_loop.as_ref().filter(|state| {
-                    state.due(chrono::Utc::now().timestamp_millis()).as_ref() == Some(occurrence)
+                    state.due_for(&session, chrono::Utc::now().timestamp_millis()).as_ref() == Some(occurrence)
                 });
-                let Some(state) = due.filter(|_| !blocked) else {
+                let Some(state) = due.filter(|_| session_loop::eligible(&summary)) else {
                     return Ok(json!({"status":"stale"}));
                 };
                 candidate.text = state.wake_prompt(occurrence);
@@ -1409,13 +1409,9 @@ impl Shared {
                 let group = self.library.groups().map_err(RpcError::internal)?.into_iter().find(|group| group.id == id)
                     .ok_or_else(|| RpcError::new(4004, "not_found", "Group no longer exists"))?;
                 if group.members.is_empty() { return Err(RpcError::invalid("Group has no members")); }
-                let bots = self.library.bots().map_err(RpcError::internal)?;
-                let mut members = Vec::new();
-                for name in group.members {
-                    let bot = bots.iter().find(|bot| bot.name == name).ok_or_else(|| RpcError::invalid("Group member no longer exists"))?;
-                    members.push((name, bot.display_name.clone()));
-                }
-                members
+                let bots = self.library.registered_bots().map_err(RpcError::internal)?;
+                GroupMember::capture(&group, &bots, &candidate.id, &summary.title)
+                    .ok_or_else(|| RpcError::invalid("Group member no longer exists"))?
             } else { Vec::new() };
             if pending + members.len().max(1) > 51 {
                 return Err(RpcError::new(4001, "queue_full", "Session queue is full"));
@@ -1439,11 +1435,10 @@ impl Shared {
                 next.session_loop.as_mut().expect("validated due loop").reserve(occurrence);
             }
             candidate.sequence = next.receipts.len() as u64 + 1;
-            if let Some((name, display)) = members.first() {
-                candidate.group = Some(GroupMember { round: candidate.id.clone(), name: name.clone(), display: display.clone(), title: summary.title.clone(), first: true });
-            }
+            candidate.group = members.first().cloned();
             next.receipts.push_back(candidate.clone());
-            for (name, display) in members.into_iter().skip(1) {
+            for member in members.into_iter().skip(1) {
+                let display = &member.display;
                 let mut child = candidate.clone();
                 child.id = new_id();
                 if child.peer_admission.is_none() {
@@ -1454,7 +1449,7 @@ impl Shared {
                 child.rewound_attachments_digest = None;
                 child.attachments.clear();
                 child.sequence = next.receipts.len() as u64 + 1;
-                child.group = Some(GroupMember { round: candidate.id.clone(), name, display, title: summary.title.clone(), first: false });
+                child.group = Some(member);
                 next.receipts.push_back(child);
             }
             // A scheduled loop submission already holds the catalog fence. A
@@ -1463,7 +1458,7 @@ impl Shared {
             let claim = if view.running || channel || telegram {
                 None
             } else {
-                next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, &settings, || {
+                next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, &settings, true, || {
                     if !matches!(origin, AdmissionOrigin::Loop(_)) {
                         catalog = self.catalog_edits.try_lock().ok();
                         if catalog.is_none() {
@@ -1471,7 +1466,8 @@ impl Shared {
                         }
                     }
                     self.library.session(&sid).is_ok_and(|summary| !summary.archived)
-                }).map_err(|_| stale_workspace(&view))?
+                        && view.authority.loop_ready(&session)
+                }, &|receipt| self.submitter_admits(&summary, receipt)).map_err(|_| stale_workspace(&view))?
             };
             if claim.is_none() && next.cancel_unavailable_hosted_queue(self.hosted_rooms) {
                 candidate = next.receipts.iter().find(|receipt| receipt.id == candidate.id)
@@ -1483,12 +1479,15 @@ impl Shared {
             view.authority = next;
             view.revision += 1;
             self.skill_curator.note_activity();
-            if let Some(receipt) = claim {
-                if receipt.id == candidate.id {
-                    candidate = receipt.clone();
-                }
-                Self::begin(&mut view, &receipt, self.shutdown.child_token());
-                self.register_worker(session.clone(), receipt);
+            if let Some(claim) = claim {
+                // The reply names this submission's own receipt, even when the
+                // snapshot started it as a follower of an older head.
+                candidate = view.authority.receipts.iter()
+                    .find(|receipt| receipt.id == candidate.id)
+                    .cloned()
+                    .unwrap_or_else(|| claim.head.clone());
+                Self::begin(&mut view, &claim.head, self.shutdown.child_token());
+                self.register_worker(session.clone(), claim);
                 true
             } else {
                 false
@@ -1527,7 +1526,7 @@ impl Shared {
         Ok(())
     }
 
-    fn claim_next(&self, session: &LiveSession, source: QueueClaimSource) -> Result<Option<Receipt>> {
+    fn claim_next(&self, session: &LiveSession, source: QueueClaimSource) -> Result<Option<Claim>> {
         let connector_owned = {
             let settings = lock(&session.settings);
             settings.channel_route.is_some() || settings.is_telegram_session()
@@ -1561,20 +1560,25 @@ impl Shared {
 
     fn claim_pending_locked(
         &self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>, source: QueueClaimSource,
-    ) -> Result<Option<Receipt>> {
-        let sid = lock(&session.summary).id.clone();
+    ) -> Result<Option<Claim>> {
+        // Summary preparation and session reads take summary before view. Snapshot
+        // it once so neither queue settlement nor the claim reverses that order.
+        let summary = lock(&session.summary).clone();
+        let sid = &summary.id;
         let settings = lock(&session.settings);
         let mut view = lock(&session.view);
         let report_failure = matches!(source, QueueClaimSource::Worker);
         self.settle_unavailable_hosted_queue(session, &mut view).inspect_err(|error| {
             if report_failure {
-                self.emit_locked(session, &sid, &mut view, "error",
+                self.emit_locked(session, sid, &mut view, "error",
                     json!({"message":format!("Could not claim queued turn: {error:#}")}));
             }
         })?;
         if view.running || !self.is_accepting_work() {
             return Ok(None);
         }
+        let admits = |receipt: &Receipt| self.submitter_admits(&summary, receipt);
+        Self::settle_unadmitted_queue(&session.writer, &mut view, &admits)?;
         let mut next = view.authority.clone();
         if let Some((key, permissions)) = channel {
             let Some(head) = next.receipts.iter_mut().find(|receipt| receipt.status != "terminal") else {
@@ -1590,12 +1594,16 @@ impl Shared {
             head.channel = Some(permissions);
         }
         let mut catalog = None;
-        let attempt = next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, &settings, || {
+        let drain = !matches!(source, QueueClaimSource::Connector);
+        let attempt = next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, &settings, drain, || {
+            if !view.authority.loop_ready(session) {
+                return false;
+            }
             // Archive takes the opposite lock order. A busy catalog leaves the
             // loop queued for the scheduler to retry.
             catalog = self.catalog_edits.try_lock().ok();
-            catalog.is_some() && self.library.session(&sid).is_ok_and(|summary| !summary.archived)
-        });
+            catalog.is_some() && self.library.session(sid).is_ok_and(|summary| !summary.archived)
+        }, &admits);
         let retain_failure = !matches!(source, QueueClaimSource::Connector) && view.authority.route.is_native();
         let mut failed = |claim: &Receipt, message: std::fmt::Arguments<'_>| {
             if report_failure || retain_failure {
@@ -1609,7 +1617,7 @@ impl Shared {
                     payload["group_round_id"] = json!(group.round);
                 }
                 if report_failure {
-                    self.emit_scoped_locked(session, &sid, &mut view, "error", payload.clone(), EventScope::Session);
+                    self.emit_scoped_locked(session, sid, &mut view, "error", payload.clone(), EventScope::Session);
                 }
                 if retain_failure {
                     view.queued_claim_failure = Some(payload);
@@ -1619,38 +1627,38 @@ impl Shared {
         let claim = match attempt {
             Ok(Some(claim)) => claim,
             Ok(None) => return Ok(None),
-            Err(head) => {
-                failed(head, format_args!("{}", Refusal::StaleWorkspace.message()));
+            Err(index) => {
+                failed(&next.receipts[index], format_args!("{}", Refusal::StaleWorkspace.message()));
                 return Ok(None);
             }
         };
-        next.persist(&session.writer, None).inspect_err(|error| failed(&claim, format_args!("{error:#}")))?;
+        next.persist(&session.writer, None).inspect_err(|error| failed(&claim.head, format_args!("{error:#}")))?;
         view.authority = next;
         view.revision += 1;
         self.skill_curator.note_activity();
-        Self::begin(&mut view, &claim, self.shutdown.child_token());
+        Self::begin(&mut view, &claim.head, self.shutdown.child_token());
         Ok(Some(claim))
     }
 
     #[cfg(test)]
-    pub(super) async fn spawn_worker(self: &Arc<Self>, session: Arc<LiveSession>, first: Receipt) {
+    pub(super) async fn spawn_worker(self: &Arc<Self>, session: Arc<LiveSession>, first: Claim) {
         self.register_worker(session, first);
     }
 
-    fn register_worker(self: &Arc<Self>, session: Arc<LiveSession>, first: Receipt) {
+    fn register_worker(self: &Arc<Self>, session: Arc<LiveSession>, first: Claim) {
         let mut tasks = lock(&self.turns);
         tasks.retain(|t| !t.is_finished());
         let owner = self.clone();
         tasks.push(tokio::spawn(async move {
-            let mut admission = first;
+            let mut claim = first;
             loop {
-                let config = if let Some(provider) = admission.channel.as_ref().and_then(|channel| channel.provider.clone()) {
+                let config = if let Some(provider) = claim.head.channel.as_ref().and_then(|channel| channel.provider.clone()) {
                     provider
                 } else {
                     let current = lock(&session.config).clone();
-                    admission.bound_route(owner.library.root(), current)
+                    claim.head.bound_route(owner.library.root(), current)
                         .map(|route| route.config)
-                        .unwrap_or_else(|_| provider_catalog::changed_provider(admission.model.clone()))
+                        .unwrap_or_else(|_| provider_catalog::changed_provider(claim.head.model.clone()))
                 };
                 let cancel = lock(&session.view)
                     .cancel
@@ -1658,7 +1666,7 @@ impl Shared {
                     .expect("claimed turn has cancellation token");
                 let cont = owner
                     .clone()
-                    .run_turn(session.clone(), config, admission, cancel)
+                    .run_turn(session.clone(), config, claim, cancel)
                     .await;
                 // The turn ended: a key rotation deferred while it ran
                 // applies now, ahead of claiming the next receipt.
@@ -1671,7 +1679,7 @@ impl Shared {
                     owner.claim_next(&session, QueueClaimSource::Worker)
                 };
                 match claimed {
-                    Ok(Some(next)) => admission = next,
+                    Ok(Some(next)) => claim = next,
                     Ok(None) | Err(_) => break,
                 }
             }
@@ -1682,11 +1690,18 @@ impl Shared {
         &self, next: &mut Authority, index: usize, peer: &Peer, summary: &SessionSummary,
     ) -> Result<Receipt, RpcError> {
         let mut root = next.receipts[index].clone();
+        if root.unverified_member_background() {
+            return Err(teams::denied());
+        }
         root.member_turn = self.refresh_member_turn(root.member_turn.as_ref(), peer, summary)?;
         if let Some(login) = peer.verified_identity.as_ref()
             && root.verified_login.as_ref().is_some_and(|prior| prior.identity() == login.identity())
         {
             root.verified_login = Some(login.clone());
+        }
+        if let Some(member) = &root.group {
+            member.check_owner(&self.library, summary.bot.as_deref())
+                .map_err(|_| RpcError::invalid("The original group member is unavailable. The prompt remains parked"))?;
         }
         root.status = "queued".into();
         if root.model.is_empty() { root.model = self.provider().model.clone(); }
@@ -1696,20 +1711,17 @@ impl Shared {
             let group = self.library.groups().map_err(RpcError::internal)?.into_iter().find(|group| group.id == group_id)
                 .ok_or_else(|| RpcError::new(4004, "not_found", "Group no longer exists; the prompt remains parked"))?;
             if group.members.is_empty() { return Err(RpcError::invalid("Group has no members; the prompt remains parked")); }
-            let bots = self.library.bots().map_err(RpcError::internal)?;
-            let mut members = Vec::new();
-            for name in group.members {
-                let bot = bots.iter().find(|bot| bot.name == name).ok_or_else(|| RpcError::invalid("Group member no longer exists; the prompt remains parked"))?;
-                members.push((name, bot.display_name.clone()));
-            }
+            let bots = self.library.registered_bots().map_err(RpcError::internal)?;
+            let members = GroupMember::capture(&group, &bots, &root.id, &summary.title)
+                .ok_or_else(|| RpcError::invalid("Group member no longer exists; the prompt remains parked"))?;
             let pending = next.receipts.iter().filter(|receipt| receipt.status != "terminal").count();
             if pending + members.len() - 1 > 51 { return Err(RpcError::new(4001, "queue_full", "Group round exceeds the queue limit; the prompt remains parked")); }
             if next.receipts.iter().skip(index + 1).any(|receipt| receipt.status == "terminal") {
                 return Err(RpcError::unsupported("Cannot expand this legacy group prompt without changing completed receipts; the prompt remains parked"));
             }
-            let (name, display) = members.remove(0);
-            root.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: true });
-            for (offset, (name, display)) in members.into_iter().enumerate() {
+            root.group = members.first().cloned();
+            for (offset, member) in members.into_iter().skip(1).enumerate() {
+                let display = &member.display;
                 let mut child = root.clone();
                 child.id = new_id();
                 child.input_id = Some(format!("group-child:{}:legacy-{}", root.id, offset + 1));
@@ -1717,7 +1729,7 @@ impl Shared {
                 child.original_text_digest = None;
                 child.rewound_attachments_digest = None;
                 child.attachments.clear();
-                child.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: false });
+                child.group = Some(member);
                 children.push(child);
             }
         }
@@ -1810,17 +1822,17 @@ impl Shared {
             if view.authority.route.hosted_room.is_some() {
                 return Err(stale_route(&view));
             }
-            if view.queued_claim_failure().is_some()
-                && view.authority.receipts.iter().find(|receipt| receipt.status != "terminal")
-                    .is_some_and(|head| !head.matches_workspace(&settings))
-            {
-                return Err(stale_workspace(&view));
+            let retry_claim = view.queued_claim_failure().is_some();
+            if retry_claim && let Some(head) = view.authority.receipts.iter().find(|receipt| receipt.status != "terminal") {
+                head.check_controller(peer)?;
+                if !head.matches_workspace(&settings) {
+                    return Err(stale_workspace(&view));
+                }
             }
             let parked: Vec<String> = view.authority.receipts.iter()
                 .filter(|receipt| receipt.status == "parked")
                 .map(|receipt| receipt.id.clone()).collect();
             if parked.is_empty() {
-                let retry_claim = view.queued_claim_failure().is_some();
                 if retry_claim {
                     self.require_admission()?;
                 }
@@ -1912,13 +1924,13 @@ impl Shared {
                 peer.check_native_route(&view)?;
             }
             let mut next = view.authority.clone();
-            let route = &next.route;
             let receipt = next
                 .receipts
-                .iter_mut()
+                .iter()
                 .find(|r| r.id == id)
+                .cloned()
                 .ok_or_else(|| RpcError::new(4004, "not_found", "No such admission"))?;
-            if !route.matches_receipt(receipt) {
+            if !next.route.matches_receipt(&receipt) {
                 return Err(stale_route(&view));
             }
             if receipt.generation != generation {
@@ -1951,12 +1963,11 @@ impl Shared {
             {
                 turn.status = Status::Interrupted;
             }
-            receipt.status = "terminal".into();
-            receipt.outcome = Some("interrupted".into());
-            receipt.result = Some(
-                json!({"status":"interrupted","unknown_execution":true,"text":"","partial":true}),
-            );
-            let result = receipt.value(&self.profile_id, &sid, self.authority_epoch, true);
+            // Every unknown member of the one execution resolves together; the answer
+            // is the member the client asked about.
+            let result = next.resolve_unknown_execution(&receipt.id)
+                .expect("the requested unknown member resolves")
+                .value(&self.profile_id, &sid, self.authority_epoch, true);
             let round = receipt.group.as_ref().map(|group| group.round.clone());
             let occurrence = receipt.loop_occurrence.clone();
             if let Some(round) = round { next.cancel_group(&round); }

@@ -9,7 +9,7 @@ use std::{
 
 use a2a::{
     AgentCard, CancelTaskRequest, GetTaskRequest, JsonRpcRequest, JsonRpcResponse, Role,
-    SendMessageRequest, SendMessageResponse, Task, methods,
+    SendMessageRequest, SendMessageResponse, Task, TaskState, methods,
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use reqwest::{Client, RequestBuilder, Url};
@@ -234,13 +234,30 @@ fn result(request: &JsonRpcRequest, response: JsonRpcResponse) -> Result<Value> 
             value.get("task").is_some() ^ value.get("message").is_some(),
             "invalid A2A result"
         );
-        SendMessageResponse::deserialize(&value).map_err(|_| invalid())?;
+        let result = SendMessageResponse::deserialize(&value).map_err(|_| invalid())?;
+        if let Some(expected) = request
+            .params
+            .as_ref()
+            .and_then(|p| p["message"]["contextId"].as_str())
+        {
+            let context = match &result {
+                SendMessageResponse::Task(task) => Some(task.context_id.as_str()),
+                SendMessageResponse::Message(message) => message.context_id.as_deref(),
+            };
+            ensure!(context == Some(expected), "unexpected A2A context");
+        }
     } else {
         let task = Task::deserialize(&value).map_err(|_| invalid())?;
         ensure!(
             request.params.as_ref().is_some_and(|p| p["id"] == task.id),
             "unexpected A2A task"
         );
+        if request.method == methods::CANCEL_TASK {
+            ensure!(
+                task.status.state == TaskState::Canceled,
+                "A2A task was not canceled"
+            );
+        }
     }
     Ok(value)
 }
@@ -344,6 +361,46 @@ mod tests {
         assert!(request("SendMessage", json!({"message":{
             "messageId":"m", "role":"ROLE_USER", "parts":[{"text":"x", "url":"https://other"}]
         }})).is_err());
+    }
+
+    #[test]
+    fn send_checks_the_requested_context_in_both_reply_shapes() {
+        let mut params = json!({"message":{
+            "messageId":"m", "role":"ROLE_USER", "parts":[{"text":"hello"}]
+        }});
+        let fresh = request("SendMessage", params.clone()).unwrap().unwrap();
+        params["message"]["contextId"] = json!("ctx");
+        let req = request("SendMessage", params).unwrap().unwrap();
+        let answer = |request: &JsonRpcRequest, value| {
+            result(request, JsonRpcResponse::success(request.id.clone(), value))
+        };
+        let task = json!({"id":"t","contextId":"ctx","status":{"state":"TASK_STATE_WORKING"}});
+        let message = json!({"messageId":"reply","role":"ROLE_AGENT","parts":[{"text":"hi"}]});
+        assert!(answer(&req, json!({"message":message})).is_err());
+        for mut reply in [json!({"task":task}), json!({"message":message})] {
+            let key = if reply.get("task").is_some() {
+                "task"
+            } else {
+                "message"
+            };
+            reply[key]["contextId"] = json!("ctx");
+            assert!(answer(&req, reply.clone()).is_ok());
+            reply[key]["contextId"] = json!("other");
+            assert!(answer(&req, reply.clone()).is_err());
+            assert!(answer(&fresh, reply).is_ok());
+        }
+    }
+
+    #[test]
+    fn cancel_requires_the_matching_task_to_be_canceled() {
+        let req = request("CancelTask", json!({"id":"t"})).unwrap().unwrap();
+        let answer = |state| {
+            let task = json!({"id":"t","contextId":"ctx","status":{"state":state}});
+            result(&req, JsonRpcResponse::success(req.id.clone(), task))
+        };
+        assert!(answer(TaskState::Working).is_err());
+        assert!(answer(TaskState::Completed).is_err());
+        assert!(answer(TaskState::Canceled).is_ok());
     }
 
     #[test]

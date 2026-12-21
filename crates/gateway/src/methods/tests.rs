@@ -6,17 +6,21 @@ mod connectors;
 mod external_routine;
 mod groups;
 mod images;
+mod media;
 mod model;
 mod plugins_catalog;
 mod plugins_manage;
 mod profile;
+mod prune;
 mod request_answer;
 mod resume_queue;
+mod session_create;
 mod session_undo;
 mod stored_sessions;
 mod terminal;
 mod worker_race;
 mod workspace_move;
+mod worktrees;
 
 fn peer(local_native: bool) -> Peer {
     Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
@@ -114,6 +118,36 @@ async fn session_control_reads_idle_and_drives_the_live_loop_state() {
     assert_eq!(stopped["control"]["revision"], "");
     let slash = call("slash.exec", json!({"session_id":sid,"command":"/loop status"})).await.unwrap();
     assert_eq!(slash["result"]["loop"]["status"], "stopped");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn goal_control_words_win_over_trailing_text_and_refuse_bad_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Chat"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id":sid})).await.unwrap();
+
+    // `status please` reports the goal and says what it ignored; it does not
+    // set an objective.
+    let status = call("slash.exec", json!({"session_id":sid,"command":"/goal status please"})).await.unwrap();
+    let output = status["result"]["output"].as_str().unwrap();
+    assert!(output.contains("No loop or goal is set"), "{output}");
+    assert!(output.contains("ignored 'please'"), "{output}");
+
+    // A signed count is a count: out-of-range ones are refused, never read
+    // as a bare resume or as goal text.
+    for invalid in ["/goal continue 0", "/goal continue -1", "/goal resume +5000"] {
+        let refused = call("slash.exec", json!({"session_id":sid,"command":invalid})).await.unwrap_err();
+        assert_eq!(refused.code, -32602, "{invalid}");
+    }
+
+    // A bare continuation needs a goal to act on.
+    let missing = call("slash.exec", json!({"session_id":sid,"command":"/goal continue"})).await.unwrap_err();
+    assert_eq!(missing.data["reason"], "goal_inactive");
     gateway.shutdown().await.unwrap();
 }
 
@@ -273,7 +307,7 @@ async fn session_control_drives_the_goal_lifecycle_and_it_survives_a_restart() {
     spec.interval_ms = Some(3_600_000);
     let started = gateway
         .shared
-        .control_session_loop(session.clone(), LoopCommand::Start(spec), None)
+        .control_session_loop(session.clone(), LoopCommand::Start(spec), None, None)
         .await
         .unwrap();
     assert!(started["output"].as_str().unwrap().starts_with("Goal running"), "{}", started["output"]);
@@ -364,6 +398,98 @@ async fn session_control_drives_the_goal_lifecycle_and_it_survives_a_restart() {
 }
 
 #[tokio::test]
+async fn a_goal_dismissal_rechecks_the_snapshot_it_was_offered_on() {
+    use crate::session_loop::{LoopCommand, LoopSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Goal dismiss"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id":sid})).await.unwrap();
+    let start = async |objective: &str| {
+        let session = gateway.shared.session(&sid).await.unwrap();
+        let mut spec = LoopSpec::goal(objective.into());
+        spec.later = true;
+        spec.interval_ms = Some(3_600_000);
+        gateway.shared.control_session_loop(session, LoopCommand::Start(spec), None, None).await.unwrap();
+    };
+    start("Ship the fixture").await;
+
+    let offered = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+    let revision = offered["revision"].as_str().unwrap().to_owned();
+    assert!(!revision.is_empty());
+
+    // A revision that is not a non-empty string never reaches the state.
+    for bad in [json!(7), json!(""), json!("   ")] {
+        let refused = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":bad}})).await.unwrap_err();
+        assert_eq!(refused.code, 4004, "{bad}");
+    }
+
+    // A snapshot that no longer describes this goal cannot clear it.
+    let stale = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":"not-the-goal"}})).await.unwrap_err();
+    assert_eq!(stale.code, 4001);
+    assert_eq!(stale.data["reason"], "stale_goal");
+    assert_eq!(call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"]["goal"]["title"], "Ship the fixture");
+
+    // The goal clears on the revision it was offered on.
+    let cleared = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":revision}})).await.unwrap();
+    assert_eq!(cleared["control"]["goal"], Value::Null);
+    assert_eq!(cleared["control"]["loop"], Value::Null);
+
+    // A replacement goal keeps its own revision: the old one clears nothing.
+    start("Ship the replacement").await;
+    let replacement = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+    assert_ne!(replacement["revision"], offered["revision"]);
+    let late = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":revision}})).await.unwrap_err();
+    assert_eq!(late.data["reason"], "stale_goal");
+    assert_eq!(call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"]["goal"]["title"], "Ship the replacement");
+    // A plain clear (no revision) still works for the slash command path.
+    let plain = call("session.control", json!({"session_id":sid,"action":"goal.clear"})).await.unwrap();
+    assert_eq!(plain["control"]["goal"], Value::Null);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_continued_goal_cannot_be_dismissed_on_its_old_snapshot() {
+    use crate::session_loop::{LoopCommand, LoopSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Goal continue"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id":sid})).await.unwrap();
+    let session = gateway.shared.session(&sid).await.unwrap();
+    let mut spec = LoopSpec::goal("Ship the fixture".into());
+    spec.later = true;
+    spec.interval_ms = Some(3_600_000);
+    gateway.shared.control_session_loop(session, LoopCommand::Start(spec), None, None).await.unwrap();
+    call("session.control", json!({"session_id":sid,"action":"goal.pause"})).await.unwrap();
+
+    // The desktop offered dismissal on the paused goal.
+    let offered = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+    let revision = offered["revision"].as_str().unwrap().to_owned();
+    assert_eq!(offered["goal"]["status"], "paused");
+
+    // The owner continues it instead: a fresh round keeps the goal and its evidence.
+    let session = gateway.shared.session(&sid).await.unwrap();
+    gateway.shared.control_session_loop(session, LoopCommand::Continue(None), None, None).await.unwrap();
+    let continued = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+    assert_ne!(continued["revision"], offered["revision"], "continuing changes the snapshot");
+    assert_eq!(continued["goal"]["status"], "active");
+
+    // The old snapshot's dismissal is refused and the continued goal stays.
+    let late = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":revision}})).await.unwrap_err();
+    assert_eq!(late.code, 4001);
+    assert_eq!(late.data["reason"], "stale_goal");
+    assert_eq!(call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"]["goal"]["title"], "Ship the fixture");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cron_manage_keeps_the_limit_and_zone_it_is_given_and_never_guesses_a_name() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
@@ -400,6 +526,67 @@ async fn cron_manage_refuses_a_new_run_after_the_owner_starts_draining() {
     let error = gateway.shared.dispatch("cron.manage", &json!({"action":"run","name":job.id}), &peer(true)).await.unwrap_err();
     assert!(error.message.contains("shutting down"));
     assert!(gateway.shared.scheduler.runs(&job.id).unwrap().is_empty());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_paused_draft_is_created_once_and_a_changed_resumed_or_deleted_one_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config.clone())).await.unwrap();
+    let local = peer(true);
+    // A draft key is a UUIDv7: the time it was made, then random bits.
+    let made_at = |time: chrono::DateTime<chrono::Utc>| {
+        let made = time.timestamp_millis();
+        format!("{:08x}-{:04x}-7a52-8a0e-9c1d3f2a6b7c", made >> 16, made & 0xffff)
+    };
+    let key = &made_at(chrono::Utc::now());
+    let draft = |prompt: &str| json!({"name":"brief","prompt":prompt,"schedule":"* * * * *","paused":true,"draft_id":key});
+    let submit = async |gateway: &RunningGateway, params: Value| gateway.shared.dispatch("cron.submit", &params, &local).await;
+    let conflict = |error: RpcError| {
+        assert_eq!((error.code, error.data["reason"].as_str()), (4090, Some("draft_conflict")), "{}", error.message);
+    };
+
+    let first = submit(&gateway, draft("report")).await.unwrap();
+    assert_eq!((&first["job"]["enabled"], &first["job"]["state"]), (&json!(false), &json!("paused")));
+    assert_eq!(submit(&gateway, draft("report")).await.unwrap()["job_id"], first["job_id"]);
+    gateway.shutdown().await.unwrap();
+
+    // A retry after a restart still answers with the first job, and it never ran in between.
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    assert_eq!(submit(&gateway, draft("report")).await.unwrap()["job_id"], first["job_id"]);
+    let manage = async |params: Value| gateway.shared.dispatch("cron.manage", &params, &local).await.unwrap();
+    let listed = manage(json!({"action":"list"})).await;
+    assert_eq!(listed["jobs"].as_array().unwrap().len(), 1);
+    let status = gateway.shared.dispatch("cron.status", &json!({"job_id":first["job_id"]}), &local).await.unwrap();
+    assert_eq!(status["runs"], json!([]), "a paused draft has no run before it is resumed");
+
+    conflict(submit(&gateway, draft("another report")).await.unwrap_err());
+    manage(json!({"action":"resume","name":first["job_id"]})).await;
+    conflict(submit(&gateway, draft("report")).await.unwrap_err());
+    manage(json!({"action":"remove","name":first["job_id"]})).await;
+    conflict(submit(&gateway, draft("report")).await.unwrap_err());
+    assert_eq!(manage(json!({"action":"list"})).await["jobs"], json!([]), "a late retry does not bring a deleted routine back");
+
+    // A key made more than a day ago creates nothing: whether its routine was deleted is unknown.
+    let stale = made_at(chrono::Utc::now() - chrono::Duration::hours(25));
+    let error = submit(&gateway, json!({"prompt":"report","paused":true,"draft_id":stale})).await.unwrap_err();
+    assert_eq!((error.code, error.data["reason"].as_str()), (4100, Some("draft_expired")), "{}", error.message);
+    assert_eq!(manage(json!({"action":"list"})).await["jobs"], json!([]));
+
+    // The key is a lowercase UUIDv7 and only saves a paused routine. Plain creation is unchanged.
+    for params in [
+        json!({"prompt":"report","paused":true,"draft_id":"draft-1"}),
+        json!({"prompt":"report","paused":true,"draft_id":key.to_uppercase()}),
+        json!({"prompt":"report","paused":true,"draft_id":"5d2c8e4a-1f3b-4c6d-8e9f-0a1b2c3d4e5f"}),
+        json!({"prompt":"report","draft_id":made_at(chrono::Utc::now())}),
+        json!({"prompt":"report","paused":true,"draft_id":7}),
+    ] {
+        assert_eq!(submit(&gateway, params.clone()).await.unwrap_err().code, -32602, "{params}");
+    }
+    let (one, two) = (submit(&gateway, json!({"prompt":"report"})).await.unwrap(), submit(&gateway, json!({"prompt":"report"})).await.unwrap());
+    assert_ne!(one["job_id"], two["job_id"]);
+    assert_eq!(one["job"]["enabled"], true);
     gateway.shutdown().await.unwrap();
 }
 
@@ -604,7 +791,7 @@ async fn native_cron_recover_settles_stuck_runs_and_skips_uncertain_admissions()
     let session = gateway.shared.session(&chat.id).await.unwrap();
     store.begin(&uncertain, now).unwrap();
     let submission = format!("cron:{}", uncertain.run.id);
-    gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, None).await.unwrap();
+    gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, None, None).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while gateway.shared.submission_receipt(&session, &submission).is_none_or(|receipt| receipt["status"] != "terminal") {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1004,7 +1191,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "cron.cancel", "cron.recover", "cron.status", "cron.submit",
         "worker.register", "worker.adopt", "worker.persist",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
-        "config.get", "config.set", "tools.configure", "connectors.policy.set",
+        "config.get", "config.set", "tools.configure", "connectors.policy.set", "memory.notes", // profile::notes
         "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
         "projects.add_folder", "projects.remove_folder", "projects.set_primary", "projects.record_repos",
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
@@ -1014,7 +1201,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "subagent.interrupt", "subagent.list", "subagent.roster", "subagent.steer", "subagent.tail",
         "inbox.read", "skill.rollback", "connectors.tools", "plugins.catalog.lookup", "terminal.resize", "i18n.catalog",
         "request.answer", "command.dispatch",
-        "image.attach", "image.attach_bytes", "image.detach",
+        "image.attach", "image.attach_bytes", "image.detach", "media.attach", "media.attach_bytes",
         // Covered with real arguments and a local HTTP fixture in `mcp`.
         "mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key", "mcp.servers.test",
         "mcp.servers.oauth.start", "mcp.servers.oauth.callback",
@@ -1164,85 +1351,6 @@ async fn account_usage_answers_contract_shape_and_rejects_unknown_sessions() {
     assert_eq!(usage["nous_route"], false);
     assert_eq!(usage["nous_usage"], Value::Null);
     assert!(shared.dispatch("session.account_usage", &json!({"session_id":"missing"}), &local).await.is_err());
-    gateway.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn session_prune_modes_never_delete_live_sessions() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
-    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
-    let shared = &gateway.shared;
-    let local = peer(true);
-    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
-    // An ended (archived, closed) chat and a running live one.
-    let old = call("session.create", json!({"title":"Old"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
-    call("session.close", json!({"session_id":old})).await.unwrap();
-    call("catalog.session.set", json!({"session_id":old,"archived":true})).await.unwrap();
-    let running = call("session.create", json!({"title":"Running"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
-    let live = shared.session(&running).await.unwrap();
-    lock(&live.view).running = true;
-    call("catalog.session.set", json!({"session_id":running,"archived":true})).await.unwrap();
-    // Dry run counts the ended chat without deleting anything.
-    let dry = call("session.prune", json!({"filters":{"older_than_days":0},"dry_run":true})).await.unwrap();
-    assert_eq!(dry["deleted"], 1, "{dry}");
-    assert_eq!(dry["skipped"], 1, "{dry}");
-    assert_eq!(dry["dry_run"], true);
-    assert!(shared.library.session(&old).is_ok());
-    // The real prune deletes only the ended chat; the running one survives.
-    let pruned = call("session.prune", json!({"filters":{"older_than_days":0}})).await.unwrap();
-    assert_eq!(pruned["deleted"], 1, "{pruned}");
-    assert_eq!(pruned["skipped"], 1, "{pruned}");
-    assert!(shared.library.session(&old).is_err());
-    assert!(shared.library.session(&running).is_ok());
-    lock(&live.view).running = false;
-    // Named ids: the live and the unknown session are skipped, in order.
-    let named = call("session.prune", json!({"ids":[running,"missing"]})).await.unwrap();
-    assert_eq!(named["deleted"], 0, "{named}");
-    assert_eq!(named["skipped_ids"], json!([running,"missing"]));
-    // Exactly one mode is required.
-    assert!(call("session.prune", json!({})).await.is_err());
-    assert!(call("session.prune", json!({"ids":[],"empty":true})).await.is_err());
-    gateway.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn session_prune_empty_and_never_active_sweeps() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
-    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
-    let shared = &gateway.shared;
-    let local = peer(true);
-    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
-    let draft = call("session.create", json!({"title":"Draft"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
-    call("session.close", json!({"session_id":draft})).await.unwrap();
-    // Creating the next chat moves the catalog's active marker off the draft
-    // (the library never deletes its active session).
-    call("session.create", json!({"title":"Next"})).await.unwrap();
-    let swept = call("session.prune", json!({"empty":true})).await.unwrap();
-    assert_eq!(swept["deleted"], 1, "{swept}");
-    assert!(shared.library.session(&draft).is_err());
-    let idle = call("session.create", json!({"title":"Idle"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
-    call("session.close", json!({"session_id":idle})).await.unwrap();
-    let keeper = call("session.create", json!({"title":"Keeper"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
-    call("session.close", json!({"session_id":keeper})).await.unwrap();
-    // Keep detached writers for both the candidate and the active chat.
-    let held = shared.session(&idle).await.unwrap();
-    let busy = call("session.prune", json!({"ids":[idle],"dry_run":true})).await.unwrap();
-    assert_eq!(busy["skipped_ids"], json!([idle]));
-    drop(held);
-    drop(shared.session(&keeper).await.unwrap());
-    assert!(call("session.prune", json!({"ids":false})).await.is_err());
-    assert!(shared.sessions.lock().await.contains_key(&keeper));
-    let dry = call("session.prune", json!({"never_active_days":0,"dry_run":true})).await.unwrap();
-    assert_eq!(dry["routing_deleted"], 1, "{dry}");
-    assert!(shared.sessions.lock().await.contains_key(&idle));
-    let swept = call("session.prune", json!({"never_active_days":0})).await.unwrap();
-    assert!(shared.sessions.lock().await.contains_key(&keeper));
-    assert_eq!(swept["deleted"], 1, "{swept}");
-    assert_eq!(swept["routing_deleted"], 1, "{swept}");
-    assert!(swept["skipped"].is_number());
-    assert!(shared.library.session(&idle).is_err());
     gateway.shutdown().await.unwrap();
 }
 
@@ -1578,166 +1686,5 @@ async fn a_failed_prompt_refresh_aborts_the_move_and_a_retry_repairs_it() {
     gateway.shutdown().await.unwrap();
 }
 
+mod machine_facts;
 mod mcp;
-
-
-#[test]
-fn small_verbs_machine_fact_parsers_read_proc_and_locale_text() {
-    let cpuinfo = "model name\t: Example CPU 9000\nvendor_id\t: GenuineExample\n";
-    assert_eq!(proc_field(cpuinfo, "model name").as_deref(), Some("Example CPU 9000"));
-    assert_eq!(proc_field(cpuinfo, "vendor_id").as_deref(), Some("GenuineExample"));
-    assert_eq!(proc_field(cpuinfo, "missing"), None);
-    // 16 GiB of MemTotal rounds to 16.
-    assert_eq!(meminfo_ram_gb("MemTotal:       16777216 kB\nMemFree: 1 kB\n"), Some(16));
-    assert_eq!(meminfo_ram_gb("MemFree: 1 kB\n"), None);
-    assert_eq!(locale_conf_value("LANG=\"en_US.UTF-8\"\n").as_deref(), Some("en-US"));
-    assert_eq!(locale_conf_value("OTHER=x\n"), None);
-    assert_eq!(apple_languages_first("(\n    \"de-DE\",\n    \"en-US\"\n)\n").as_deref(), Some("de-DE"));
-    assert_eq!(apple_languages_first("()\n"), None);
-}
-
-#[tokio::test]
-async fn small_verbs_machine_facts_reports_measured_host_and_refuses_params() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
-    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
-    let local = peer(true);
-    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
-
-    let facts = call("machine.facts", json!({})).await.unwrap();
-    let os_family = facts["machine"]["os_family"].as_str().unwrap_or_default();
-    assert!(!os_family.is_empty(), "{facts}");
-    assert!(!facts["machine"]["native_arch"].as_str().unwrap_or_default().is_empty(), "{facts}");
-    assert!(matches!(facts["machine_kind"].as_str(), Some("Mac" | "PC" | "computer" | "Spark")), "{facts}");
-    assert!(facts["has_nvidia_gpu"].is_boolean(), "{facts}");
-    assert!(facts["locale"].is_string() || facts["locale"].is_null(), "{facts}");
-    // Unmeasured keys stay absent rather than guessed nulls inside `machine`.
-    assert!(facts["machine"].get("full_name").is_none(), "{facts}");
-
-    for params in [json!({"bogus": 1})] {
-        let refused = call("machine.facts", params).await.unwrap_err();
-        assert_eq!(refused.code, -32602, "{refused:?}");
-    }
-    gateway.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn small_verbs_project_facts_detects_workspace_and_refuses_malformed() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
-    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
-    let local = peer(true);
-    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
-
-    let root = dir.path().join("proj");
-    let sub = root.join("src/nested");
-    fs::create_dir_all(&sub).unwrap();
-    fs::write(root.join("package.json"), r#"{"scripts":{"test":"x","lint":"y","other":"z"}}"#).unwrap();
-    fs::write(root.join("package-lock.json"), "{}").unwrap();
-    fs::write(root.join("AGENTS.md"), "rules").unwrap();
-    fs::write(root.join("Makefile"), "test:\n\techo t\nbuild:\n\techo b\n").unwrap();
-    let facts = call("project.facts", json!({"cwd": sub})).await.unwrap()["facts"].clone();
-    assert_eq!(facts["root"], fs::canonicalize(&root).unwrap().display().to_string());
-    let manifests: Vec<&str> = facts["manifests"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert!(manifests.contains(&"package.json") && manifests.contains(&"Makefile"), "{manifests:?}");
-    assert!(!manifests.contains(&"AGENTS.md"), "{manifests:?}");
-    assert_eq!(facts["packageManagers"], json!(["npm"]));
-    assert_eq!(facts["contextFiles"], json!(["AGENTS.md"]));
-    let verify: Vec<&str> = facts["verifyCommands"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert!(verify.contains(&"npm run test") && verify.contains(&"npm run lint"), "{verify:?}");
-    assert!(verify.contains(&"make test") && verify.contains(&"make build"), "{verify:?}");
-
-    let outside = tempfile::tempdir().unwrap();
-    let empty = outside.path().join("plain/sub");
-    fs::create_dir_all(&empty).unwrap();
-    let none = call("project.facts", json!({"cwd": empty})).await.unwrap();
-    assert_eq!(none["facts"], Value::Null);
-
-    for params in [json!({"cwd": 42}), json!({"bogus": "x"}), json!({"profile": 7})] {
-        let refused = call("project.facts", params).await.unwrap_err();
-        assert_eq!(refused.code, -32602, "{refused:?}");
-    }
-    gateway.shutdown().await.unwrap();
-}
-
-#[cfg(windows)]
-#[tokio::test]
-async fn small_verbs_probe_only_returns_successful_output() {
-    let timeout = std::time::Duration::from_secs(3);
-    assert_eq!(run_probe_with_timeout("cmd.exe", &["/d", "/c", "echo hello"], timeout).await.as_deref(), Some("hello"));
-    assert_eq!(run_probe_with_timeout("cmd.exe", &["/d", "/c", "exit 1"], timeout).await, None);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn small_verbs_probe_timeout_kills_a_sleeping_command() {
-    let started = std::time::Instant::now();
-    assert_eq!(run_probe_with_timeout("sleep", &["5"], std::time::Duration::from_millis(100)).await, None);
-    assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
-    assert_eq!(
-        run_probe_with_timeout("echo", &["hello"], std::time::Duration::from_secs(2)).await.as_deref(),
-        Some("hello")
-    );
-    assert_eq!(
-        run_probe_with_timeout("/definitely/not/a/probe", &[], std::time::Duration::from_secs(1)).await,
-        None
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn small_verbs_probe_deadline_covers_a_helper_holding_stdout() {
-    let start = std::time::Instant::now();
-    let result = run_probe_with_timeout(
-        "/bin/sh", &["-c", "printf partial; sleep 5 & exit 0"], std::time::Duration::from_millis(200),
-    ).await;
-    assert_eq!(result, None);
-    assert!(start.elapsed() < std::time::Duration::from_secs(2));
-}
-
-#[test]
-fn small_verbs_machine_facts_cache_reuses_within_ttl() {
-    let mut cache = None;
-    let mut calls = 0usize;
-    let start = std::time::Instant::now();
-    let first = machine_facts_cached(&mut cache, start, || {
-        calls += 1;
-        json!({"calls": calls})
-    });
-    let second = machine_facts_cached(&mut cache, start + std::time::Duration::from_secs(30), || {
-        calls += 1;
-        json!({"calls": calls})
-    });
-    assert_eq!(first, second);
-    assert_eq!(calls, 1, "a call inside the TTL reuses the measured answer");
-    let third = machine_facts_cached(
-        &mut cache,
-        start + MACHINE_FACTS_TTL + std::time::Duration::from_secs(1),
-        || {
-            calls += 1;
-            json!({"calls": calls})
-        },
-    );
-    assert_eq!(calls, 2, "a call past the TTL measures again");
-    assert_ne!(second, third);
-}
-
-#[test]
-fn small_verbs_project_root_caps_the_git_walk() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("repo");
-    fs::create_dir_all(root.join(".git")).unwrap();
-    let shallow = root.join("src");
-    fs::create_dir_all(&shallow).unwrap();
-    assert_eq!(project_root_for(&shallow), Some(fs::canonicalize(&root).unwrap()));
-    // Eight levels below the repo root: the `.git` ancestor sits above
-    // the seven-level cap, so the walk answers facts-less instead of
-    // climbing unbounded.
-    let mut deep = root.clone();
-    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
-        deep = deep.join(name);
-    }
-    fs::create_dir_all(&deep).unwrap();
-    assert_eq!(project_root_for(&deep), None);
-    assert_eq!(project_facts_for(&deep), None);
-}

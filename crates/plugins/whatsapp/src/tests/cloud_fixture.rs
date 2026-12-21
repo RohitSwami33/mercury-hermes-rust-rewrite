@@ -48,6 +48,7 @@ struct Service {
     uploads: usize,
     downloads: usize,
     failures: VecDeque<(String, String, StatusCode, i64)>,
+    hold_next_reply: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Clone)]
@@ -288,6 +289,15 @@ async fn send(
     if body["status"] == "read" {
         return Json(json!({"success":true})).into_response();
     }
+    let gate = graph.service.lock().unwrap().hold_next_reply.take();
+    let response = record_send(&graph, phone, body);
+    if let Some(gate) = gate {
+        gate.notified().await;
+    }
+    response
+}
+
+fn record_send(graph: &Graph, phone: String, body: Value) -> Response {
     let recipient = body["to"]
         .as_str()
         .or_else(|| body["recipient"].as_str())
@@ -531,6 +541,238 @@ async fn cloud_challenge_authentication_and_multibinding_signed_replay() {
     wait(|| graph.sends().len() == 4).await;
     assert_eq!(model.requests().len(), 4);
     gateway.shutdown().await.unwrap();
+}
+
+fn status_for(send: &Sent, state: &str, second: i64) -> Value {
+    let key = &send.json["biz_opaque_callback_data"];
+    assert!(key.is_string());
+    json!({
+        "id":send.wamid, "status":state, "timestamp":second.to_string(),
+        "recipient_id":send.json["to"], "biz_opaque_callback_data":key
+    })
+}
+
+fn effect<'a>(snapshot: &'a Value, id: &Value) -> &'a Value {
+    snapshot["deliveries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == *id)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cloud_status_must_match_the_original_operation_and_provider_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let graph = Fixture::start().await;
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    graph
+        .add(
+            &gateway,
+            "cloud-one",
+            graph.settings(ACCOUNT1, PHONE1, true),
+        )
+        .await;
+    let url = graph.url(&gateway).await;
+    let statuses = |rows| batch(vec![entry(ACCOUNT1, PHONE1, vec![], rows)]);
+
+    // A signed webhook may arrive before Graph returns its send result.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    graph.graph.service.lock().unwrap().hold_next_reply = Some(gate.clone());
+    one(
+        &graph,
+        &url,
+        event(ALICE, "first", "earlier message", now()),
+    )
+    .await;
+    wait(|| !graph.sends().is_empty()).await;
+    let first = graph.sends()[0].clone();
+    let second = now() / 1000;
+    let early = status_for(&first, "delivered", second);
+    graph.webhook(&url, statuses(vec![early.clone()])).await;
+    let sending = gateway.messaging_status().await.unwrap();
+    assert_eq!(sending["deliveries"][0]["part_state"], "sending");
+    assert_eq!(sending["deliveries"][0]["provider_status"], json!([]));
+    gate.notify_one();
+    let accepted = state(&gateway, |s| {
+        s["deliveries"][0]["provider_status"][0]["state"] == "delivered"
+    })
+    .await;
+    let confirmed_id = &accepted["deliveries"][0]["id"];
+    assert_eq!(effect(&accepted, confirmed_id)["part_state"], "sent");
+
+    graph.fail(PHONE1, "text", StatusCode::INTERNAL_SERVER_ERROR, 2);
+    let request = event(ALICE, "second", "later message", now());
+    one(&graph, &url, request.clone()).await;
+    let pending = state(&gateway, |s| {
+        s["deliveries"][0]["part_state"] == "uncertain"
+    })
+    .await;
+    let pending_id = &pending["deliveries"][0]["id"];
+    let later = graph.sends()[1].clone();
+    let read = status_for(&later, "read", second + 2);
+    gateway.shutdown().await.unwrap();
+
+    let reopened = model.gateway(root.path(), vec![]).await;
+    let url = graph.url(&reopened).await;
+    let mut wrong_message = read.clone();
+    wrong_message["id"] = json!(first.wamid);
+    let mut wrong_key = read.clone();
+    wrong_key["biz_opaque_callback_data"] = first.json["biz_opaque_callback_data"].clone();
+    graph
+        .webhook(&url, statuses(vec![wrong_key, wrong_message]))
+        .await;
+    let held = reopened.messaging_status().await.unwrap();
+    assert_eq!(
+        effect(&held, confirmed_id)["provider_status"][0]["state"],
+        "delivered"
+    );
+    assert_eq!(effect(&held, pending_id)["part_state"], "uncertain");
+    assert_eq!(effect(&held, pending_id)["provider_status"], json!([]));
+
+    let mut backwards = status_for(&later, "delivered", second + 1);
+    backwards
+        .as_object_mut()
+        .unwrap()
+        .remove("biz_opaque_callback_data");
+    let late = statuses(vec![
+        read.clone(),
+        backwards,
+        early,
+        read,
+        status_for(&later, "sent", second),
+    ]);
+    graph.webhook(&url, late.clone()).await;
+    let settled = reopened.messaging_status().await.unwrap();
+    let delivery = effect(&settled, pending_id);
+    assert_eq!(delivery["part_state"], "sent");
+    assert_eq!(delivery["provider_status"][0]["state"], "read");
+    assert_eq!(
+        delivery["provider_status"][0]["observed_at_ms"],
+        (second + 2) * 1000
+    );
+    assert_eq!(
+        effect(&settled, confirmed_id)["provider_status"][0]["state"],
+        "delivered"
+    );
+    reopened.shutdown().await.unwrap();
+
+    let final_owner = model.gateway(root.path(), vec![]).await;
+    let url = graph.url(&final_owner).await;
+    graph.webhook(&url, late).await;
+    one(&graph, &url, request).await;
+    let saved = final_owner.messaging_status().await.unwrap();
+    assert_eq!(effect(&saved, pending_id), delivery);
+    assert_eq!(saved["deliveries"].as_array().unwrap().len(), 2);
+    assert_eq!(graph.sends().len(), 2);
+    assert_eq!(model.requests().len(), 2);
+    final_owner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cloud_status_is_scoped_to_the_receiving_profile_phone_and_recipient() {
+    let first_root = tempfile::tempdir().unwrap();
+    let other_root = tempfile::tempdir().unwrap();
+    let graph = Fixture::start().await;
+    let model = model().await;
+    let first = model.gateway(first_root.path(), vec![]).await;
+    let other = model.gateway(other_root.path(), vec![]).await;
+    graph
+        .add(&first, "cloud-one", graph.settings(ACCOUNT1, PHONE1, true))
+        .await;
+    graph
+        .add(&other, "cloud-one", graph.settings(ACCOUNT2, PHONE2, true))
+        .await;
+    let here = graph.url(&first).await;
+    let there = graph.url(&other).await;
+    let input = batch(vec![
+        entry(
+            ACCOUNT1,
+            PHONE1,
+            vec![event(ALICE, "shared", "first phone", now())],
+            vec![],
+        ),
+        entry(
+            ACCOUNT2,
+            PHONE2,
+            vec![event(ALICE, "shared", "other phone", now())],
+            vec![],
+        ),
+    ]);
+    for url in [&here, &there] {
+        graph.webhook(url, input.clone()).await;
+        graph.webhook(url, input.clone()).await;
+    }
+    for gateway in [&first, &other] {
+        let sent = state(gateway, |s| s["deliveries"][0]["part_state"] == "sent").await;
+        assert_eq!(sent["deliveries"].as_array().unwrap().len(), 1);
+    }
+    let sends = graph.sends();
+    assert_eq!(sends.len(), 2);
+    let left = sends.iter().find(|s| s.phone == PHONE1).unwrap();
+    let right = sends.iter().find(|s| s.phone == PHONE2).unwrap();
+    assert_eq!(left.json["text"]["body"], "answer first phone");
+    assert_eq!(right.json["text"]["body"], "answer other phone");
+
+    let time = now() / 1000;
+    let mut wrong_recipient = status_for(left, "read", time);
+    wrong_recipient["recipient_id"] = json!(BOB);
+    let mut malformed = status_for(left, "read", time);
+    malformed["biz_opaque_callback_data"] = json!("whatsapp-effect-truncated");
+    let mismatched = batch(vec![
+        entry(
+            ACCOUNT1,
+            PHONE1,
+            vec![],
+            vec![wrong_recipient, malformed, status_for(right, "read", time)],
+        ),
+        entry(
+            ACCOUNT2,
+            PHONE1,
+            vec![],
+            vec![status_for(left, "read", time)],
+        ),
+        entry(
+            ACCOUNT2,
+            PHONE2,
+            vec![],
+            vec![status_for(left, "read", time)],
+        ),
+    ]);
+    for (gateway, url) in [(&first, &here), (&other, &there)] {
+        graph.webhook(url, mismatched.clone()).await;
+        let snapshot = gateway.messaging_status().await.unwrap();
+        assert_eq!(snapshot["deliveries"][0]["provider_status"], json!([]));
+    }
+
+    let mut by_id = status_for(left, "delivered", time);
+    by_id
+        .as_object_mut()
+        .unwrap()
+        .remove("biz_opaque_callback_data");
+    let good = batch(vec![
+        entry(ACCOUNT1, PHONE1, vec![], vec![by_id]),
+        entry(
+            ACCOUNT2,
+            PHONE2,
+            vec![],
+            vec![status_for(right, "failed", time)],
+        ),
+    ]);
+    for (gateway, url, expected) in [(&first, &here, "delivered"), (&other, &there, "failed")] {
+        graph.webhook(url, good.clone()).await;
+        let snapshot = gateway.messaging_status().await.unwrap();
+        assert_eq!(
+            snapshot["deliveries"][0]["provider_status"][0]["state"],
+            expected
+        );
+        assert_eq!(snapshot["deliveries"][0]["part_state"], "sent");
+    }
+    assert_eq!(graph.sends().len(), 2);
+    assert_eq!(model.requests().len(), 2);
+    first.shutdown().await.unwrap();
+    other.shutdown().await.unwrap();
 }
 
 #[tokio::test]

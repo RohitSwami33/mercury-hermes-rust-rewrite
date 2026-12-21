@@ -1,5 +1,6 @@
 use super::{
-    Advance, Disposition, GatewayError, InboundBody, InboundEvent, IntakeReceipt, Message, Room,
+    AccessPolicy, Advance, Disposition, GatewayError, InboundBody, InboundEvent, IntakeReceipt,
+    Message, Room, Sender,
     intake::{PreparationPurpose, Staged},
     runtime::{Ingress, State, blocking, db, valid_advance, valid_id},
     store::{self, Route, Store},
@@ -70,6 +71,19 @@ impl ScrollbackReference {
 pub struct ScrollbackQuote {
     pub source: QuoteReference,
     pub text: String,
+    pub author: QuoteAuthor,
+}
+
+/// Who wrote a quoted message, as the provider reported it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QuoteAuthor {
+    /// The connection's own account. Its earlier replies are verified.
+    Connection,
+    /// A provider account. The quote is verified when the access policy admits
+    /// this sender in the quote's room, as it would for a live message.
+    Sender(String),
+    /// The provider did not report an author, so the quote is unverified.
+    Unknown,
 }
 
 /// Result of the adapter's scoped provider lookup. The returned source must
@@ -78,8 +92,11 @@ pub enum QuoteLookup {
     Found {
         source: QuoteReference,
         text: String,
+        author: QuoteAuthor,
     },
     Unavailable,
+    /// An adapter marks only the connection's own messages verified. The
+    /// gateway marks the authors the access policy admits.
     Scrollback {
         messages: Vec<mercury_engine::ChannelHistoryMessage>,
         quote: Option<ScrollbackQuote>,
@@ -108,6 +125,10 @@ struct QuoteContext {
     binding: QuoteBinding,
     /// None is an explicit provider report of unavailable context.
     text: Option<String>,
+    /// The quote's author was verified when the context was read. A context
+    /// stored without the mark reads as unverified.
+    #[serde(default)]
+    verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scrollback: Option<StoredScrollback>,
 }
@@ -123,11 +144,14 @@ pub(super) struct QuoteCommit {
     advance: Option<Advance>,
 }
 
+/// The quote's text and author, and any earlier messages, as the provider reported them.
+type ContextPayload = (Option<(String, QuoteAuthor)>, Option<StoredScrollback>);
+
 fn context_payload(
     source: &QuoteReference,
     expected: Option<ScrollbackReference>,
     result: QuoteLookup,
-) -> Result<(Option<String>, Option<StoredScrollback>), GatewayError> {
+) -> Result<ContextPayload, GatewayError> {
     let valid_text = |text: &str| text.len() <= MAX_QUOTE_BYTES && !text.contains('\0');
     match (expected, result) {
         (
@@ -135,8 +159,9 @@ fn context_payload(
             QuoteLookup::Found {
                 source: actual,
                 text,
+                author,
             },
-        ) if actual == *source && valid_text(&text) => Ok((Some(text), None)),
+        ) if actual == *source && valid_text(&text) => Ok((Some((text, author)), None)),
         (None, QuoteLookup::Unavailable) => Ok((None, None)),
         (Some(expected), QuoteLookup::Scrollback { messages, quote }) => {
             let mut ids = std::collections::BTreeSet::new();
@@ -159,7 +184,7 @@ fn context_payload(
                     if expected.reply.as_ref() == Some(&quote.source)
                         && valid_text(&quote.text) =>
                 {
-                    Some(quote.text)
+                    Some((quote.text, quote.author))
                 }
                 None => None,
                 _ => return Err(GatewayError::Invalid),
@@ -555,12 +580,16 @@ impl Ingress {
                     if let Some(advance) = &mut advance {
                         advance.stream = read.binding.position(&advance.stream)?;
                     }
-                    let (text, scrollback) = context_payload(&read.source, read.scrollback, quote)?;
+                    let (quoted, mut scrollback) =
+                        context_payload(&read.source, read.scrollback, quote)?;
+                    let (text, verified) =
+                        scope.verify_context(&state.policy, &event.room, quoted, &mut scrollback)?;
                     Some(QuoteCommit {
                         context: QuoteContext {
                             source: read.source,
                             binding: read.binding,
                             text,
+                            verified,
                             scrollback,
                         },
                         advance,
@@ -587,6 +616,37 @@ impl Ingress {
         .await?;
         self.notify();
         Ok(receipt)
+    }
+
+    /// Mark the context authors the access policy admits in this room, by the
+    /// same decision that admits a live sender. An author it cannot check, such
+    /// as one without the roles the room requires on record, stays unverified.
+    fn verify_context(
+        &self,
+        policy: &AccessPolicy,
+        room: &Room,
+        quoted: Option<(String, QuoteAuthor)>,
+        scrollback: &mut Option<StoredScrollback>,
+    ) -> Result<(Option<String>, bool), GatewayError> {
+        let admits = |author: &str| {
+            let sender = Sender {
+                id: author.to_owned(),
+                roles: Default::default(),
+            };
+            self.authorize_sender(policy, room, &sender)
+        };
+        for message in scrollback.iter_mut().flat_map(|history| &mut history.messages) {
+            message.verified = message.verified || admits(&message.author_id)?;
+        }
+        Ok(match quoted {
+            Some((text, QuoteAuthor::Connection)) => (Some(text), true),
+            Some((text, QuoteAuthor::Sender(author))) => {
+                let verified = admits(&author)?;
+                (Some(text), verified)
+            }
+            Some((text, QuoteAuthor::Unknown)) => (Some(text), false),
+            None => (None, false),
+        })
     }
 
     fn checked_quote(
@@ -665,9 +725,30 @@ impl Ingress {
                 quote: reply.map(|message_id| mercury_engine::ChannelQuote {
                     message_id,
                     text: quote.text,
+                    verified: quote.verified,
                 }),
                 scrollback,
             })
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QuoteContext;
+
+    #[test]
+    fn a_context_stored_before_verification_marks_reads_as_unverified() {
+        let stored = r#"{
+            "source":{"room":{"kind":"group","chat":"room","thread":null},"message_id":"quoted"},
+            "binding":{"route":"route","route_revision":1,"policy_revision":1,"transport":"poll"},
+            "text":"quoted text",
+            "scrollback":{"reply":"quoted","messages":[
+                {"message_id":"earlier","author_id":"person","text":"earlier text"}
+            ]}
+        }"#;
+        let context: QuoteContext = serde_json::from_str(stored).unwrap();
+        assert!(!context.verified);
+        assert!(!context.scrollback.unwrap().messages[0].verified);
     }
 }

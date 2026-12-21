@@ -483,6 +483,173 @@ async fn last_reply_grant_slot_stays_bound_after_a_lost_response() {
 }
 
 #[tokio::test]
+async fn imported_routine_replays_one_deduplicated_effect_after_a_lost_receipt() {
+    restart_import_delivery(true).await;
+}
+
+#[tokio::test]
+async fn imported_routine_requires_reconciliation_without_a_replay_guarantee() {
+    restart_import_delivery(false).await;
+}
+
+async fn restart_import_delivery(replayable: bool) {
+    use crate::messaging::test_support::dispatch;
+    use mercury_engine::cron::Draft;
+
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let driver = Driver::new(Transport::Push, "import-delivery", true);
+    let scope = ReplayScope {
+        device: "device".into(),
+        endpoint: "https://fixture.example".into(),
+        domain: "import-destination".into(),
+    };
+    let config = || {
+        let scope = scope.clone();
+        stock(
+            &driver,
+            policy(),
+            EffectCapabilities {
+                retransmission: replayable,
+                ..Default::default()
+            },
+            move |intent| {
+                let replay = replayable.then(|| ReplayGuarantee {
+                    key: intent.id.clone(),
+                    scope: scope.clone(),
+                    expires_at_ms: now() + 60_000,
+                });
+                vec![part(
+                    intent,
+                    Effect {
+                        replay,
+                        ..Default::default()
+                    },
+                )]
+            },
+        )
+    };
+    let gateway = model.gateway(root.path(), vec![config()]).await;
+    let ingress = driver.ready().await;
+    if replayable {
+        ingress.set_replay_scope(Some(scope.clone())).await.unwrap();
+    }
+    let route = driver
+        .push(dm("bind", "destination", "create route"))
+        .await
+        .route
+        .unwrap();
+    let setup = driver.sent().await;
+    let setup_id = setup.attempt.delivery_id.clone();
+    setup.finish(confirmed("binding"));
+    phase(&gateway, &setup_id, 0, "sent").await;
+
+    let job = gateway
+        .shared
+        .scheduler
+        .stage_import(
+            Draft {
+                prompt: "imported digest".into(),
+                schedule: "every 12h".into(),
+                ..Default::default()
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    assert!(job.import_review_pending() && !job.enabled);
+    let endpoint = gateway.shared.provider().base_url;
+    dispatch(
+        &gateway,
+        "provider.set",
+        &json!({
+            "base_url":endpoint, "model":"fixture", "api_key":"fixture-only"
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    dispatch(
+        &gateway,
+        "cron.manage",
+        &json!({
+            "action":"activate_import", "profile_id":gateway.shared.profile_id,
+            "job_id":job.id, "definition_revision":job.definition_revision,
+            "base_url":endpoint, "model":"fixture", "deliver":format!("channel:{route}")
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    let trigger = json!({"job_id":job.id,"request_id":"import-first"});
+    let admitted = dispatch(&gateway, "cron.trigger", &trigger, true)
+        .await
+        .unwrap();
+    let first = driver.sent().await;
+    let original = first.attempt.clone();
+    let id = &original.delivery_id;
+    assert!(reply(&original).contains("imported digest"));
+    // The remote endpoint applied the operation, but its receipt was lost.
+    let mut delivered = std::collections::BTreeMap::new();
+    let accept = |attempt: &SendAttempt| {
+        let identity = attempt
+            .payload
+            .effect
+            .replay
+            .as_ref()
+            .map_or(&attempt.delivery_id, |proof| &proof.key);
+        (identity.clone(), reply(attempt).to_owned())
+    };
+    let (key, body) = accept(&original);
+    delivered.insert(key, body);
+    first.finish(DeliveryResult::Uncertain);
+    phase(&gateway, id, 0, "uncertain").await;
+    let calls = model.requests().len();
+    gateway.shutdown().await.unwrap();
+
+    let reopened = model.gateway(root.path(), vec![config()]).await;
+    let ingress = driver.ready().await;
+    let retried = dispatch(&reopened, "cron.trigger", &trigger, true)
+        .await
+        .unwrap();
+    assert_eq!(retried["run_id"], admitted["run_id"]);
+    assert_eq!(retried["status"], "completed");
+    assert_eq!(retried["delivery"]["intent_id"], id.as_str());
+    assert_eq!(model.requests().len(), calls);
+    if replayable {
+        ingress.set_replay_scope(Some(scope.clone())).await.unwrap();
+        let retry = driver.sent().await;
+        assert!(retry.attempt.effect.retransmission);
+        assert_eq!(retry.attempt.payload, original.payload);
+        let (key, body) = accept(&retry.attempt);
+        assert_eq!(delivered.entry(key).or_insert_with(|| body.clone()), &body);
+        retry.finish(confirmed("same-effect"));
+    } else {
+        let [unknown]: [UncertainDelivery; 1] = ingress
+            .uncertain_deliveries()
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(unknown.delivery_id, *id);
+        assert!(
+            ingress
+                .reconcile_delivery(unknown, confirmed("manual-evidence"))
+                .await
+                .unwrap()
+        );
+    }
+    phase(&reopened, id, 0, "sent").await;
+    assert_eq!(delivered.len(), 1);
+    assert!(
+        timeout(Duration::from_millis(250), driver.sent.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(model.requests().len(), calls);
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn qualified_replay_keeps_attempt_and_effect_identity() {
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
@@ -1430,4 +1597,85 @@ async fn delivery_address_is_verified_before_use_and_late_receipts_survive_revoc
     );
     phase(&gateway, &id, 0, "sent").await;
     gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn delivered_segment_survives_restart_and_a_later_provider_failure() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let driver = Driver::new(Transport::Push, "segment-recovery", true);
+    let config = || {
+        stock(&driver, policy(), EffectCapabilities::default(), |intent| {
+            ["first-row", "last-row"]
+                .map(|key| {
+                    part(
+                        intent,
+                        Effect {
+                            operation_key: Some(key.into()),
+                            ..Effect::default()
+                        },
+                    )
+                })
+                .into()
+        })
+    };
+    let owner = model.gateway(root.path(), vec![config()]).await;
+    let ingress = driver.ready().await;
+    let event = dm("original", "table-room", "send rows");
+    driver.push(event.clone()).await;
+    let first = driver.sent().await;
+    let id = first.attempt.delivery_id.clone();
+    first.finish(confirmed("first-message"));
+    let last = driver.sent().await;
+    assert_eq!(last.attempt.delivery_id, id);
+    assert_eq!(last.attempt.part, 1);
+    last.finish(DeliveryResult::Uncertain);
+    phase(&owner, &id, 1, "uncertain").await;
+    let update = receipt_for(
+        "confirmed-delivery",
+        &event.room,
+        EffectIdentity::OperationKey("last-row".into()),
+        None,
+        "last-message",
+        ProviderDeliveryState::Delivered,
+    );
+    assert_eq!(
+        ingress.observe_delivery(update.clone()).await.unwrap(),
+        ObservationResult::Applied
+    );
+    let before = phase(&owner, &id, 1, "sent").await;
+    let status = &delivery(&before, &id, 1).unwrap()["provider_status"];
+    assert_eq!(status[0]["state"], "delivered");
+    owner.shutdown().await.unwrap();
+
+    let reopened = model.gateway(root.path(), vec![config()]).await;
+    let resumed = driver.ready().await;
+    let late = EffectObservation {
+        event: "delayed-failure".into(),
+        state: ProviderDeliveryState::Failed,
+        observed_at_ms: update.observed_at_ms + 1,
+        ..update
+    };
+    assert_eq!(
+        resumed.observe_delivery(late).await.unwrap(),
+        ObservationResult::Applied
+    );
+    assert!(driver.push(event).await.repeated);
+    let after = reopened.messaging_status().await.unwrap();
+    for ordinal in 0..2 {
+        let row = delivery(&after, &id, ordinal).unwrap();
+        assert_eq!(row["part_state"], "sent");
+        assert_eq!(row["state"], "sent");
+        assert_eq!(
+            row["provider_status"],
+            delivery(&before, &id, ordinal).unwrap()["provider_status"]
+        );
+    }
+    assert_eq!(model.requests().len(), 1);
+    assert!(
+        timeout(Duration::from_millis(250), driver.sent.recv())
+            .await
+            .is_err()
+    );
+    reopened.shutdown().await.unwrap();
 }

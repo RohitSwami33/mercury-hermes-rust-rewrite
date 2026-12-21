@@ -220,6 +220,7 @@ async fn open(root: &std::path::Path) -> crate::RunningGateway {
         Config {
             api_key: String::new(),
             base_url: "http://127.0.0.1:1/v1".into(),
+            model: "goal-fixture".into(),
             ..Default::default()
         },
     ))
@@ -359,7 +360,7 @@ async fn only_a_fresh_operator_receipt_with_an_intact_same_session_snapshot_coun
         assert!(evidence(&view, &condition).is_none());
         view.authority.receipts[0] = old.clone();
         view.authority.receipts[0].status = "unknown".into();
-        assert!(!idle(&view));
+        assert!(!idle(&session, &view));
         assert!(evidence(&view, &condition).is_none());
         view.authority.receipts[0] = old;
         view.history.turns[0].attachments.clear();
@@ -433,7 +434,7 @@ async fn scheduler_observes_the_saved_deadline_and_an_explicit_pause_wins_over_a
         .unwrap();
     assert!(check.input.is_some());
     let pause = || {
-        shared.control_session_loop(session.clone(), LoopCommand::PauseGoal, Some("pause-check"))
+        shared.control_session_loop(session.clone(), LoopCommand::PauseGoal, Some("pause-check"), None)
     };
     let paused = pause().await.unwrap();
     shared.verify_goal_check(&session, check).await.unwrap();
@@ -494,3 +495,5 @@ async fn a_native_single_bot_uses_one_check_but_a_group_cannot_claim_or_resume()
     assert_eq!(snapshot()["blocker_checks"], 1);
     gateway.shutdown().await.unwrap();
 }
+
+mod children;

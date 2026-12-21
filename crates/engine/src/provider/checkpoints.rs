@@ -5,6 +5,7 @@ use super::{
     Entry, History, Protocol, Provider, ProviderFailure, ProviderKind, RequestCredential,
     ResponsePart,
 };
+use crate::history::ProviderContinuation;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -50,10 +51,25 @@ impl std::fmt::Display for RefitRequired {
 
 impl std::error::Error for RefitRequired {}
 
+#[derive(Clone, Copy)]
+enum Plan {
+    /// Let the provider compact once a turn's input passes this size.
+    Threshold(usize),
+    /// Compact now, at the user's request, and answer with nothing else.
+    Trigger,
+}
+
 #[derive(Default)]
 pub(super) struct Policy {
-    threshold: Option<usize>,
+    plan: Option<Plan>,
     rejected: bool,
+}
+
+impl Policy {
+    /// A triggered request is answered by a checkpoint alone.
+    pub(super) fn triggers(&self) -> bool {
+        matches!(self.plan, Some(Plan::Trigger))
+    }
 }
 
 fn threshold(budget: usize) -> Option<usize> {
@@ -84,9 +100,9 @@ impl Provider {
                 .as_ref()
                 .is_some_and(|a| !a.matches(scope, credential))
         {
-            let replayed = attempt.take().is_some_and(|attempt| attempt.replayed);
+            let required = attempt.take().is_some_and(|attempt| attempt.required());
             self.discard_wire_continuation(body);
-            if replayed {
+            if required {
                 return Err(RefitRequired::CredentialChanged);
             }
         }
@@ -118,16 +134,40 @@ impl Provider {
     }
 
     pub(crate) fn configure_compaction(&mut self, enabled: bool, budget: usize) {
-        self.compaction.threshold =
+        self.compaction.plan =
             if enabled && !self.compaction.rejected && self.subscription_grant().is_some() {
-                threshold(budget)
+                threshold(budget).map(Plan::Threshold)
             } else {
                 None
             };
     }
 
+    /// Seal the conversation on the signed-in subscription because the user
+    /// asked. The request ends in one trigger and is never sent without it,
+    /// so a changed account or route fails here and cannot start a paid reply
+    /// somewhere else. `messages` are the conversation's settled turns, where
+    /// the checkpoint is attached. `history` changes only when a new
+    /// checkpoint arrives.
+    pub(crate) async fn seal(
+        &mut self,
+        history: &mut History,
+        messages: Vec<Value>,
+        tools: &[Value],
+    ) -> anyhow::Result<bool> {
+        if self.compaction.rejected || self.subscription_grant().is_none() {
+            return Ok(false);
+        }
+        let route = self.continuation_route();
+        self.compaction.plan = Some(Plan::Trigger);
+        let reply = self
+            .stream_with_replay(messages, tools, route.as_deref(), true, |_| Ok(()))
+            .await;
+        self.compaction.plan = None;
+        Ok(accept(history, reply?.continuation))
+    }
+
     pub(crate) fn can_replay_checkpoint(&self, history: &History) -> bool {
-        if self.compaction.threshold.is_none() {
+        if self.compaction.plan.is_none() {
             return false;
         }
         let Some(scope) = self.continuation_route() else {
@@ -143,7 +183,7 @@ impl Provider {
     }
 
     pub(crate) fn reject_compaction(&mut self, history: &mut History, route: Option<&str>) {
-        self.compaction.threshold = None;
+        self.compaction.plan = None;
         self.compaction.rejected = true;
         for entry in history.turns.iter_mut().flat_map(|t| &mut t.entries) {
             if let Entry::Assistant {
@@ -242,11 +282,58 @@ fn shortened(input: &[Value]) -> Option<Vec<Value>> {
     Some(wire)
 }
 
+/// Attach a manually requested checkpoint to the reply it was sealed through: the last entry
+/// of the settled turns, which is where the seal request ended. Turns after it were not in that
+/// request and are replayed after the checkpoint. A repeated or missing checkpoint, or a
+/// conversation with no settled turn, leaves `history` alone.
+fn accept(history: &mut History, reply: Option<ProviderContinuation>) -> bool {
+    let Some(reply) = reply else { return false };
+    let Some(item) = reply.parts.into_iter().find_map(|part| match part {
+        ResponsePart::Checkpoint { item } => Some(item),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let entries = || history.turns.iter().flat_map(|turn| &turn.entries);
+    let known = entries().any(|entry| {
+        matches!(entry, Entry::Assistant { continuation: Some(saved), .. }
+            if saved.parts.iter().any(|part| matches!(part, ResponsePart::Checkpoint { item: old }
+                if old["encrypted_content"] == item["encrypted_content"])))
+    });
+    let carrier = history
+        .settled_turns()
+        .and_then(|through| history.turns[through - 1].entries.last_mut());
+    let (false, Some(Entry::Assistant { text, continuation, .. })) = (known, carrier) else {
+        return false;
+    };
+    let mut parts = match continuation.take() {
+        Some(saved) if saved.route == reply.route => saved.parts,
+        _ => Vec::new(),
+    };
+    parts.retain(|part| !matches!(part, ResponsePart::Checkpoint { .. }));
+    // The checkpoint covers this reply, so it follows the reply's own items.
+    let whole = parts.iter().any(|part| matches!(part, ResponsePart::Text));
+    let shown: usize = parts
+        .iter()
+        .map(|part| match part {
+            ResponsePart::Message { bytes, .. } => *bytes,
+            _ => 0,
+        })
+        .sum();
+    if !whole && shown < text.len() {
+        parts.push(ResponsePart::Message { bytes: text.len() - shown, phase: None });
+    }
+    parts.push(ResponsePart::Checkpoint { item });
+    *continuation = Some(ProviderContinuation { route: reply.route, reasoning_content: String::new(), parts });
+    true
+}
+
 pub(super) struct Attempt {
     pub(super) wire: Value,
     scope: String,
     grant: String,
     pub(super) replayed: bool,
+    trigger: bool,
 }
 
 impl Attempt {
@@ -260,11 +347,11 @@ impl Attempt {
         if provider.protocol != Protocol::Responses {
             return None;
         }
-        let threshold = provider.compaction.threshold;
+        let plan = provider.compaction.plan;
         let input = body.get_mut("input")?.as_array_mut()?;
-        let shorter = threshold.and_then(|_| shortened(input));
+        let shorter = plan.and_then(|_| shortened(input));
         input.retain(|item| item["type"] != "compaction");
-        let threshold = threshold?;
+        let plan = plan?;
         let scope = provider.continuation_route()?;
         if replay != Some(scope.as_str()) {
             return None;
@@ -278,16 +365,28 @@ impl Attempt {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         );
-        wire["input"] = shorter
-            .map(Value::Array)
-            .unwrap_or_else(|| body["input"].clone());
-        wire["context_management"] = json!([{"type":"compaction","compact_threshold":threshold}]);
+        let mut input = shorter.unwrap_or_else(|| body["input"].as_array().cloned().unwrap_or_default());
+        match plan {
+            Plan::Threshold(threshold) => {
+                wire["context_management"] =
+                    json!([{"type":"compaction","compact_threshold":threshold}]);
+            }
+            Plan::Trigger => input.push(json!({"type":"compaction_trigger"})),
+        }
+        wire["input"] = Value::Array(input);
         Some(Self {
             wire,
             scope,
             grant,
             replayed,
+            trigger: matches!(plan, Plan::Trigger),
         })
+    }
+
+    /// The request means nothing without this attempt: it replays a
+    /// checkpoint in place of readable turns, or exists only to make one.
+    pub(super) fn required(&self) -> bool {
+        self.replayed || self.trigger
     }
 
     pub(super) fn matches(&self, scope: &str, credential: &RequestCredential) -> bool {
@@ -302,7 +401,7 @@ impl Attempt {
     }
 
     pub(super) fn discard_reasoning(&self) -> Result<(), RefitRequired> {
-        if self.replayed {
+        if self.required() {
             return Err(RefitRequired::Rejected);
         }
         Ok(())
@@ -314,7 +413,9 @@ impl Attempt {
         }
         let message = failure.message.to_ascii_lowercase();
         let names_option =
-            message.contains("context_management") || message.contains("compact_threshold");
+            ["context_management", "compact_threshold", "compaction_trigger"]
+                .iter()
+                .any(|name| message.contains(name));
         let names_item = self.replayed
             && ["compaction", "encrypted_content", "encrypted content"]
                 .iter()

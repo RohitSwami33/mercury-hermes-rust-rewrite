@@ -6,6 +6,7 @@
 //! Source: NousResearch/hermes-agent caafe5389ae585ef77387a962aee05b1bcf17029.
 
 mod persistence;
+pub mod review;
 mod scan;
 
 use anyhow::{Result, ensure};
@@ -131,6 +132,16 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
+    /// Serialize a reviewed profile import with native note edits. The importer
+    /// holds the returned file until the destination check and copy both finish.
+    pub fn lock_for_import(memories_dir: &Path, filename: &str) -> Result<std::fs::File> {
+        ensure!(
+            matches!(filename, "MEMORY.md" | "USER.md"),
+            "Only built-in note files can be imported"
+        );
+        persistence::lock(&persistence::private_dir(memories_dir)?, filename)
+    }
+
     /// `memories_dir` is the explicit profile's private memories directory.
     /// It is never derived from a project or from a global mutable environment.
     pub fn open(memories_dir: &Path) -> Result<Self> {
@@ -308,15 +319,28 @@ impl MemoryStore {
         let target = write.target;
         let _lock = persistence::lock(&self.dir, target.filename())?;
         let raw = self.read(target)?;
+        self.apply_locked(target, raw, &mut write.operations, write.single)
+    }
+
+    // Both a reviewed agent operation and an explicit private operator edit
+    // reach the same scan, size checks, drift protection and atomic write.
+    // The caller retains the target's file lock for the whole operation.
+    fn apply_locked(
+        &mut self,
+        target: Target,
+        raw: String,
+        operations: &mut [Operation],
+        single: bool,
+    ) -> Result<Value> {
         let before = parse_entries(&raw);
-        let plan = match self.plan(target, &before, &mut write.operations, false, write.single) {
+        let plan = match self.plan(target, &before, operations, false, single) {
             Ok(plan) => plan,
             Err(failure) => return Ok(self.failure_result(failure)),
         };
         let oversized = before
             .iter()
             .any(|entry| entry.chars().count() > self.limit(target));
-        let skip_drift = write.single && write.operations[0].action == Action::Add;
+        let skip_drift = single && operations[0].action == Action::Add;
         let mut extra = plan.extra;
         if oversized && !skip_drift {
             let only_deletes = plan.entries.iter().all(|entry| before.contains(entry));
@@ -344,8 +368,8 @@ impl MemoryStore {
             )?;
         }
         self.consolidation_failures = 0;
-        let message = if write.single {
-            match write.operations[0].action {
+        let message = if single {
+            match operations[0].action {
                 Action::Add if plan.entries == before => {
                     "Entry already exists (no duplicate added).".to_owned()
                 }
@@ -354,7 +378,7 @@ impl MemoryStore {
                 Action::Remove => "Entry removed.".to_owned(),
             }
         } else {
-            format!("Applied {} operation(s).", write.operations.len())
+            format!("Applied {} operation(s).", operations.len())
         };
         let mut response = json!({"success":true,"done":true,"target":target.name(),"usage":self.usage_pct(target,char_count(&plan.entries)),"entry_count":plan.entries.len(),"message":message,"note":"Write saved. This update is complete — do not repeat it."});
         response
@@ -736,11 +760,15 @@ fn parse_operations(
     Ok((operations, single))
 }
 
-fn parse_entries(raw: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
+fn note_rows(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(ENTRY_DELIMITER)
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
+}
+
+fn parse_entries(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    note_rows(raw)
         .filter(|entry| seen.insert(*entry))
         .map(str::to_owned)
         .collect()

@@ -295,6 +295,7 @@ async fn chat_and_managed_account_targets_use_mercury_defaults_without_auth_at_b
         .await
         .unwrap();
     assert_eq!(completion.route().model, "chat-default");
+    assert!(completion.has_explicit_key());
     assert!(rx.try_recv().is_err());
     completion
         .complete_json("system", "input", "result", &json!({"type":"object"}))
@@ -322,6 +323,7 @@ async fn chat_and_managed_account_targets_use_mercury_defaults_without_auth_at_b
             .await
             .unwrap();
         assert_eq!(completion.route().model, expected.default_model);
+        assert!(!completion.has_explicit_key(), "{id} must not inherit the chat key");
         assert_eq!(completion.route().provider, expected.base_url);
     }
     let codex = InferenceTarget::parse("account:openai-codex").unwrap();

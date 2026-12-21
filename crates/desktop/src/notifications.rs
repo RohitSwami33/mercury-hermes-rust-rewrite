@@ -4,7 +4,7 @@ use crate::i18n::tr;
 use super::{Mercury, Message, remote, ui};
 use iced::{Element, Task, widget::{button, column, container, text}};
 use serde::{Deserialize,Serialize};
-use std::{io::Write,path::Path};
+use std::{io::Write, path::{Path, PathBuf}, sync::Mutex, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Kind { All, Approval, Ready, Failed, Mute }
@@ -52,25 +52,50 @@ pub(super) fn on_event(app:&mut Mercury,event:&Message)->Task<Message>{
 fn alert_for(app:&mut Mercury,event:&Message)->Option<&'static str>{
     let Message::Gateway(epoch,update)=event else {return None};
     if *epoch!=app.run_id || app.notifications.focused {return None;}
-    if !matches!(update,remote::Update::Snapshot(_))
+    if !matches!(update,remote::Update::Snapshot { .. })
         && !matches!(update,remote::Update::Event(frame) if frame["type"]=="message.complete") {return None;}
     refresh(app);
     let state=&app.notifications;
     if !state.prefs.enabled {return None;}
     let known:Vec<&str>=app.approvals.iter().map(|approval|approval.call.id.as_str()).collect();
-    alert(&state.prefs,&known,app.chat.generation,update)
+    let body = alert(&state.prefs, &known, app.chat.generation, update)?;
+    if let remote::Update::Event(frame) = update
+        && frame["payload"]["code"] == "disk_full"
+        && frame["payload"]["saved"] == false
+        && matches!(frame["payload"]["status"].as_str(), Some("error" | "failed"))
+    {
+        let root = app.library.as_ref().map(|library| library.root()).unwrap_or(Path::new(""));
+        return claim_disk_alert(root, app.chat.route_event_key(), Instant::now())
+            .then(|| tr("Storage is full. The turn could not be saved."));
+    }
+    Some(body)
+}
+
+/// A single full volume can fail several chats at once. Share only the notification
+/// cooldown in this process. Every terminal frame still reaches its own transcript.
+fn claim_disk_alert(root: &Path, route: String, now: Instant) -> bool {
+    static RECENT: Mutex<Vec<(PathBuf, String, Instant)>> = Mutex::new(Vec::new());
+    let mut recent = RECENT.lock().unwrap_or_else(|error| error.into_inner());
+    recent.retain(|(_, _, sent)| now.saturating_duration_since(*sent) < Duration::from_secs(30));
+    if recent.iter().any(|(profile, key, _)| profile == root && *key == route) {
+        return false;
+    }
+    recent.push((root.to_owned(), route, now));
+    true
 }
 /// The alert a gateway update for the open chat calls for. Approvals arrive in snapshots; `known`
 /// are the ones already shown. `current_generation` is the turn the chat is on.
 fn alert(prefs:&Prefs,known:&[&str],current_generation:u64,update:&remote::Update)->Option<&'static str>{
     match update {
-        remote::Update::Snapshot(snapshot) if prefs.approval => {
+        remote::Update::Snapshot { fields: snapshot, .. } if prefs.approval => {
             let prompts=snapshot["prompts"].as_array().map(|prompts|prompts.iter().collect::<Vec<_>>())
                 .unwrap_or_else(||snapshot.get("pending_approval").into_iter().collect());
             prompts.iter().filter_map(|prompt|prompt["prompt_id"].as_str().or(prompt["request_id"].as_str()))
                 .any(|id|!known.contains(&id)).then_some(tr("Approval needed"))
         }
         remote::Update::Event(frame) if frame["type"]=="message.complete" => {
+            // A routine's intentional silence finished no reply to announce.
+            if frame["payload"]["silenced"]==true {return None;}
             // A terminal frame from an earlier turn is stale: the chat view does not settle it
             // (chat_view::update), so it must not announce a turn that is not on screen. A newer
             // turn's frame is not stale; the chat records it for the snapshot that follows.
@@ -348,11 +373,11 @@ mod tests {
             std::fs::write(path, r#"{"mute":true}"#).unwrap();
             let epoch = app.run_id;
             for (focused, id, event, refresh) in [
-                (true, epoch, remote::Update::Snapshot(json!({})), false),
+                (true, epoch, remote::Update::snapshot(json!({})), false),
                 (
                     false,
                     epoch.wrapping_add(1),
-                    remote::Update::Snapshot(json!({})),
+                    remote::Update::snapshot(json!({})),
                     false,
                 ),
                 (
@@ -361,7 +386,7 @@ mod tests {
                     remote::Update::Event(json!({"type":"message.delta"})),
                     false,
                 ),
-                (false, epoch, remote::Update::Snapshot(json!({})), true),
+                (false, epoch, remote::Update::snapshot(json!({})), true),
                 (
                     false,
                     epoch,
@@ -381,16 +406,17 @@ mod tests {
     fn gateway_approvals_and_finished_turns_raise_alerts() {
         let prefs=Prefs::default();
         let current=7;
-        let snapshot=|prompts:serde_json::Value|remote::Update::Snapshot(json!({"running":true,"prompts":prompts}));
+        let snapshot=|prompts:serde_json::Value|remote::Update::snapshot(json!({"running":true,"prompts":prompts}));
         assert_eq!(alert(&prefs,&[],current,&snapshot(json!([{"prompt_id":"a"}]))),Some("Approval needed"));
         assert_eq!(alert(&prefs,&["a"],current,&snapshot(json!([{"prompt_id":"a"}]))),None,"an approval already shown is not announced again");
         assert_eq!(alert(&prefs,&["a"],current,&snapshot(json!([{"prompt_id":"a"},{"request_id":"b"}]))),Some("Approval needed"));
-        assert_eq!(alert(&prefs,&[],current,&remote::Update::Snapshot(json!({"pending_approval":{"request_id":"c"}}))),Some("Approval needed"));
+        assert_eq!(alert(&prefs,&[],current,&remote::Update::snapshot(json!({"pending_approval":{"request_id":"c"}}))),Some("Approval needed"));
         assert_eq!(alert(&prefs,&[],current,&snapshot(json!([]))),None);
         let done=|status:&str|remote::Update::Event(json!({"type":"message.complete","payload":{"status":status,"error":"boom"}}));
         assert_eq!(alert(&prefs,&[],current,&done("complete")),Some("Response ready"));
         assert_eq!(alert(&prefs,&[],current,&done("failed")),Some("Turn failed"));
         assert_eq!(alert(&prefs,&[],current,&done("interrupted")),None);
+        assert_eq!(alert(&prefs,&[],current,&remote::Update::Event(json!({"type":"message.complete","payload":{"status":"complete","silenced":true}}))),None,"a silent routine is not announced");
         assert_eq!(alert(&prefs,&[],current,&remote::Update::Event(json!({"type":"message.delta","payload":{"text":"x"}}))),None);
         let subagent=|status:&str|remote::Update::Event(json!({"type":"subagent.progress","payload":{"id":"child","delegation_id":"delegate","goal":"Subtask","status":status,"task_index":0,"task_count":1}}));
         assert_eq!(alert(&prefs,&[],current,&subagent("completed")),None,"a subagent finishing is not this turn's completion");
@@ -417,6 +443,49 @@ mod tests {
         let quiet=Prefs{ready:false,failed:false,..Prefs::default()};
         assert_eq!(alert(&quiet,&[],12,&done(Some(12),"complete")),None);
         assert_eq!(alert(&quiet,&[],12,&done(Some(12),"failed")),None);
+    }
+
+    #[test]
+    fn disk_alerts_are_independent_per_profile_and_gateway_and_expire_without_sliding() {
+        let home = tempfile::tempdir().unwrap();
+        let a = home.path().join("a");
+        let b = home.path().join("b");
+        // Keep simulated expiry in the past so parallel tests cannot lose live claims.
+        let now = Instant::now() - Duration::from_secs(31);
+        assert!(claim_disk_alert(&a, "one".into(), now));
+        assert!(claim_disk_alert(&b, "one".into(), now));
+        assert!(claim_disk_alert(&a, "two".into(), now));
+        assert!(!claim_disk_alert(&a, "one".into(), now + Duration::from_secs(29)));
+        assert!(claim_disk_alert(&a, "one".into(), now + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn only_deliverable_disk_failures_claim_the_background_alert() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.run_id = 4;
+            app.chat.generation = 12;
+            let failed = |generation: u64, code: &str| Message::Gateway(4, remote::Update::Event(json!({
+                "type":"message.complete", "execution_generation":generation,
+                "payload":{"status":"error","code":code,"error":"private details","saved":false}
+            })));
+            let full = failed(12, "disk_full");
+            app.notifications.focused = true;
+            assert_eq!(alert_for(&mut app, &full), None);
+            app.notifications.focused = false;
+            assert_eq!(alert_for(&mut app, &failed(11, "disk_full")), None);
+            let _ = update(&mut app, Action::Set(Kind::Failed, false));
+            assert_eq!(alert_for(&mut app, &full), None);
+            let _ = update(&mut app, Action::Set(Kind::Failed, true));
+            assert_eq!(alert_for(&mut app, &full), Some("Storage is full. The turn could not be saved."));
+            assert_eq!(alert_for(&mut app, &failed(13, "disk_full")), None);
+            assert_eq!(alert_for(&mut app, &failed(13, "storage_locked")), Some("Turn failed"));
+            let saved = Message::Gateway(4, remote::Update::Event(json!({
+                "type":"message.complete", "execution_generation":13,
+                "payload":{"status":"error","code":"disk_full","saved":true}
+            })));
+            assert_eq!(alert_for(&mut app, &saved), Some("Turn failed"));
+        });
     }
 
     /// The dispatch the desktop runs while it is in the background. Both frames arrive on the one
@@ -448,7 +517,7 @@ mod tests {
                 "type":"message.complete","execution_generation":12,"payload":{"status":"complete"},
             })));
             assert_eq!(alert_for(&mut app,&other),None,"another connection's frame is ignored");
-            let approval=Message::Gateway(4,remote::Update::Snapshot(json!({"running":true,"prompts":[{"prompt_id":"a","execution_generation":12}]})));
+            let approval=Message::Gateway(4,remote::Update::snapshot(json!({"running":true,"prompts":[{"prompt_id":"a","execution_generation":12}]})));
             assert_eq!(alert_for(&mut app,&approval),Some("Approval needed"),"approvals still announce");
         });
     }

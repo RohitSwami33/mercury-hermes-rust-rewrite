@@ -145,6 +145,7 @@ fn prompts_render_current_grants_and_scoped_component_choices() {
             text: "@everyone".into(),
             allow_session: true,
             allow_persistent: false,
+            deny_only: false,
         },
     )
     .unwrap();
@@ -163,6 +164,26 @@ fn prompts_render_current_grants_and_scoped_component_choices() {
     )
     .unwrap();
     assert_eq!(rows[0]["components"][0]["custom_id"], "mrc:action-3:text");
+}
+
+#[test]
+fn a_deny_only_card_offers_deny_alone_and_its_text_fits_one_message() {
+    let text = "x".repeat(PROMPT_TEXT.limit);
+    let (content, rows) = prompt_payload(
+        "action-4",
+        &crate::messaging::Prompt::Approval {
+            text: text.clone(),
+            allow_session: false,
+            allow_persistent: false,
+            deny_only: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(content, format!("Approval requested\n{text}"));
+    assert_eq!(content.encode_utf16().count(), CONTENT_LIMIT);
+    let buttons = rows[0]["components"].as_array().unwrap();
+    assert_eq!(buttons.len(), 1);
+    assert_eq!(buttons[0]["custom_id"], "mrc:action-4:deny");
 }
 
 #[derive(Clone)]
@@ -1279,4 +1300,51 @@ async fn forum_starter_is_published_once_and_returns_the_same_destination_identi
             .is_err()
     );
     gateway.shutdown().await.unwrap();
+}
+
+#[test]
+fn table_segments_preserve_cells_and_retry_identity() {
+    crate::messaging::test_support::check_table_delivery(
+        CONTENT_LIMIT,
+        Room {
+            kind: RoomKind::Group,
+            chat: "301".into(),
+            thread: Some("302".into()),
+        },
+        render::prepare,
+    );
+}
+
+#[test]
+fn discord_counts_exact_limits_and_splits_a_single_oversized_cluster_losslessly() {
+    // A grapheme crossing the reserved closing fence moves intact.
+    let accent = "e\u{301}";
+    let prefix = "x".repeat(CONTENT_LIMIT - 9);
+    assert_eq!(
+        render::split_markdown(&format!("```\n{prefix}{accent}")),
+        [format!("```\n{prefix}\n```"), format!("```\n{accent}\n```")]
+    );
+    let plain = "x".repeat(CONTENT_LIMIT - 1);
+    assert_eq!(
+        render::split_markdown(&format!("{plain}{accent}")),
+        [plain, accent.to_owned()]
+    );
+
+    let exact = "x".repeat(CONTENT_LIMIT);
+    assert_eq!(render::split_markdown(&exact), [exact]);
+    let cluster = format!("a{}", "\u{301}".repeat(CONTENT_LIMIT + 2));
+    let parts = render::split_markdown(&cluster);
+    assert_eq!(parts.iter().map(|p| measure(p)).collect::<Vec<_>>(), [CONTENT_LIMIT, 3]);
+    assert_eq!(parts.concat(), cluster);
+
+    // The cluster fits on its own, but each split needs both fences.
+    let body = format!("🪐{}", "\u{301}".repeat(CONTENT_LIMIT - 8));
+    let parts = render::split_markdown(&format!("```\n{body}"));
+    let mut recovered = String::new();
+    for piece in parts {
+        assert!(measure(&piece) <= CONTENT_LIMIT);
+        let code = piece.strip_prefix("```\n").unwrap().strip_suffix("```").unwrap();
+        recovered.push_str(code.trim_end_matches('\n'));
+    }
+    assert_eq!(recovered, body);
 }

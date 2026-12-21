@@ -1,3 +1,4 @@
+mod interrupted_batch;
 use super::*;
 use axum::{
     Json, Router,
@@ -621,34 +622,38 @@ async fn openai_stream_assembles_parallel_tool_deltas_over_real_http() {
 
 #[tokio::test]
 async fn native_anthropic_stream_assembles_tools_and_sends_native_headers() {
-    let (captured_tx, mut captured_rx) = mpsc::channel(1);
+    // Every request is kept and none waits on the test, so a stream that is read as ending early
+    // or never ending shows up as a failed call or a second request instead of a stalled handler.
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<(HeaderMap, Value)>::new()));
+    let seen = requests.clone();
     let router = Router::new().route(
         "/v1/messages",
-        post(
-            move |headers: HeaderMap, Json(body): Json<Value>| async move {
-                captured_tx.send((headers, body)).await.unwrap();
-                sse(ANTHROPIC_TOOLS)
-            },
-        ),
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            seen.lock().unwrap().push((headers, body));
+            async { sse(ANTHROPIC_TOOLS) }
+        }),
     );
     let (base, server) = serve(router).await;
     let mut config = config(format!("{base}/v1/messages"));
     config.api_key = "unit-test-key".into();
     let provider = Provider::new(config).unwrap();
     let mut text = String::new();
-    let calls = provider
-        .stream(user_messages(), |delta| {
-            text.push_str(delta);
-            Ok(())
-        })
+    let stream = provider.stream(user_messages(), |delta| {
+        text.push_str(delta);
+        Ok(())
+    });
+    let calls = tokio::time::timeout(Duration::from_secs(20), stream)
         .await
+        .expect("the stream settles without waiting on a retry")
         .unwrap();
     assert_eq!(text, "I'll read the note.");
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].id, "toolu_read");
     assert_eq!(calls[0].arguments, "{\"path\":\"notes/hello.txt\"}");
     assert_eq!(calls[1].arguments, "{}");
-    let (headers, body) = captured_rx.recv().await.unwrap();
+    let mut requests = std::mem::take(&mut *requests.lock().unwrap());
+    assert_eq!(requests.len(), 1, "a complete stream is not requested again");
+    let (headers, body) = requests.remove(0);
     assert_eq!(headers["x-api-key"], "unit-test-key");
     assert_eq!(headers["anthropic-version"], "2023-06-01");
     assert!(!headers.contains_key("authorization"));
@@ -1016,7 +1021,7 @@ fn a_stopped_reply_stays_in_the_conversation_with_every_tool_call_answered() {
     let roles: Vec<_> = sent.iter().map(|message| message["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["system", "user", "assistant", "tool", "tool", "assistant", "user", "assistant", "user", "assistant", "user"]);
     assert_eq!(sent[3]["content"], "contents");
-    assert!(sent[4]["content"].as_str().unwrap().contains("stopped before this tool ran"));
+    assert!(sent[4]["content"].as_str().unwrap().contains("outcome is unconfirmed"));
     assert!(sent[7]["content"].as_str().unwrap().starts_with("Half a") && sent[7].get("tool_calls").is_none());
     assert!(!serde_json::to_string(&sent).unwrap().contains("secret detail"));
     anthropic_body("claude-fixture", sent, &[]).unwrap();
@@ -1189,6 +1194,103 @@ async fn ordinary_responses_chat_applies_the_output_cap_and_shows_item_only_text
     }).await.unwrap();
     assert_eq!(text, "done");
     server.abort();
+}
+
+#[test]
+fn reasoning_expiry_precedes_final_text_calls_and_replay() {
+    for kind in ["response.incomplete", "response.done", "response.completed"] {
+        let event = json!({"type":kind, "response":{
+            "status":"incomplete", "incomplete_details":{"reason":"reasoning_deadline_exceeded"},
+            "output":[
+                {"type":"message","content":[{"type":"output_text","text":"not complete"}]},
+                {"type":"function_call","call_id":"late","name":"read_file","arguments":"{}"}
+            ]
+        }});
+        let mut stream = ResponsesStream { keep_items:true, ..Default::default() };
+        let error = stream.accept(&event.to_string(), &mut |_| panic!("expired output")).unwrap_err();
+        assert!(error.to_string().contains("reasoning_deadline_exceeded"));
+        assert!(!can_fallback(&error));
+        assert!(!stream.done && stream.calls.is_empty() && stream.items.is_empty());
+    }
+    let mut stream = ResponsesStream::default();
+    let other = json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}});
+    let error = stream.accept(&other.to_string(), &mut |_| Ok(())).unwrap_err();
+    assert!(error.to_string().contains("max_output_tokens"));
+}
+
+#[test]
+fn reasoning_expiry_in_a_failed_envelope_does_not_release_buffered_calls() {
+    for kind in ["response.done", "response.completed", "response.failed", "response.error", "error"] {
+        let mut stream = ResponsesStream::default();
+        let call = json!({"type":"response.output_item.done","item":{
+            "type":"function_call","call_id":"pending","name":"read_file","arguments":"{}"
+        }});
+        stream.accept(&call.to_string(), &mut |_| Ok(())).unwrap();
+        assert_eq!(stream.calls.len(), 1);
+        let event = json!({"type":kind,"response":{
+            "status":"failed","error":{"code":"reasoning_deadline_exceeded"}
+        }});
+        let error = stream.accept(&event.to_string(), &mut |_| Ok(())).unwrap_err();
+        assert!(!can_fallback(&error));
+        assert!(error.to_string().contains("reasoning deadline expired"));
+        assert!(stream.finish().is_err());
+    }
+}
+
+#[tokio::test]
+async fn reasoning_expiry_before_output_does_not_retry_a_timeout_or_untyped_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::response::IntoResponse;
+    for timeout in [true, false] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let router = Router::new().route("/responses", post(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if timeout {
+                    (axum::http::StatusCode::GATEWAY_TIMEOUT, Json(json!({
+                        "error":{"code":"reasoning_deadline_exceeded","message":"deadline"}
+                    }))).into_response()
+                } else {
+                    sse("event: error\ndata: {\"code\":\"reasoning_deadline_exceeded\"}\n\n").into_response()
+                }
+            }
+        }));
+        let (base, server) = serve(router).await;
+        let mut provider = Provider::new(config(&base)).unwrap();
+        provider.protocol = Protocol::Responses;
+        provider.endpoint = format!("{base}/responses").parse().unwrap();
+        let error = provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap_err();
+        server.abort();
+        assert!(error.to_string().contains("reasoning deadline expired"), "{error}");
+        assert!(!can_fallback(&error));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn persistent_reasoning_expiry_never_restarts_a_turn() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let router = Router::new().route("/responses", post(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async { sse(concat!(
+            r#"data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"pending","name":"read_file","arguments":"{}"}}"#, "\n\n",
+            r#"data: {"type":"response.done","response":{"status":"incomplete","incomplete_details":{"reason":"reasoning_deadline_exceeded"}}}"#, "\n\n",
+        )) }
+    }));
+    let (base, server) = serve(router).await;
+    let mut config = config(&base);
+    config.model = "gpt-6.3-astra".into();
+    let mut provider = Provider::new(config).unwrap();
+    provider.protocol = Protocol::Responses;
+    provider.endpoint = format!("{base}/responses").parse().unwrap();
+    let error = provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap_err();
+    server.abort();
+    assert!(error.to_string().contains("reasoning deadline expired"), "{error}");
+    assert!(!can_fallback(&error));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -1423,6 +1525,138 @@ async fn transient_retry_is_bounded_and_never_reopens_a_stream_after_model_outpu
         server.abort();
     }
 }
+
+#[test]
+fn an_upstream_error_code_leads_the_message_unless_the_message_names_it() {
+    let detail = |body: Value| {
+        let reason = body.pointer("/error/message").and_then(Value::as_str).map(str::to_owned);
+        upstream_detail(Some(&body), reason.as_deref())
+    };
+    assert_eq!(
+        detail(json!({"error":{"code":"insufficient_balance","message":"Insufficient account balance","type":"api_error"}})).as_deref(),
+        Some("insufficient_balance: Insufficient account balance")
+    );
+    assert_eq!(detail(json!({"code":"model_api_key_required","error":{"message":"No key"}})).as_deref(), Some("model_api_key_required: No key"));
+    assert_eq!(detail(json!({"error":{"code":"Invalid_Api_Key","message":"invalid_api_key for this route"}})).as_deref(), Some("invalid_api_key for this route"));
+    assert_eq!(detail(json!({"error":{"code":"insufficient_balance"}})).as_deref(), Some("insufficient_balance"));
+    assert_eq!(detail(json!({"error":{"message":"Denied"}})).as_deref(), Some("Denied"));
+    // A status number, free text or an oversized value is not an error code.
+    for code in [json!(403), json!("403"), json!("out of credit"), json!(""), json!("a".repeat(65))] {
+        assert_eq!(detail(json!({"error":{"code":code,"message":"Denied"}})).as_deref(), Some("Denied"), "{code}");
+        assert_eq!(detail(json!({"error":{"code":code}})), None, "{code}");
+    }
+    assert_eq!(detail(json!({"error":{"code":"a".repeat(64)}})), Some("a".repeat(64)));
+    assert_eq!(upstream_detail(None, None), None);
+    // An unusable nested code does not hide a usable top-level one, and a usable nested code wins.
+    for nested in [Value::Null, json!(""), json!(403), json!("403"), json!("out of credit"), json!(["x"])] {
+        let body = json!({"code":"insufficient_balance","error":{"code":nested,"type":"api_error","message":"Insufficient account balance"}});
+        assert_eq!(detail(body).as_deref(), Some("insufficient_balance: Insufficient account balance"), "{nested}");
+    }
+    assert_eq!(detail(json!({"code":"outer_code","error":{"code":"inner_code","message":"Denied"}})).as_deref(), Some("inner_code: Denied"));
+}
+
+/// An error that arrives inside a stream is formatted by its own path. It shows the code the
+/// same way, and an exhausted balance there is a quota failure too.
+#[test]
+fn a_stream_error_shows_the_upstream_code() {
+    let shown = |error: Value| provider_error(&error);
+    let balance = shown(json!({"code":"insufficient_balance","type":"api_error","message":"Insufficient account balance"}));
+    assert_eq!(balance.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance");
+    assert_eq!(balance.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Quota);
+    assert_eq!(shown(json!({"code":"insufficient_balance"})).to_string(), "Provider stream error — insufficient_balance");
+    assert_eq!(shown(json!({"code":429,"message":"Slow down"})).to_string(), "Provider stream error — Slow down");
+    assert_eq!(shown(json!({"message":"rate_limit_exceeded: slow down","code":"rate_limit_exceeded"})).to_string(),
+        "Provider stream error — rate_limit_exceeded: slow down");
+    assert_eq!(shown(json!({})).to_string(), "Provider stream error — Unknown provider error");
+    assert_eq!(shown(json!("plain text")).to_string(), "Provider stream error — plain text");
+}
+
+#[tokio::test]
+async fn a_decoded_stream_error_keeps_the_code_beside_its_error_object() {
+    let failure = |error: &anyhow::Error| error.downcast_ref::<ProviderFailure>().unwrap().kind;
+    let decoded = |event: Value| OpenAiStream::default().accept(&event.to_string(), &mut |_| Ok(())).unwrap_err();
+    let outer = json!({"code":"insufficient_balance","error":{"code":null,"type":"api_error","message":"Insufficient account balance"}});
+    let balance = decoded(outer.clone());
+    assert_eq!(balance.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance");
+    assert_eq!(failure(&balance), FailureKind::Quota, "an empty account is not retried as a transient fault");
+    // A malformed nested code falls back the same way, and a usable one still wins.
+    let malformed = decoded(json!({"code":"insufficient_balance","error":{"code":"not a code","message":"Insufficient account balance"}}));
+    assert_eq!(malformed.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance");
+    assert_eq!(failure(&malformed), FailureKind::Quota);
+    let nested = decoded(json!({"code":"outer_code","error":{"code":"insufficient_quota","message":"You exceeded your quota"}}));
+    assert_eq!(nested.to_string(), "Provider stream error — insufficient_quota: You exceeded your quota");
+    assert_eq!(failure(&nested), FailureKind::Quota);
+    let anthropic = AnthropicStream::default()
+        .accept(&json!({"type":"error","code":"insufficient_balance","error":{"type":"api_error","message":"Insufficient account balance"}}).to_string(), &mut |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(anthropic.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance");
+    assert_eq!(failure(&anthropic), FailureKind::Quota);
+
+    // Responses reports a failure nested in the response or as a top-level error event. Either
+    // one ends the stream at that event with its code shown.
+    let responses = |event: Value| {
+        let mut stream = ResponsesStream::default();
+        let error = stream.accept(&event.to_string(), &mut |_| Ok(())).unwrap_err();
+        assert!(!stream.done);
+        error
+    };
+    let quota = json!({"code":"insufficient_quota","message":"You exceeded your current quota"});
+    for event in [
+        json!({"type":"response.failed","response":{"status":"failed","error":quota}}),
+        json!({"type":"error","error":quota}),
+        json!({"type":"response.error","error":quota}),
+        json!({"type":"error","code":"insufficient_quota","message":"You exceeded your current quota"}),
+    ] {
+        let error = responses(event.clone());
+        assert_eq!(error.to_string(), "Provider stream error — insufficient_quota: You exceeded your current quota", "{event}");
+        assert_eq!(failure(&error), FailureKind::Quota, "{event}");
+    }
+    let overloaded = responses(json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"The server had an error"}}}));
+    assert_eq!(overloaded.to_string(), "Provider stream error — server_error: The server had an error");
+    assert_ne!(failure(&overloaded), FailureKind::Quota);
+
+    // The explicit SSE error event takes the same path, and the configured key stays out of it.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let (base, server) = serve(Router::new().route("/v1/chat/completions", post(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async { sse("event: error\ndata: {\"code\":\"insufficient_balance\",\"error\":{\"code\":null,\"message\":\"Insufficient account balance for unit-test-secret\"}}\n\n") }
+    }))).await;
+    let mut settings = config(format!("{base}/v1"));
+    settings.api_key = "unit-test-secret".into();
+    let error = Provider::new(settings).unwrap().stream(user_messages(), |_| Ok(())).await.unwrap_err();
+    assert_eq!(error.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance for [redacted]");
+    assert_eq!(failure(&error), FailureKind::Quota);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_exhausted_balance_is_a_quota_failure_that_shows_the_upstream_code() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let (base, server) = serve(Router::new().route("/v1/chat/completions", post(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async {
+            (StatusCode::FORBIDDEN, axum::Json(json!({"error":{"code":"insufficient_balance","message":"Insufficient account balance","type":"api_error"}})))
+        }
+    }))).await;
+    let error = Provider::new(config(format!("{base}/v1"))).unwrap().stream(user_messages(), |_| Ok(())).await.unwrap_err();
+    assert_eq!(error.to_string(), "Provider HTTP 403 Forbidden — insufficient_balance: Insufficient account balance");
+    assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Quota);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1, "an empty account is not retried as a transient fault");
+    server.abort();
+    for code in ["insufficient_balance", "insufficient_funds", "insufficient_user_quota"] {
+        let body = json!({"error":{"code":code,"type":"api_error"}});
+        assert_eq!(classify_failure(Some(StatusCode::FORBIDDEN), &body, "", true), FailureKind::Quota, "{code}");
+    }
+    assert_eq!(
+        classify_failure(Some(StatusCode::FORBIDDEN), &json!({"error":{"type":"api_error"}}), "", true),
+        FailureKind::Transient
+    );
+}
+
+mod rate_limits;
 
 #[tokio::test]
 async fn rate_limit_and_long_service_retry_after_preserve_the_route_cooldown() {
@@ -1970,6 +2204,32 @@ async fn opencode_go_requests_carry_bearer_session_and_mercury_identity() {
     }, crate::models::GenerationOptions { session_id: "ses_fixture".into(), ..Default::default() }).unwrap();
     provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap();
     assert_eq!(*seen.lock().unwrap(), [("Bearer go-fixture-key".to_owned(), "kimi-k3".to_owned())]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn notes_opt_out_removes_memory_from_the_next_provider_request() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let router = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        let tx = tx.clone();
+        async move {
+            tx.send(body["tools"].clone()).unwrap();
+            sse(OPENAI_TEXT)
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut session = crate::Session::open(home.path()).unwrap();
+    let (events, _receiver) = async_channel::unbounded();
+    for enabled in [true, false, true] {
+        crate::settings::ProfileSettings::update(
+            home.path(), json!({"memory_provider":"notes", "memory_tool":enabled}).as_object().unwrap(),
+        ).unwrap();
+        session.turn(config(format!("{base}/v1")), "Hello".into(), events.clone(), crate::CancellationToken::new()).await.unwrap();
+        let tools = rx.try_recv().unwrap();
+        let advertised = tools.as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "memory");
+        assert_eq!(advertised, enabled);
+    }
     server.abort();
 }
 
@@ -2778,7 +3038,7 @@ mod commandcode_tests {
             (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"payload_too_large"}})),
             (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"content_too_large"}})),
         ] {
-            assert_eq!(classify_failure(status, &body, "", true), FailureKind::Overflow, "{status:?} {body}");
+            assert_eq!(classify_failure(status, &body, "", true), FailureKind::BodyTooLarge, "{status:?} {body}");
         }
         // A 413 with no recognized code still overflows; a 400 with an unrelated code does not.
         assert_eq!(classify_failure(Some(StatusCode::BAD_REQUEST), &json!({"error":{"code":"invalid_request_error"}}), "", true), FailureKind::Rejection);
@@ -2806,7 +3066,7 @@ mod commandcode_tests {
             (StatusCode::FORBIDDEN, json!({"success":false,"error":{"code":"model_region_unavailable","message":"region"}}), FailureKind::Rejection),
             (StatusCode::FORBIDDEN, json!({"error":{"code":"content_policy_refused"}}), FailureKind::Rejection),
             (StatusCode::BAD_REQUEST, json!({"error":{"code":"unsupported_model","message":"wrong endpoint"}}), FailureKind::Rejection),
-            (StatusCode::PAYLOAD_TOO_LARGE, json!({"error":{"code":"request_too_large"}}), FailureKind::Overflow),
+            (StatusCode::PAYLOAD_TOO_LARGE, json!({"error":{"code":"request_too_large"}}), FailureKind::BodyTooLarge),
             (StatusCode::UNPROCESSABLE_ENTITY, json!({"error":{"code":"cmd_zdr_no_providers","message":"no zdr"}}), FailureKind::Rejection),
             (StatusCode::TOO_MANY_REQUESTS, json!({"error":{"type":"rate_limit_error"}}), FailureKind::RateLimit),
             (StatusCode::BAD_GATEWAY, json!({"error":{"code":"model_temporarily_unavailable"}}), FailureKind::Transient),
@@ -3582,4 +3842,119 @@ async fn openrouter_length_preserves_usage_only_for_a_cache_refresh() {
     assert_eq!(failed.usage.unwrap().cache_read, 4000);
     assert!(failed.calls.is_empty());
     assert!(failed.maintenance_error.unwrap().to_string().contains("content filter"));
+}
+
+/// One recorded request per protocol, for a message that carries a one-second WAV.
+async fn clip_request(protocol: &str, audio_input: crate::settings::AudioInput, model: &str) -> (Value, String) {
+    use base64::Engine as _;
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let record = |reply: &'static str| {
+        let seen = bodies.clone();
+        post(move |Json(body): Json<Value>| {
+            seen.lock().unwrap().push(body);
+            async move { sse(reply) }
+        })
+    };
+    let catalog = axum::routing::get(|| async {
+        Json(json!({"data":[
+            {"id":"hears","architecture":{"input_modalities":["text","audio"]}},
+            {"id":"reads","architecture":{"input_modalities":["text","image"]}},
+        ]}))
+    });
+    let app = Router::new()
+        .route("/v1/chat/completions", record(OPENAI_TEXT))
+        .route("/provider/v1/responses", record(RESPONSES_TEXT))
+        .route("/v1/messages", record(ANTHROPIC_TEXT))
+        .route("/v1/models", catalog);
+    let (base, server) = serve(app).await;
+    // A plain endpoint is Chat Completions unless its path names Anthropic Messages. Responses
+    // is a native route of the providers that publish one.
+    let (mut config, api_protocol) = match protocol {
+        "responses" => (
+            Config { kind: ProviderKind::CommandCode, api_key: "fixture-key".into(), ..config(format!("{base}/provider/v1")) },
+            Some("responses".to_owned()),
+        ),
+        "messages" => (config(format!("{base}/v1/messages")), None),
+        _ => (config(format!("{base}/v1")), None),
+    };
+    config.model = model.into();
+    let options = crate::models::GenerationOptions { api_protocol, audio_input, ..Default::default() };
+    let session = tempfile::tempdir().unwrap();
+    let wav = crate::attachment::audio::fixtures::wav(1, 8000);
+    let clip = crate::Attachment::capture_bytes(session.path(), "note.wav".into(), &wav).unwrap();
+    let content = crate::Attachment::user_content(session.path(), "Listen to this", &[clip]).unwrap();
+    Provider::new_with_options(config, options).unwrap()
+        .stream(vec![json!({"role":"user","content":content})], |_| Ok(()))
+        .await
+        .unwrap();
+    server.abort();
+    let body = bodies.lock().unwrap().pop().expect("one request");
+    (body, base64::engine::general_purpose::STANDARD.encode(wav))
+}
+
+#[tokio::test]
+async fn a_tool_pdf_rechecks_the_active_fallback_before_another_request() {
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = bodies.clone();
+    let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        seen.lock().unwrap().push(body);
+        async { sse(OPENAI_TEXT) }
+    }));
+    let (base, server) = serve(app).await;
+    let route = Provider::new(config(format!("{base}/v1"))).unwrap().with_fallback_pdf(Some(false));
+    let mut messages = vec![json!({"role":"user","content":"Read the report"})];
+    route.stream(messages.clone(), |_| Ok(())).await.unwrap();
+    let tool = |parts: Value| json!({"role":"tool","tool_call_id":"report","content":"Report","tool_media":{"parts":parts}});
+    messages.push(tool(json!([{"type":"media","mime":"application/pdf","data":"JVBERi0="}])));
+    let error = route.stream(messages.clone(), |_| Ok(())).await.unwrap_err();
+    assert!(can_fallback(&error));
+    assert!(error.to_string().contains("PDF input"));
+    messages[1] = tool(json!([{"type":"text","text":"The saved tool attachment is unavailable."}]));
+    route.stream(messages, |_| Ok(())).await.unwrap();
+    server.abort();
+    let sent = bodies.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|body| !body.to_string().contains("JVBERi0=")));
+}
+
+#[tokio::test]
+async fn an_attached_clip_is_sent_once_in_each_protocols_audio_part() {
+    use crate::settings::AudioInput::{Auto, Native};
+    // Chat Completions takes the clip as `input_audio`, on a model whose catalog entry lists audio.
+    for mode in [Auto, Native] {
+        let (body, clip) = clip_request("chat-completions", mode, "hears").await;
+        let parts = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap();
+        assert_eq!(parts[0], json!({"type":"text","text":"Listen to this"}));
+        assert_eq!(parts[1], json!({"type":"input_audio","input_audio":{"data":clip,"format":"wav"}}));
+        assert_eq!((parts.len(), body.to_string().matches(&clip).count()), (2, 1), "one copy of the clip");
+    }
+    // Responses takes the same clip as an `input_audio` part with an `audio_url`.
+    let (body, clip) = clip_request("responses", Native, "hears").await;
+    let parts = body["input"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap();
+    assert_eq!(parts[0], json!({"type":"input_text","text":"Listen to this"}));
+    assert_eq!(parts[1], json!({"type":"input_audio","audio_url":format!("data:audio/wav;base64,{clip}")}));
+    assert_eq!((parts.len(), body.to_string().matches(&clip).count()), (2, 1), "one copy of the clip");
+    // `native` sends it without asking the catalog.
+    let (body, clip) = clip_request("chat-completions", Native, "unlisted").await;
+    assert_eq!(body.to_string().matches(&clip).count(), 1);
+}
+
+#[tokio::test]
+async fn a_clip_a_route_cannot_take_is_named_as_left_out_and_never_dropped() {
+    use crate::settings::AudioInput::{Auto, Native, Text};
+    let note = |reason: &str| format!("[audio omitted: {reason}]");
+    for (protocol, mode, model, reason) in [
+        ("chat-completions", Text, "hears", "audio input is set to text for this profile"),
+        ("responses", Text, "hears", "audio input is set to text for this profile"),
+        ("chat-completions", Auto, "reads", "this model is not known to accept audio"),
+        ("chat-completions", Auto, "unlisted", "this model is not known to accept audio"),
+        ("messages", Native, "hears", "this model's API does not accept audio"),
+        ("messages", Auto, "hears", "this model's API does not accept audio"),
+    ] {
+        let (body, clip) = clip_request(protocol, mode, model).await;
+        let sent = body.to_string();
+        assert!(!sent.contains(&clip), "{protocol} {mode:?} {model}: the clip stays here");
+        assert_eq!(sent.matches(&note(reason)).count(), 1, "{protocol} {mode:?} {model}: {sent}");
+        assert!(sent.contains("Listen to this"));
+    }
 }

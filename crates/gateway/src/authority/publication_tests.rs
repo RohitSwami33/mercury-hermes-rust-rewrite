@@ -36,7 +36,7 @@ fn legacy_receipt_retry_identity_survives_edits() {
         "status":"queued", "outcome":null, "result":null, "turn_index":null, "admitted_ns":1});
     let mut receipt: Receipt = serde_json::from_value(legacy).unwrap();
     let mut original = receipt.clone();
-    let origin = AdmissionOrigin::Chat { actor: EffectActor::operator(None), login: None, expected_route_generation: None, local_native: true };
+    let origin = AdmissionOrigin::Chat { actor: EffectActor::operator(None), login: None, expected_route_generation: None, local_native: true, client_turn: None };
     original.actor = Some(origin.actor());
     assert!(receipt.matches_submission(&original, &origin));
     let mut changed = original.clone();
@@ -129,7 +129,7 @@ async fn legacy_background_retry_after_restart_is_local_owner_only() {
     assert_eq!(error.data["reason"], "admission_conflict");
 
     // A new producer need not rely on a reserved prefix to protect its key.
-    gateway.shared.submit_background(session.clone(), "run this".into(), "internal".into(), false, None).await.unwrap();
+    gateway.shared.submit_background(session.clone(), "run this".into(), "internal".into(), false, None, None).await.unwrap();
     for input in receipts.iter().skip(1).map(|r| r["input_id"].as_str().unwrap()).chain(["internal"]) {
         let mut conflict = params.clone();
         conflict["submission_id"] = json!(input);
@@ -262,7 +262,7 @@ async fn a_resumed_import_sends_the_remapped_workspace_and_original_attachment()
         ..Default::default()
     })).await.unwrap();
     let session = gateway.shared.session(sid).await.unwrap_or_else(|e| panic!("{}", e.message));
-    gateway.shared.submit_background(session.clone(), "Continue the project.".into(), "resume-import".into(), false, None)
+    gateway.shared.submit_background(session.clone(), "Continue the project.".into(), "resume-import".into(), false, None, None)
         .await.unwrap_or_else(|e| panic!("{}", e.message));
     tokio::time::timeout(Duration::from_secs(20), async {
         while lock(&session.view).running { tokio::time::sleep(Duration::from_millis(10)).await; }
@@ -485,5 +485,405 @@ async fn publishing_a_routine_result_never_waits_for_settings_under_the_view() {
     assert_eq!(published, Ok(true));
     assert_eq!(lock(&session.view).history.turns.len(), 1);
     drop(session);
+    gateway.shutdown().await.unwrap();
+}
+
+/// One enrolled Teams member as the tests drive it: the verified account this profile
+/// admits, and the assignment that can be withdrawn again.
+#[cfg(test)]
+pub(super) struct MemberFixture {
+    pub(super) identity: auth::mercury::VerifiedIdentity,
+    pub(super) assignment: reliquary_governance::Assignment,
+}
+
+/// A Teams-enabled profile with one Access role per member on the general scope,
+/// which is the scope a session outside a project and roster uses.
+#[cfg(test)]
+fn enroll_members(shared: &Shared, names: &[&str]) -> Vec<MemberFixture> {
+    use reliquary_governance::{
+        Assignment, MemberId, MembershipSource, Permission, PolicyChange, PolicyMutation,
+        RequestId, RoleDefinition, RoleId, ScopeDefinition, ScopeKind, VerifiedIdentity,
+    };
+    const ISSUER: &str = "https://accounts.google.com";
+    let owner = VerifiedIdentity::from_verified_claims(ISSUER, "owner-fixture");
+    let catalog = shared.auth.teams.initialize(ISSUER, owner).unwrap();
+    let recovery = catalog.trusted_recovery_actor().unwrap();
+    let scope = teams::general_scope(catalog.profile());
+    let mut changes = vec![PolicyChange::SetScope {
+        scope,
+        definition: ScopeDefinition { name: "General".into(), kind: ScopeKind::General, rels: Default::default() },
+    }];
+    let mut enrolled = Vec::new();
+    for name in names {
+        let identity = auth::mercury::VerifiedIdentity { issuer: ISSUER.into(), subject: format!("{name}-fixture") };
+        let assignment = Assignment { member: MemberId::new(), role: RoleId::new(), scope };
+        changes.push(PolicyChange::AddMember {
+            member: assignment.member,
+            source: MembershipSource::Teams,
+            identity: identity.policy_binding(),
+        });
+        changes.push(PolicyChange::CreateRole {
+            role: assignment.role,
+            definition: RoleDefinition {
+                name: format!("{name} participant"),
+                tier: 0,
+                permissions: [Permission::Access].into(),
+                scopes: [scope].into(),
+            },
+        });
+        changes.push(PolicyChange::AssignRole(assignment));
+        enrolled.push(MemberFixture { identity, assignment });
+    }
+    changes.push(PolicyChange::SetTeamsEnabled(true));
+    catalog
+        .apply(&recovery, &PolicyMutation {
+            request_id: RequestId::new(),
+            expected_revision: catalog.revision().unwrap(),
+            changes,
+        })
+        .unwrap();
+    enrolled
+}
+
+#[cfg(test)]
+fn withdraw_assignment(shared: &Shared, assignment: reliquary_governance::Assignment) {
+    use reliquary_governance::{PolicyChange, PolicyMutation, RequestId};
+    let catalog = shared.auth.teams.catalog().unwrap();
+    let recovery = catalog.trusted_recovery_actor().unwrap();
+    catalog
+        .apply(&recovery, &PolicyMutation {
+            request_id: RequestId::new(),
+            expected_revision: catalog.revision().unwrap(),
+            changes: vec![PolicyChange::RevokeAssignment(assignment)],
+        })
+        .unwrap();
+}
+
+/// A local native operator socket for this conversation.
+#[cfg(test)]
+fn operator_peer(live: &Arc<LiveSession>, sid: &str) -> Peer {
+    let peer = Peer {
+        id: new_id(),
+        events: Arc::default(),
+        stop: CancellationToken::new(),
+        canonical: true,
+        local_native: true,
+        provider_admin: true,
+        verified_identity: None,
+        member: None,
+        principal: None,
+        allow_unattached: false,
+    };
+    peer.subscribe(live, sid);
+    peer
+}
+
+/// A socket the Teams ticket admitted for one member of this profile.
+#[cfg(test)]
+fn member_peer(shared: &Shared, identity: &auth::mercury::VerifiedIdentity, live: &Arc<LiveSession>, sid: &str) -> Peer {
+    let member = shared.auth.teams.admit(&identity.policy_binding()).expect("the member is enrolled");
+    let peer = Peer {
+        id: new_id(),
+        events: Arc::default(),
+        stop: CancellationToken::new(),
+        canonical: true,
+        local_native: false,
+        provider_admin: false,
+        verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity.clone())),
+        member: Some(member),
+        principal: None,
+        allow_unattached: false,
+    };
+    peer.subscribe(live, sid);
+    peer
+}
+
+fn teams_config(home: &tempfile::TempDir) -> GatewayConfig {
+    let mut config = GatewayConfig::new(home.path(), Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: "fixture".into(),
+        ..Default::default()
+    });
+    config.teams_plugin = Some(stock_plugins::TEST_TEAMS);
+    config
+}
+
+/// A Teams-enabled gateway with one empty session and one enrolled member.
+async fn teams_gateway(
+    home: &tempfile::TempDir,
+) -> (RunningGateway, Arc<LiveSession>, MemberFixture) {
+    let gateway = Gateway::start(teams_config(home)).await.unwrap();
+    let chat = gateway.shared.library.create_session(None, None).unwrap();
+    let live = gateway.shared.session(&chat.id).await.unwrap();
+    let member = enroll_members(&gateway.shared, &["ada"]).pop().unwrap();
+    (gateway, live, member)
+}
+
+#[tokio::test]
+async fn restart_parks_legacy_background_work_without_a_member_grant() {
+    let home = tempfile::tempdir().unwrap();
+    let (gateway, live, member) = teams_gateway(&home).await;
+    let sid = lock(&live.summary).id.clone();
+    let peer = member_peer(&gateway.shared, &member.identity, &live, &sid);
+    let input = format!("teams:{}:old", peer.member.unwrap().member());
+    let receipt = json!({
+        "id":"old", "input_id":input, "text":"old work", "attachments":[],
+        "model":"fixture", "options":GenerationOptions::default(), "sequence":1, "generation":0,
+        "status":"queued", "outcome":null, "result":null, "turn_index":null, "admitted_ns":1,
+        "actor":{"kind":"producer","class":"delegated"}, "unattended":false, "model_route_pinned":false
+    });
+    live.writer.commit(None, &json!({"version":1, "generation":0, "receipts":[receipt]})).unwrap();
+    withdraw_assignment(&gateway.shared, member.assignment);
+    drop(live);
+    gateway.shutdown().await.unwrap();
+
+    let gateway = Gateway::start(teams_config(&home)).await.unwrap();
+    let live = gateway.shared.session(&sid).await.unwrap();
+    let owner = operator_peer(&live, &sid);
+    let params = json!({"session_id":sid,"admission_id":"old"});
+    assert!(gateway.shared.resume_queue(&params, &owner).await.is_err());
+    assert!(gateway.shared.resume_parked(&params, &owner).await.is_err());
+    let durable = live.writer.authority().unwrap();
+    assert_eq!(durable["receipts"][0]["status"], "parked");
+    assert_eq!(durable["receipts"][0]["generation"], 0);
+    assert!(!lock(&live.view).running);
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn two_members_background_results_keep_their_own_execution() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+    let mut config = GatewayConfig::new(home.path(), Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: "fixture".into(),
+        ..Default::default()
+    });
+    config.teams_plugin = Some(stock_plugins::TEST_TEAMS);
+    let gateway = Gateway::start(config).await.unwrap();
+    let shared = &gateway.shared;
+    let chat = shared.library.create_session(None, None).unwrap();
+    let live = shared.session(&chat.id).await.unwrap();
+    let enrolled = enroll_members(shared, &["ada", "grace"]);
+    let ada = member_peer(shared, &enrolled[0].identity, &live, &chat.id);
+    let grace = member_peer(shared, &enrolled[1].identity, &live, &chat.id);
+    // A turn is already running, so both submissions queue and one claim sees both.
+    lock(&live.view).running = true;
+    let first = shared
+        .submit_background_rpc(&json!({"session_id":chat.id,"text":"first work","submission_id":"first"}), &ada)
+        .await
+        .unwrap();
+    let second = shared
+        .submit_background_rpc(&json!({"session_id":chat.id,"text":"second work","submission_id":"second"}), &grace)
+        .await
+        .unwrap();
+    lock(&live.view).running = false;
+    let claim = shared
+        .claim_pending_locked(&live, None, QueueClaimSource::Worker)
+        .unwrap()
+        .expect("the head claims");
+    assert_eq!(claim.members.len(), 1, "two members never share one turn");
+    assert_eq!(Some(claim.head.id.as_str()), first["admission_id"].as_str());
+    let follower = |id: &str| {
+        lock(&live.view)
+            .authority
+            .receipts
+            .iter()
+            .find(|row| row.id == id)
+            .cloned()
+            .expect("the submission is retained")
+    };
+    let queued = follower(second["admission_id"].as_str().unwrap());
+    assert_eq!(queued.status, "queued", "the other member waits for its own claim");
+    assert!(claim.head.member_turn.is_some() && queued.member_turn.is_some());
+    assert_eq!(claim.head.actor, Some(ada.effect_actor()));
+    let recorded = claim.head.submitter.clone().expect("the claim records the trusted submitter");
+    let other = queued.submitter.clone().expect("the queued receipt records its own submitter");
+    assert_ne!(recorded.member, other.member, "each receipt keeps the member that submitted it");
+    assert_eq!(
+        recorded.identity,
+        enrolled[0].identity,
+        "the submitter is the account the ticket proved, not the submission id"
+    );
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_member_who_lost_access_is_settled_instead_of_run() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+    let (gateway, live, member) = teams_gateway(&home).await;
+    let shared = &gateway.shared;
+    let sid = lock(&live.summary).id.clone();
+    let peer = member_peer(shared, &member.identity, &live, &sid);
+    lock(&live.view).running = true;
+    let submitted = shared
+        .submit_background_rpc(&json!({"session_id":sid,"text":"member work","submission_id":"first"}), &peer)
+        .await
+        .unwrap();
+    let admission = submitted["admission_id"].as_str().unwrap().to_owned();
+    withdraw_assignment(shared, member.assignment);
+    lock(&live.view).running = false;
+    assert!(
+        shared.claim_pending_locked(&live, None, QueueClaimSource::Worker).unwrap().is_none(),
+        "a revoked submitter is never started"
+    );
+    let denied = lock(&live.view)
+        .authority
+        .receipts
+        .iter()
+        .find(|row| row.id == admission)
+        .cloned()
+        .expect("the refused receipt is retained");
+    assert_eq!(denied.status, "terminal");
+    assert_eq!(denied.outcome.as_deref(), Some("denied"));
+    assert_eq!(denied.result, Some(json!({"status":"denied","reason":"submitter_changed"})));
+    // The queue advances to the next sender instead of waiting behind the refusal.
+    let owner = Peer {
+        id: new_id(),
+        events: Arc::default(),
+        stop: CancellationToken::new(),
+        canonical: true,
+        local_native: true,
+        provider_admin: true,
+        verified_identity: None,
+        member: None,
+        principal: None,
+        allow_unattached: false,
+    };
+    owner.subscribe(&live, &sid);
+    lock(&live.view).running = true;
+    let mine = shared
+        .submit(&json!({"session_id":sid,"text":"after the refusal","queued":true}), &owner)
+        .await
+        .unwrap();
+    lock(&live.view).running = false;
+    let claim = shared
+        .claim_pending_locked(&live, None, QueueClaimSource::Worker)
+        .unwrap()
+        .expect("the operator's turn claims");
+    assert_eq!(Some(claim.head.id.as_str()), mine["admission_id"].as_str());
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_members_delegated_result_never_joins_an_operators_prompt() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+    let (gateway, live, member) = teams_gateway(&home).await;
+    let shared = &gateway.shared;
+    let sid = lock(&live.summary).id.clone();
+    let member = member_peer(shared, &member.identity, &live, &sid);
+    let owner = operator_peer(&live, &sid);
+    // Both senders queue behind a running turn, so one claim sees both receipts.
+    lock(&live.view).running = true;
+    let prompt = shared
+        .submit(&json!({"session_id":sid,"text":"operator prompt","queued":true}), &owner)
+        .await
+        .unwrap();
+    let report = shared
+        .submit_background_rpc(&json!({"session_id":sid,"text":"member report","submission_id":"report"}), &member)
+        .await
+        .unwrap();
+    lock(&live.view).running = false;
+    let claim = shared
+        .claim_pending_locked(&live, None, QueueClaimSource::Worker)
+        .unwrap()
+        .expect("the operator's prompt claims");
+    assert_eq!(claim.members.len(), 1, "a member's result is not the operator's turn");
+    assert_eq!(Some(claim.head.id.as_str()), prompt["admission_id"].as_str());
+    assert_eq!(claim.head.text, "operator prompt", "the member's text stayed out of the operator's prompt");
+    let queued = lock(&live.view)
+        .authority
+        .receipts
+        .iter()
+        .find(|row| Some(row.id.as_str()) == report["admission_id"].as_str())
+        .cloned()
+        .expect("the member's submission is retained");
+    assert_eq!(queued.status, "queued", "the member's result waits for its own claim");
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_operators_prompt_never_joins_a_members_delegated_result() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+    let (gateway, live, member) = teams_gateway(&home).await;
+    let shared = &gateway.shared;
+    let sid = lock(&live.summary).id.clone();
+    let member = member_peer(shared, &member.identity, &live, &sid);
+    let owner = operator_peer(&live, &sid);
+    lock(&live.view).running = true;
+    let report = shared
+        .submit_background_rpc(&json!({"session_id":sid,"text":"member report","submission_id":"report"}), &member)
+        .await
+        .unwrap();
+    let prompt = shared
+        .submit(&json!({"session_id":sid,"text":"operator prompt","queued":true}), &owner)
+        .await
+        .unwrap();
+    lock(&live.view).running = false;
+    let claim = shared
+        .claim_pending_locked(&live, None, QueueClaimSource::Worker)
+        .unwrap()
+        .expect("the member's result claims");
+    assert_eq!(claim.members.len(), 1, "the prompt does not join the member's result");
+    assert_eq!(Some(claim.head.id.as_str()), report["admission_id"].as_str());
+    assert_eq!(claim.head.text, "member report");
+    let queued = lock(&live.view)
+        .authority
+        .receipts
+        .iter()
+        .find(|row| Some(row.id.as_str()) == prompt["admission_id"].as_str())
+        .cloned()
+        .expect("the prompt is retained");
+    assert_eq!(queued.status, "queued", "the operator's prompt waits for its own claim");
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_operators_own_coordinated_result_still_joins_its_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        kind: Default::default(),
+        commandcode_env_zdr: None,
+        cliproxyapi: None,
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: String::new(),
+    };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let shared = &gateway.shared;
+    let chat = shared.library.create_session(None, None).unwrap();
+    let live = shared.session(&chat.id).await.unwrap();
+    let owner = operator_peer(&live, &chat.id);
+    lock(&live.view).running = true;
+    let prompt = shared
+        .submit(&json!({"session_id":chat.id,"text":"operator prompt","queued":true}), &owner)
+        .await
+        .unwrap();
+    shared
+        .submit_background(live.clone(), "coordinated note".into(), "coordinated".into(), false, None, None)
+        .await
+        .unwrap();
+    lock(&live.view).running = false;
+    let claim = shared
+        .claim_pending_locked(&live, None, QueueClaimSource::Worker)
+        .unwrap()
+        .expect("the operator's turn claims");
+    assert_eq!(claim.members.len(), 2, "the operator's own result runs with its prompt");
+    assert_eq!(Some(claim.head.id.as_str()), prompt["admission_id"].as_str());
+    assert_eq!(
+        claim.head.text,
+        "[User message]\noperator prompt\n\n[Internal notification, not user input]\ncoordinated note"
+    );
+    drop(live);
     gateway.shutdown().await.unwrap();
 }

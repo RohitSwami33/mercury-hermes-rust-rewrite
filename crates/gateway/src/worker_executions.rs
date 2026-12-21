@@ -29,6 +29,10 @@ const RETIRE_ON_FINISH: &[&str] = &["session.lifecycle", "session.tail_role"];
 /// Upstream's receipt payload bound.
 const RECEIPT_PAYLOAD_MAX_BYTES: usize = 4 * 1024 * 1024;
 
+/// JSON-RPC's internal error. Unlike a contract refusal it does not prove the
+/// effect committed nothing, so its sequence stays fenced.
+const INTERNAL_ERROR: i64 = -32603;
+
 fn refusal(reason: &str, message: &str) -> RpcError {
     let code = match reason {
         "invalid_params" => -32602,
@@ -406,6 +410,11 @@ struct ReceiptRow {
     result: Value,
     #[serde(default)]
     retired: bool,
+    /// Set on an intent whose effect has not been published yet. The row
+    /// fences its sequence (a conflicting payload is refused) but is not a
+    /// replayable receipt: only the same payload may settle it.
+    #[serde(default)]
+    pending: bool,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -416,6 +425,98 @@ struct RegistryFile {
     executions: Vec<ExecutionRow>,
     #[serde(default)]
     receipts: Vec<ReceiptRow>,
+}
+
+/// What a receipt already stored at the requested sequence means for the
+/// request retrying it.
+enum ReceiptRetry {
+    /// No receipt yet: the sequence is fresh.
+    Fresh,
+    /// The effect's outcome was never published: only this payload may retry.
+    Pending,
+    /// The settled result, returned without running the effect again.
+    Settled(Value),
+}
+
+/// Decide how an already-stored receipt answers this request. The caller
+/// holds the registry lock; a pending row still needs the execution and
+/// process fences before its effect may replay.
+fn receipt_retry(existing: Option<&ReceiptRow>, digest: &str) -> Result<ReceiptRetry, RpcError> {
+    let Some(old) = existing else {
+        return Ok(ReceiptRetry::Fresh);
+    };
+    if !same_secret(&old.payload_digest, digest) {
+        return Err(refusal(
+            "admission_conflict",
+            "Sequence was already settled with another payload",
+        ));
+    }
+    if old.retired {
+        return Err(refusal(
+            "stale_generation",
+            "Receipt retired when the execution finished",
+        ));
+    }
+    // A settled receipt replays even after the execution finishes; only an
+    // unpublished intent needs the fences.
+    Ok(if old.pending {
+        ReceiptRetry::Pending
+    } else {
+        ReceiptRetry::Settled(old.result.clone())
+    })
+}
+
+/// Record a successful effect: settle its receipt, advance the execution and,
+/// for a finish, retire reads and terminate the children. The caller holds the
+/// registry lock.
+fn settle_receipt(
+    file: &mut RegistryFile,
+    execution_id: &str,
+    session_id: &str,
+    sequence: u64,
+    operation: &str,
+    result: &Value,
+) {
+    if let Some(receipt) = file.receipts.iter_mut().find(|receipt| {
+        receipt.execution_id == execution_id && receipt.sequence == sequence
+    }) {
+        receipt.result = result.clone();
+        receipt.pending = false;
+    }
+    let finishing = operation == "execution.finish";
+    if let Some(row) = file
+        .executions
+        .iter_mut()
+        .find(|row| row.execution_id == execution_id)
+    {
+        row.last_sequence = sequence;
+        row.status = if finishing { "terminal" } else { "running" }.to_owned();
+    }
+    if !finishing {
+        return;
+    }
+    retire_read_receipts(file, execution_id);
+    let prefix = format!("{execution_id}/child:");
+    let descendants: Vec<String> = file
+        .executions
+        .iter()
+        .filter(|row| {
+            row.execution_id.starts_with(&prefix)
+                && row.session_id == session_id
+                && row.status != "terminal"
+        })
+        .map(|row| row.execution_id.clone())
+        .collect();
+    for descendant in descendants {
+        if let Some(row) = file
+            .executions
+            .iter_mut()
+            .find(|row| row.execution_id == descendant)
+        {
+            row.status = "terminal".to_owned();
+        }
+        retire_read_receipts(file, &descendant);
+    }
 }
 
 impl ExecutionRow {
@@ -844,33 +945,45 @@ impl Registry {
             if owner_epoch != epoch {
                 return Err(refusal("stale_epoch", "Worker epoch is stale"));
             }
-            if let Some(old) = file.receipts.iter().find(|receipt| {
+            let existing = file.receipts.iter().find(|receipt| {
                 receipt.execution_id == execution_id && receipt.sequence == sequence
-            }) {
-                if !same_secret(&old.payload_digest, &digest) {
-                    return Err(refusal(
-                        "admission_conflict",
-                        "Sequence was already settled with another payload",
-                    ));
-                }
-                if old.retired {
-                    return Err(refusal(
-                        "stale_generation",
-                        "Receipt retired when the execution finished",
-                    ));
-                }
-                return Ok(old.result.clone());
-            }
+            });
+            let replaying = match receipt_retry(existing, &digest)? {
+                ReceiptRetry::Settled(result) => return Ok(result),
+                ReceiptRetry::Pending => true,
+                ReceiptRetry::Fresh => false,
+            };
+            // Every attempt that can run an effect rechecks, under the lock,
+            // that the execution is still open and its process still live. A
+            // worker can exit while the request waits for the lock, and a
+            // pending retry must never revive a finished execution.
             if !matches!(status.as_str(), "registered" | "running") {
                 return Err(refusal("stale_generation", "Worker execution is finished"));
             }
-            if last_sequence.checked_add(1) != Some(sequence) {
+            if !replaying && last_sequence.checked_add(1) != Some(sequence) {
                 return Err(invalid("Sequence is not the next in the receipt stream"));
             }
             // The process proved live in the handler may have died during
             // the await before this lock; a dead worker settles nothing.
             if pid > 0 && prove_live(pid, birth).is_err() {
                 return Err(refusal("worker_not_live", "Worker process is not live"));
+            }
+            if !replaying {
+                // Publish the intent before the effect. If the effect's own
+                // write lands and this registry's final save does not, the
+                // durable pending row still fences the sequence: a
+                // conflicting payload is refused instead of silently
+                // reusing it, and the same payload settles it on retry.
+                file.receipts.push(ReceiptRow {
+                    execution_id: execution_id.to_owned(),
+                    sequence,
+                    operation: operation.clone(),
+                    payload_digest: digest,
+                    result: Value::Null,
+                    retired: false,
+                    pending: true,
+                });
+                self.save(file)?;
             }
             let context = EffectContext {
                 executions: file
@@ -891,48 +1004,25 @@ impl Registry {
                     })
                     .collect(),
             };
-            let result = effect(&context, &operation, &payload)?;
-            file.receipts.push(ReceiptRow {
-                execution_id: execution_id.to_owned(),
-                sequence,
-                operation: operation.clone(),
-                payload_digest: digest,
-                result: result.clone(),
-                retired: false,
-            });
-            let finishing = operation == "execution.finish";
-            if let Some(row) = file
-                .executions
-                .iter_mut()
-                .find(|row| row.execution_id == execution_id)
-            {
-                row.last_sequence = sequence;
-                row.status = if finishing { "terminal" } else { "running" }.to_owned();
-            }
-            if finishing {
-                retire_read_receipts(file, execution_id);
-                let prefix = format!("{execution_id}/child:");
-                let descendants: Vec<String> = file
-                    .executions
-                    .iter()
-                    .filter(|row| {
-                        row.execution_id.starts_with(&prefix)
-                            && row.session_id == session_id
-                            && row.status != "terminal"
-                    })
-                    .map(|row| row.execution_id.clone())
-                    .collect();
-                for descendant in descendants {
-                    if let Some(row) = file
-                        .executions
-                        .iter_mut()
-                        .find(|row| row.execution_id == descendant)
-                    {
-                        row.status = "terminal".to_owned();
+            let result = match effect(&context, &operation, &payload) {
+                Ok(result) => result,
+                Err(error) => {
+                    // A contract refusal on a first attempt committed nothing,
+                    // so drop its intent. An internal error may have landed
+                    // part of the effect, and a replayed intent is kept either
+                    // way: only the same payload may retry that sequence.
+                    if !replaying && error.code != INTERNAL_ERROR {
+                        file.receipts.retain(|receipt| {
+                            !(receipt.execution_id == execution_id
+                                && receipt.sequence == sequence
+                                && receipt.pending)
+                        });
+                        let _ = self.save(file);
                     }
-                    retire_read_receipts(file, &descendant);
+                    return Err(error);
                 }
-            }
+            };
+            settle_receipt(file, execution_id, session_id, sequence, &operation, &result);
             Ok(result)
         })
     }
@@ -992,6 +1082,247 @@ async fn worker_blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(RpcError::internal)?
+}
+
+use crate::stock_plugins::{WorkerAction, WorkerJob, WorkerPlugin, WorkerReport};
+
+impl Shared {
+    pub(super) fn worker_methods(&self, peer: &Peer) -> &'static [&'static str] {
+        if !peer.local_native
+            || peer.member.is_some()
+            || peer.scoped()
+            || peer.peer_route().is_some()
+        {
+            return &[];
+        }
+        self.worker_plugin
+            .filter(|plugin| (plugin.enabled)(self.library.root()))
+            .map_or(&[], |plugin| plugin.methods)
+    }
+
+    pub(super) async fn worker_plugin_method(
+        self: &Arc<Self>,
+        plugin: WorkerPlugin,
+        method: &str,
+        params: &Value,
+        peer: &Peer,
+    ) -> RpcResult {
+        if !self.worker_methods(peer).contains(&method) {
+            return Err(RpcError::new(
+                -32601,
+                "method_not_found",
+                "Worker method unavailable",
+            ));
+        }
+        let _admission = self.admit_operation()?;
+        self.reconcile_workers(plugin, method, params).await?;
+        let root = self.library.root().to_owned();
+        let profile = self.profile_name.clone();
+        let method = method.to_owned();
+        let params = params.clone();
+        let action = worker_blocking(move || {
+            (plugin.command)(&root, &profile, &method, params)
+                .map_err(|err| RpcError::invalid(err.to_string()))
+        })
+        .await?;
+        let job = match action {
+            WorkerAction::Reply(value) => return Ok(value),
+            WorkerAction::Dispatch(job) => job,
+        };
+        let report = if let Some(session) = &job.session {
+            self.existing_worker_report(&job, session, peer).await?
+        } else {
+            self.admit_worker_job(plugin, &job).await?
+        };
+        let root = self.library.root().to_owned();
+        worker_blocking(move || {
+            (plugin.record)(&root, &job.key, report).map_err(RpcError::internal)
+        })
+        .await
+    }
+
+    async fn reconcile_workers(
+        self: &Arc<Self>,
+        plugin: WorkerPlugin,
+        method: &str,
+        params: &Value,
+    ) -> Result<(), RpcError> {
+        let root = self.library.root().to_owned();
+        let profile = self.profile_name.clone();
+        let method = method.to_owned();
+        let params = params.clone();
+        let pending = worker_blocking(move || {
+            (plugin.pending)(&root, &profile, &method, &params)
+                .map_err(|err| RpcError::invalid(err.to_string()))
+        })
+        .await?;
+        for (key, session_id) in pending {
+            let report = match self.session(&session_id).await {
+                Ok(session) => self
+                    .submission_receipt(&session, &key)
+                    .map_or(WorkerReport::Uncertain, WorkerReport::Receipt),
+                Err(_) => WorkerReport::Uncertain,
+            };
+            let root = self.library.root().to_owned();
+            worker_blocking(move || {
+                (plugin.record)(&root, &key, report).map_err(RpcError::internal)
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn existing_worker_report(
+        self: &Arc<Self>,
+        job: &WorkerJob,
+        id: &str,
+        peer: &Peer,
+    ) -> Result<WorkerReport, RpcError> {
+        let Ok(session) = self.session(id).await else {
+            return Ok(WorkerReport::Uncertain);
+        };
+        let Some(receipt) = self.submission_receipt(&session, &job.key) else {
+            return Ok(WorkerReport::Uncertain);
+        };
+        if job.cancel && receipt["status"] != "terminal" {
+            // Use the recorded admission only. The plugin cannot supply a caller's target.
+            let owner = Peer {
+                allow_unattached: true,
+                ..peer.clone()
+            };
+            let params = json!({"session_id":id, "admission_id":receipt["admission_id"]});
+            self.interrupt(&params, &owner, true).await?;
+            return Ok(self
+                .submission_receipt(&session, &job.key)
+                .map_or(WorkerReport::Uncertain, WorkerReport::Receipt));
+        }
+        Ok(WorkerReport::Receipt(receipt))
+    }
+
+    async fn admit_worker_job(
+        self: &Arc<Self>,
+        plugin: WorkerPlugin,
+        job: &WorkerJob,
+    ) -> Result<WorkerReport, RpcError> {
+        if job.cancel || job.prompt.trim().is_empty() || job.prompt.len() > MAX_PROMPT_BYTES {
+            return Err(RpcError::invalid("Invalid worker prompt"));
+        }
+        let _creation = self.creates.lock().await;
+        // A diagnostic containing an HTTP code does not identify a credential error.
+        if mercury_engine::settings::ProfileSettings::load(self.library.root()).is_err() {
+            return Ok(WorkerReport::Retryable);
+        }
+        let Ok((settings, route)) = self.worker_settings(job) else {
+            return Ok(WorkerReport::ModelUnavailable);
+        };
+        let summary = {
+            let _guard = lock(&self.admissions);
+            self.require_admission()?;
+            self.library
+                .create_background_session(&job.title, &job.key, |summary| {
+                    if !summary.directory.join("gateway.json").try_exists()? {
+                        return settings.save(&summary.directory);
+                    }
+                    // A concurrent or interrupted claim can already own these settings.
+                    let saved = Settings::read(&summary.directory)?;
+                    ensure!(
+                        saved.source == "worker"
+                            && saved.model == settings.model
+                            && saved.model_endpoint == settings.model_endpoint
+                            && saved.generation_options.provider_group
+                                == settings.generation_options.provider_group,
+                        "Worker route changed during admission"
+                    );
+                    Ok(())
+                })
+                .map_err(RpcError::internal)?
+        };
+        let session = self.session(&summary.id).await?;
+        let root = self.library.root().to_owned();
+        let key = job.key.clone();
+        let sid = summary.id;
+        // The plugin checks the claim again inside its write transaction. A crash
+        // following this write is recovered by receipt lookup, never by submitting twice.
+        let bound =
+            worker_blocking(move || (plugin.bind)(&root, &key, &sid).map_err(RpcError::internal))
+                .await?;
+        if !bound {
+            return Err(RpcError::new(
+                4001,
+                "stale_claim",
+                "Refresh the worker claim",
+            ));
+        }
+        drop(_creation);
+        let result = self
+            .submit_background(
+                session.clone(),
+                job.prompt.clone(),
+                job.key.clone(),
+                true,
+                route.as_ref(),
+                None,
+            )
+            .await;
+        if let Some(receipt) = self.submission_receipt(&session, &job.key) {
+            return Ok(WorkerReport::Receipt(receipt));
+        }
+        if let Err(error) = result
+            && matches!(
+                error.data["reason"].as_str(),
+                Some("provider_changed" | "provider_configuration")
+            )
+        {
+            return Ok(WorkerReport::RejectedRoute);
+        }
+        Ok(WorkerReport::Uncertain)
+    }
+
+    fn worker_settings(
+        &self,
+        job: &WorkerJob,
+    ) -> Result<(Settings, Option<provider_catalog::Selection>), RpcError> {
+        let provider = job.provider.as_deref().unwrap_or_default();
+        let mut route = if provider.starts_with("endpoint:") {
+            // A saved custom endpoint can serve turns without a model catalog.
+            let target = mercury_engine::inference::InferenceTarget::parse(provider)
+                .map_err(RpcError::internal)?;
+            let selected = target
+                .resolve(self.library.root(), None, job.model.as_deref())
+                .map_err(RpcError::internal)?;
+            let endpoint =
+                provider_catalog::ModelEndpoint::new(selected.endpoint_id, &selected.config)
+                    .map_err(RpcError::internal)?;
+            provider_catalog::Selection {
+                endpoint: Some(endpoint),
+                group: selected.group,
+                config: selected.config,
+            }
+        } else {
+            self.select_model_provider(provider, true)?
+        };
+        if let Some(model) = &job.model {
+            route.config.model.clone_from(model);
+        }
+        route
+            .config
+            .validate_model_route(route.group.as_deref())
+            .map_err(RpcError::internal)?;
+        let mut settings = Settings {
+            source: "worker".into(),
+            ..Default::default()
+        };
+        if job.provider.is_none() && job.model.is_none() {
+            return Ok((settings, None));
+        }
+        settings.model = Some(route.config.model.clone());
+        settings.model_endpoint = Some(route.admission_endpoint().map_err(RpcError::internal)?);
+        settings
+            .generation_options
+            .provider_group
+            .clone_from(&route.group);
+        Ok((settings, Some(route)))
+    }
 }
 
 impl Shared {

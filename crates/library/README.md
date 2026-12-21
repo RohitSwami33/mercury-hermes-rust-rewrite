@@ -53,7 +53,11 @@ The report is read-only. It counts regular `web-` files strictly older than seve
 
 Webhook subscriptions live per profile in `webhooks.json` (`Library::webhooks`, `create_webhook`, `rotate_webhook_secret`, `set_webhook_enabled`, `delete_webhook`). Each route pins a `SignatureScheme` (`generic` timestamped V2 / Standard Webhooks by default, or `github`, `gitlab`, `linear`), optional declarative `filters`, and optional entity `coalesce` settings. Obsolete body-only generic V1 signatures are rejected.
 
-Every named profile records a random id in `mercury-profile-identity.json`, minted the first time anything opens a profile that predates the record. Loading `SOUL.md` for editing and saving it or a plugin's settings run under the profile mutation lock, the same lock creation, rename, deletion and import take. A save refuses a home that no longer exists or records another id and asks the user to reopen the profile. Creation and import record a fresh id. Opening a retired home is refused.
+Every named profile records a random id in `mercury-profile-identity.json`. Opening an older profile creates its first id. Creating or importing a profile always assigns a fresh id.
+
+Keep the opened `Library` when queuing a settings edit, plugin operation or catalog refresh. A path alone cannot identify the owner of a reused name. The engine's [profile write guard](../engine/src/profile_home.rs) checks the original id under the same registry lock used for creation, rename, deletion and import. The lock covers the local edit, including directory creation. Editing `SOUL.md` and saving plugin configuration use the same registry lock. If the profile is gone, has a different id or is being deleted, reopen the intended profile before retrying.
+
+Catalog requests and dependency downloads run outside the registry lock. The installer stages downloads outside the profile and checks the handle again before publishing. A late refresh cannot write a catalog or a success or failure status into a retired home or its replacement. Browser sign-in and background token refresh also recheck the profile before saving. Plugin startup checks the same identity before opening an installation lock or writing host files.
 
 Named profile exports and imports omit the stock dashboard migration record and its backup directory at the profile root. Those files describe the source machine and can contain its launch environment. Files with the same names inside a project remain portable.
 
@@ -77,6 +81,12 @@ provenance and never automatically grants execution access. A selected native
 conversation supplies its own workspace, so desktop and gateway share history
 without depending on process cwd. The catalog lock is never kept for a model
 turn. The engine separately rejects two owners opening the same conversation.
+
+`Library::project_for_cwd` checks attached folders first, including secondary
+folders. Outside those folders it follows a linked checkout only when the
+nearest Git marker, the main repository's `.git/worktrees` entry and both
+backlinks agree. A nested repository stops the search. The lookup does not
+register a new folder or change the project's primary folder.
 
 The gateway checks every project chat under the catalog lock before deleting
 a project. Move chats that still use its workspace or memory first. Restore
@@ -128,13 +138,29 @@ The gateway uses `Library::branch_session_keyed(source_id, title, count, request
 
 `Library::move_session(id, project)` moves a stored conversation into another project, or out of every project with `None`. Only the catalog's project reference changes: the conversation directory, transcript, attachments, title, creation and activity times and branch lineage stay as they were, so a moved chat keeps its own files and its place in the sidebar. `workspace_for_session(id)` answers the destination project's folder afterwards, so a closed chat runs in that workspace and reads its project instruction files when it is opened again. A bot chat belongs to its roster and is refused, as is a destination the catalog does not have.
 
+For a workspace repair, the gateway holds the chat writer and calls `Library::move_session_workspace_at` with the canonical destination and the observed catalog revision. The library checks both under the catalog lock before saving settings. A settings error discards the proposed project change, including any new project. If the catalog write fails, the caller's undo operation restores the previous settings before releasing the lock. Neither callback may call back into the catalog.
+
 ## Roster transcripts
+
+New bots get a profile ID before they appear in the roster. When opening a session for an older bot, `Library::bot_session_profile` checks its roster entry, directory and any recorded ownership before adding a missing ID. A legacy roster with no owner and no marker can start plugins. Removing that bot still retains the directory. Only a marker that matches the recorded owner permits deletion.
+
+For a bot inside a named profile, plugin, roster and settings writes lock the outer registry before the bot registry. A parent rename waits for local writes to finish. Opening a missing bot cannot recreate its parent. Restoring a parent archive replaces existing nested profile IDs before publication, so a writer from before the restore must reopen the bot.
+
+Once the roster records a pending bot deletion, Mercury refuses new opens and writes for that bot even if its directory is still present. Retry deletion from the Bots page to finish cleanup.
 
 Creating a named profile reports an occupied name when another profile owns the destination. A storage failure such as denied write access includes the operating system error.
 
 The catalog keeps canonical Bot Chat and Group Chat transcripts under their existing session IDs. `registered_bots` returns stable registrations. Renaming a bot's display name leaves its registration unchanged. `roster_audience(session_id)` reads the original bot registration and profile name or durable group ID from the session record. Existing active roster chats derive the binding from the current registry and persist it on their next open.
 
 A deleted bot or group leaves its transcript archived for the owner. The record keeps the original roster audience for source maintenance. Detached backups imported into another profile keep their history and receive a new local session ID. Their former scope stays outside the receiving profile's member policy until the host can establish ownership.
+
+## Retry a native backup
+
+Call `Library::review_native_backup` with the archive path, show the summary and pass that request to `Library::restore_native_backup` after confirmation. The [restore code](src/native_backup/restore.rs) binds the operation to the inspected bytes and the resolved destination. It checks the profile again as it publishes the chats. Two profiles can review the same archive independently.
+
+If the worker stops, reopen the destination and review the same file again. The catalog lock serializes restores across windows and processes. A reservation records the new chat directories before staging starts. A retry removes unfinished copies and starts that operation again. Publication saves the chat list and its receipt together. If the reply or completion file is lost, the receipt supplies the original count and recovery directory, even after a different backup was imported.
+
+A retry reports the original operation. It does not bring back a chat you subsequently deleted. The separate `import_native_backup` API starts a fresh import, counts only the missing conversations and retains earlier recovery files. The [restart tests](src/native_backup/restore/tests.rs) exercise both sides of publication.
 
 ## Manual Hermes import
 
@@ -148,6 +174,17 @@ and `persistence/sqlite/conversation/_store/messages.py`. It validates real
 decodes `\0json:` content and JSON tool calls, and combines compression ancestry
 and its preferred continuation without merging explicitly marked branches,
 delegates or resets. It deduplicates copied display/message identities.
+
+The history picker shows each conversation once. Search matches the titles and
+IDs of its own compression segments. An imported chat keeps the source start
+time and latest activity when dated. The archive records the import time
+separately. A worker's later messages cannot move its parent up the list.
+
+Preview, search and import use the original `created_source` when available,
+even when a worker was relabelled as a chat. An explicit `_chat_adopted`
+marker lets the adopted segment continue a chat. Its new workers remain
+separate. Older databases keep using the recorded source and fork markers.
+A direct archive read of a worker can follow its own compressed history.
 
 The visible transcript excludes model-only rows, including older rows whose
 display metadata was encoded twice. Imported messages with a source timestamp
@@ -220,14 +257,59 @@ map from the old folder to an existing local folder to
 or remapped project folder is imported without a project. Close an existing chat before remapping its workspace.
 
 Referenced supported files inside the source profile's `attachments/` folder
-are hashed during review and copied into the native transcript. Missing files
-are reported with recovery guidance. Reviewed files that cannot be linked to an
-imported turn remain in `pending`.
+are hashed during review and copied into the native transcript. Files missing
+at review time produce a warning. If a reviewed file disappears, changes or
+becomes unreadable during copying, Mercury stops before publishing that chat.
+Restore the reviewed file and retry, or review a new preview. Unlinked files
+remain in `pending`.
 
-The persona (`SOUL.md`) and note files (`memories/`) are copied into the
-Mercury profile and listed in `copied`. A file Mercury already holds with
-different text is left alone and comes back in `pending`, with a reason asking
-the operator to merge the two. An empty Mercury file is filled in.
+### Resume an interrupted profile import
+
+Reopen the same Mercury profile and retry the unchanged snapshot **from the
+same source folder**. Mercury identifies a conversation by its source database
+path and session ID. Moving the snapshot can create a second copy.
+
+Mercury reserves a new chat before creating its directory. Publishing the
+chat clears the reservation in the same catalog transaction. A retry cleans
+up an unfinished copy, including its transcript rows. If another process has
+an unfinished file open, close it and retry. You can still use saved chats.
+
+The import commits one chat at a time. Projects and chats that already appeared
+in Mercury stay in place, including turns added after import. Retry completes
+the remaining work and reuses routines already staged. New routines stay paused
+until you review and activate them. Keep the original profile intact until you
+have verified the imported conversations, workspaces and attachments.
+
+### Review imported profile files and routines
+
+The import preview records the exact versions of the persona, notes and
+settings. Preview again if any of them changes. Mercury leaves the source
+profile intact.
+
+| Source | Forward import |
+| --- | --- |
+| `SOUL.md` | Copy the reviewed persona once. An existing local persona keeps precedence. |
+| `memories/MEMORY.md` and `memories/USER.md` | Copy each enabled store separately. The destination's [memory provider](../gateway/README.md#profile-memory-provider) controls which notes reach a chat. |
+| Reliquary | Records, shared project grants and approved identity stay with their original owners. Enroll and grant access separately. |
+| External or plugin memory | Provider records, credentials and configuration stay behind. Choose a supported provider and reconnect it in Memory settings. |
+| Other files, links and invalid text | Check `pending` for items requiring manual review. Databases, locks and old note backups never become live notes. |
+
+A source with `memory` in `agent.disabled_toolsets` or the provider set to
+`off` transfers no notes. A default destination switches to `off`. Check
+`pending` if the destination already chose another provider. The two built-in
+note switches work independently.
+
+Mercury lists identical files in `copied`. It can fill a whitespace placeholder
+on first import. A zero-byte file counts as explicitly cleared. A private receipt
+records that a file was accepted, without recording its contents. A later import
+leaves changed, cleared or removed files alone and reports them in `pending`.
+Merge by hand if you want to bring those notes back.
+
+A native backup keeps the persona and both Markdown files as manual recovery
+copies. Inspect `memory_recovery_files` and `memory_scope` in the recovery
+folder's `manifest.json`. Restore leaves the current provider, persona and
+notes untouched. Archives created before a deletion can still contain the old
+text. Protect those archives and remove them separately if necessary.
 
 A skill disabled in the source stays behind. Each enabled skill folder becomes
 a managed-skill review, listed in `reviews`. Nothing
@@ -281,7 +363,10 @@ so callers can show the operator what stayed behind.
 
 The preview checks platform sections in `config.yaml` and legacy
 `gateway.json`, plugin enablement lists, known package directories and
-`.env` variable names. It records explicit enablement, recognized chat
+`.env` variable names. The same package names work in lists and under
+`plugins/`, including `platforms/lark`, `weixin-platform` and `qqbot`.
+Feishu and Lark share one review row that lists each detected location.
+The preview records explicit enablement, recognized chat
 policies and the sizes of user lists. It identifies private fields such
 as `home_channel` and `account_id` by name. Confirm their values in the
 original profile. Correct malformed `gateway.json` and repeat the preview.
@@ -298,6 +383,42 @@ and [transport qualification requirements](../gateway/ADAPTER_CONTRACT.md#packag
   archive preserves the selected lineage for inspection.
 - The gateway supports `projects.delete`. Move chats that depend on the
   project's workspace or memory before deleting it. See the [gateway API](../gateway/README.md#supported-operations).
+
+## Install a profile distribution
+
+A distribution is a directory or repository whose root holds `distribution.yaml`. `Library::install_distribution` publishes a new profile from it, and `Library::update_distribution` refreshes that profile from the source the manifest records.
+
+```rust
+# use mercury_library::Library;
+let library = Library::open("/srv/profiles")?;
+let report = library.install_distribution("github.com/acme/research-bot", Some("research"))?;
+println!("wrote {:?}, kept {:?}", report.written, report.kept);
+# Ok::<(), anyhow::Error>(())
+```
+
+| Profile-relative path | Ownership | On install | On update |
+| --- | --- | --- | --- |
+| `SOUL.md`, `mcp.json` and every other authored file | Managed | Written | Replaced |
+| `config.yaml` | Overridden | Written | Kept once the profile has one; `force_config` takes the author's copy |
+| `cron/jobs.json` | Managed | Merged by job id, stored trimmed; a newly shipped job arrives paused | Same, and each job keeps the installer's enabled or paused state and run record |
+| `skills/<category>/<name>/` | Managed | Staged as a complete folder | Refresh pristine files, retire unchanged removed files and keep local additions and edits. Refuse a collision with another installed skill before writing. |
+| `memories/`, `sessions/`, `logs/`, `workspace/`, `home/`, `backups/`, `uploads/`, `cache/`, `local/`, `plugin-data/`, `state-snapshots/` | Preserved | Never read | Never touched |
+| `.env`, `auth.json`, `accounts-oauth.json`, `.mercury-storage-key` and its `.lock`, and `state.db` / `mercury.db` with their `-wal`, `-shm` and `-journal` sidecars, at any depth | Preserved | Never read | Never touched |
+| `mercury-profile-identity.json` | Preserved | Never written: the installer mints the profile's id | Never replaced, even when the manifest claims the file |
+
+A database lookalike such as `mercury.db.notes` is an ordinary file the distribution may own. A protected name is compared without regard to case, because a case-insensitive filesystem cannot tell `CONFIG.YAML` from `config.yaml`: the same shipped name is protected under any spelling, credential stores included, and a reserved file is written under the spelling the profile already holds rather than beside it. `distribution_owned` in the manifest narrows the authored roots. An install from a directory records its canonical path as the source, so an update does not depend on the working directory the install was run from. An empty or absent list inherits `SOUL.md`, `config.yaml`, `mcp.json`, `skills`, `cron`, `distribution.yaml` and `.env.template`; every other entry under `cron/` is scheduler state and stays local. A declared root takes the spelling the distribution ships, so a manifest written on a case-insensitive filesystem that says `CONFIG.YAML` for a shipped `config.yaml` is the operator's `config.yaml` everywhere, and two shipped names for one declared root are refused.
+
+A destination is written once: a manifest that names a folder and a file inside it (`cron` beside `cron/jobs.json`) plans the file once, so the merged store is never copied over. The payload is planned and validated before the first write, so a link in the distribution or at a managed path in the profile, a shipped path where the profile holds a file (or the reverse), or a cron store that cannot be merged refuses the whole install and publishes no profile. An install finishes in a staging folder beside the profiles and is published with one move, so a refused payload can be retried from the same source.
+
+A skill update compares each file with its last distributed SHA-256 digest in the installed manifest. If both copies changed, `profile update` keeps the local file and lists its path under `review` in JSON. Compare it with the source before reconciling the copies. Copy the author's version into place and update again to accept it. A missing baseline on an older profile is treated conservatively. Forcing configuration never forces skill edits.
+
+A distribution proposes one atomic batch of up to 32 managed edits. Larger batches are refused before publication. For a matching active, unprotected managed import with the same original guide, `managed_reviews` lists pending review IDs. Inspect the diff and approve or reject it in the existing skill review UI. The active managed revision remains unchanged until approval. Local-only references stay out of the proposal. Plugin catalog documents remain with their owner. No timeline plugin is required.
+
+Retry an interrupted update from the same source. Staging stays outside discovery. If the old folder was moved aside and publication did not finish, Mercury restores it before retrying. If the new folder already landed, it stays live. The previous backup is retained under `.recovered-skill-*` for inspection. Editing a restored reference leaves that backup unchanged. An unrelated occupied backup path stops the update.
+
+The report lists profile-relative paths and job and review IDs without file contents. It never reads `.env`, and the manifest's environment requirements reach the profile as `.env.EXAMPLE`, which an existing `.env` always shadows.
+
+The manifest keeps the authored `name`, `version`, `description`, `author`, `license` and `hermes_requires` fields plus the `source` it was installed from and `installed_at`. It travels with the profile folder, so a rename and an export/import keep it. `hermes_requires` is reported and not enforced: Mercury's release line is not the upstream Hermes one, so a comparison would refuse every distribution authored for upstream.
 
 ## Run the tests
 

@@ -74,8 +74,8 @@ fn saved_workspace(dir: &std::path::Path) -> Option<PathBuf> {
 fn matching_folder(folders: &[mercury_library::ProjectFolder], cwd: &std::path::Path) -> Option<usize> {
     // The most specific folder owns a nested workspace, independent of the primary folder.
     folders.iter().enumerate()
-        .filter(|(_, folder)| cwd.starts_with(&folder.path))
-        .max_by_key(|(_, folder)| folder.path.components().count())
+        .filter(|(_, folder)| mercury_library::path_within(&folder.path, cwd))
+        .max_by_key(|(_, folder)| mercury_library::path_depth(&folder.path))
         .map(|(index, _)| index)
 }
 
@@ -123,6 +123,7 @@ fn project_node(
         "icon": null,
         "isAuto": false,
         "isNoProject": false,
+        "folders": folders.iter().map(|folder| folder.path.clone()).collect::<Vec<_>>(),
         "sessionCount": sessions.len(),
         "lastActive": last_active,
         "totalTokens": 0,
@@ -275,6 +276,52 @@ fn discovered_rows(
 }
 
 impl Shared {
+    pub(super) async fn projects_list(&self, params: &Value, peer: &Peer) -> RpcResult {
+        let library = self.library.clone();
+        let (revision, mut projects, mut active) = blocking(move || {
+            Ok((library.catalog_revision(), library.projects()?, library.selected_project()?))
+        }).await?;
+        if let Some(actor) = peer.member {
+            projects.retain(|project| self.member_views_project(&actor, &project.id));
+            active = active.filter(|project| projects.iter().any(|shown| shown.id == project.id));
+        }
+        let mut result = json!({
+            "catalog_revision": revision,
+            "projects": projects.iter().map(project).collect::<Vec<_>>(),
+            "active_id": active.map(|p| p.id),
+        });
+        if let Some(id) = optional_string(params, "workspace_session_id")? {
+            result["workspace"] = self.chat_workspace_status(id, peer, &projects).await?;
+        }
+        Ok(result)
+    }
+
+    /// Resolve on the chat's host even if the workspace prevents resume.
+    /// Check the source scope before reading its saved directory.
+    async fn chat_workspace_status(&self, id: &str, peer: &Peer, projects: &[Project]) -> RpcResult {
+        if !peer.local_native && peer.member.is_none() {
+            return Err(crate::teams::denied());
+        }
+        let summary = self.library.session(id).map_err(|_| crate::teams::denied())?;
+        if let Some(actor) = &peer.member {
+            self.authorize_member_session(actor, &summary, &["view_session", "set_session_cwd"])?;
+        }
+        let root = projects.iter().find(|p| Some(&p.id) == summary.project_id.as_ref())
+            .map(Project::primary_path);
+        blocking(move || {
+            let settings = Settings::read_for_open(&summary.directory, &summary.id)?;
+            if summary.bot.is_some() || settings.source == "scheduled" {
+                return Ok(Value::Null);
+            }
+            let cwd = if settings.cwd_explicit { settings.cwd } else { root.clone().or(settings.cwd) };
+            let missing = cwd.as_ref().is_some_and(|path| !path.is_dir());
+            Ok(json!({
+                "session_id": summary.id, "project_id": summary.project_id,
+                "root": root, "cwd": cwd, "missing": missing,
+            }))
+        }).await
+    }
+
     pub(super) async fn projects_tree(&self, params: &Value, peer: &Peer) -> RpcResult {
         let preview_limit = params["preview_limit"]
             .as_u64()
@@ -469,6 +516,32 @@ impl Shared {
         Ok(json!({"repos": rows, "discovery_policy": policy, "accepted": true}))
     }
 
+    pub(super) async fn visible_project_for_folder(
+        &self, folder: PathBuf, peer: &Peer,
+    ) -> std::result::Result<Option<Project>, RpcError> {
+        let library = self.library.clone();
+        let found = blocking(move || library.project_for_cwd(&folder)).await?;
+        // A folder can change owners between the first policy check and lookup.
+        if let Some(actor) = peer.member
+            && !found.as_ref().is_some_and(|p| self.member_views_project(&actor, &p.id))
+        {
+            return Err(crate::teams::denied());
+        }
+        Ok(found)
+    }
+
+    /// A private client can select a specific checkout within its project.
+    /// Discovery never grants a member access to a new working directory.
+    pub(crate) async fn pins_project_folder(
+        &self, peer: &Peer, project: Option<&str>, cwd: Option<&Path>,
+    ) -> std::result::Result<bool, RpcError> {
+        let (true, None, Some(id), Some(cwd)) = (peer.local_native, peer.member, project, cwd) else {
+            return Ok(false);
+        };
+        let owner = self.visible_project_for_folder(cwd.to_owned(), peer).await?;
+        Ok(owner.is_some_and(|owner| owner.id == id))
+    }
+
     pub(super) async fn projects_folder_mutator(&self, method: &str, params: &Value) -> RpcResult {
         let id = required_string(params, "id")?.to_owned();
         let known = {
@@ -507,5 +580,48 @@ impl Shared {
             }
         })?;
         Ok(json!({"project": project(&updated)}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decomposed_cwd_matches_its_nfc_declared_folder() {
+        let folder = mercury_library::ProjectFolder {
+            path: "/Users/ana/Caf\u{e9}".into(),
+            label: None,
+            is_primary: true,
+            added_at: None,
+        };
+        let cwd = std::path::Path::new("/Users/ana/Cafe\u{301}/notes");
+        assert_eq!(matching_folder(&[folder], cwd), Some(0));
+    }
+
+    #[test]
+    fn a_project_node_lists_its_declared_folders() {
+        let project = Project {
+            id: "p".into(),
+            name: "P".into(),
+            path: "/w/a".into(),
+            archived: false,
+            folders: vec![
+                mercury_library::ProjectFolder {
+                    path: "/w/a".into(),
+                    label: None,
+                    is_primary: true,
+                    added_at: None,
+                },
+                mercury_library::ProjectFolder {
+                    path: "/w/b".into(),
+                    label: None,
+                    is_primary: false,
+                    added_at: None,
+                },
+            ],
+        };
+        let node = project_node(&project, &[], 0, &BTreeMap::new(), &|_| None);
+        assert_eq!(node["folders"], json!(["/w/a", "/w/b"]));
     }
 }

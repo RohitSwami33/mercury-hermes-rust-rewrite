@@ -11,6 +11,7 @@ pub(super) const METHODS: &[&str] = &[
     "bots.update",
     "bots.delete",
     "groups.list",
+    "groups.list_all",
     "groups.get",
     "groups.open",
     "groups.create",
@@ -18,6 +19,9 @@ pub(super) const METHODS: &[&str] = &[
     "groups.delete",
     "groups.capabilities",
 ];
+
+/// The most groups one `groups.list_all` page returns.
+const HOST_PAGE: usize = 200;
 
 fn missing() -> RpcError {
     RpcError::new(4004, "not_found", "The roster entry no longer exists")
@@ -60,12 +64,81 @@ impl Shared {
                 .is_ok()
     }
 
-    pub(super) async fn roster_method(
-        self: &Arc<Self>,
-        method: &str,
-        params: &Value,
-        peer: &Peer,
-    ) -> RpcResult {
+    /// What the group methods offer here, or the groups of the whole host.
+    fn group_directory(&self, method: &str, params: &Value, peer: &Peer) -> RpcResult {
+        if method == "groups.list_all" {
+            return self.host_groups(params, peer);
+        }
+        let methods: Vec<_> = METHODS.iter().filter(|m| peer.canonical && m.starts_with("groups.")).collect();
+        Ok(json!({
+            "protocol_version":0,"driver":false,"persistent_process":false,
+            "authority_gateway_id":self.profile_id,
+            "room_link":{"enabled":false,"profile":Value::Null,"catalog":Value::Null,
+                "endpoint":Value::Null,"reason":"Local groups only; peer room links are not implemented"},
+            "features":[],"methods":methods,
+            "max_log_limit":0,"seatable_profiles":Value::Null,
+        }))
+    }
+
+    /// Every group on the profiles this listener serves. Mounted profiles keep
+    /// separate credentials, so only the private owner of the host, who can
+    /// already attach to each of them, may read across them. A member, a
+    /// scoped grant or a remote sign-in is bound to one profile and uses
+    /// `groups.list`. A profile whose store cannot be read is named instead of
+    /// reported as empty, so a client keeps the groups it last saw there.
+    fn host_groups(&self, params: &Value, peer: &Peer) -> RpcResult {
+        if !peer.local_native || peer.member.is_some() || peer.scoped() {
+            return Err(teams::denied());
+        }
+        let offset = archived_tools::unsigned(params, "offset", 0)?;
+        let limit = archived_tools::unsigned(params, "limit", 50)?;
+        if !(1..=HOST_PAGE).contains(&limit) {
+            return Err(RpcError::invalid("limit must be between 1 and 200"));
+        }
+        let served = self.host.get().map_or_else(
+            || {
+                vec![host::Served {
+                    id: self.profile_id.clone(),
+                    name: self.profile_name.clone(),
+                    library: self.library.clone(),
+                }]
+            },
+            host::Directory::served,
+        );
+        let mut rows = Vec::new();
+        let mut unread = Vec::new();
+        let mut listed = std::collections::HashSet::new();
+        for profile in served {
+            let store = profile
+                .library
+                .groups()
+                .and_then(|groups| Ok((groups, profile.library.registered_bots()?)));
+            let Ok((groups, bots)) = store else {
+                eprintln!("Could not list the groups of profile {}", profile.name);
+                unread.push(profile.name);
+                continue;
+            };
+            for group in groups {
+                if listed.insert((profile.id.clone(), group.id.clone())) {
+                    let mut row = group_row(&group, &bots, None);
+                    row["profile"] = json!(profile.name);
+                    row["profile_id"] = json!(profile.id);
+                    rows.push((group.name.to_lowercase(), row));
+                }
+            }
+        }
+        rows.sort_by(|(left_name, left), (right_name, right)| {
+            let key = |row: &Value| (row["profile"].to_string(), row["id"].to_string());
+            left_name.cmp(right_name).then_with(|| key(left).cmp(&key(right)))
+        });
+        let total = rows.len();
+        let page: Vec<Value> =
+            rows.into_iter().skip(offset).take(limit).map(|(_, row)| row).collect();
+        let end = offset.saturating_add(page.len());
+        Ok(json!({"groups":page,"next_offset":(end < total).then_some(end),"unread_profiles":unread}))
+    }
+
+    fn check_roster_access(&self, peer: &Peer) -> Result<(), RpcError> {
         let owner = peer.local_native
             || peer
                 .verified_identity
@@ -77,9 +150,26 @@ impl Shared {
         if !peer.canonical {
             return Err(RpcError::unsupported("A native session is required"));
         }
+        Ok(())
+    }
+
+    pub(super) async fn roster_method(
+        self: &Arc<Self>,
+        method: &str,
+        params: &Value,
+        peer: &Peer,
+    ) -> RpcResult {
+        // Mobile probes before opening a chat. No group operations are available on this socket.
+        if method == "groups.capabilities" && peer.legacy_owner(crate::permissions::SocketAuth::DirectLocalToken) {
+            return self.group_directory(method, params, peer);
+        }
+        self.check_roster_access(peer)?;
         let operation = teams::actions::classify(method, params).map_err(|_| {
             RpcError::new(-32601, "unsupported_method", "Method is not implemented")
         })?;
+        if matches!(method, "groups.capabilities" | "groups.list_all") {
+            return self.group_directory(method, params, peer);
+        }
         let permissions = operation.actions;
         let profile = peer
             .member
@@ -192,18 +282,6 @@ impl Shared {
                 .find(|bot| bot.bot.name == updated.name)
                 .ok_or_else(|| unavailable(peer))?;
             return Ok(json!({"bot": bot_row(registered, bot_scope(&registered.id))}));
-        }
-
-        if method == "groups.capabilities" {
-            let methods: Vec<_> = METHODS.iter().filter(|m| m.starts_with("groups.")).collect();
-            return Ok(json!({
-                "protocol_version":0,"driver":false,"persistent_process":false,
-                "authority_gateway_id":self.profile_id,
-                "room_link":{"enabled":false,"profile":Value::Null,"catalog":Value::Null,
-                    "endpoint":Value::Null,"reason":"Local groups only; peer room links are not implemented"},
-                "features":[],"methods":methods,
-                "max_log_limit":0,"seatable_profiles":Value::Null,
-            }));
         }
 
         let bots = self.library.registered_bots().map_err(RpcError::internal)?;
@@ -646,6 +724,31 @@ mod tests {
         assert_eq!(groups["groups"].as_array().unwrap().len(), 1);
         assert_eq!(groups["groups"][0]["id"], visible.id);
         assert_eq!(groups["groups"][0]["members"].as_array().unwrap().len(), 2);
+        // The host inventory is the private owner's. A member, however much one profile
+        // grants, and an owner signed in from elsewhere stay with `groups.list`.
+        let remote_owner = Peer {
+            local_native: false,
+            ..owner.clone()
+        };
+        for bound in [&member, &remote_owner] {
+            let error = shared
+                .dispatch("groups.list_all", &json!({}), bound)
+                .await
+                .unwrap_err();
+            assert_eq!(error.data["reason"], "permission_denied");
+        }
+        // A gateway that serves one profile lists that profile, labelled.
+        let host = shared
+            .dispatch("groups.list_all", &json!({}), &owner)
+            .await
+            .unwrap();
+        let listed = host["groups"].as_array().unwrap();
+        assert_eq!(listed.len(), library.groups().unwrap().len());
+        assert!(listed.iter().all(|row| row["profile"] == shared.profile_name
+            && row["profile_id"] == shared.profile_id
+            && row["scope_id"].is_null()));
+        assert!(listed.iter().any(|row| row["id"] == hidden.id));
+        assert_eq!(host["unread_profiles"], json!([]));
         assert!(
             shared
                 .dispatch("groups.open", &json!({"group_id":hidden.id}), &member)

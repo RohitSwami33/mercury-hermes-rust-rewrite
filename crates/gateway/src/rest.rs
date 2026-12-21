@@ -22,12 +22,19 @@ pub(super) async fn profiles(access: Access, State(shared): State<Arc<Shared>>) 
     let skill_count = mercury_engine::skill_catalog::status(shared.library.root())
         .map_or(0, |skills| skills.installed.difference(&skills.disabled).count());
     let provider = shared.provider();
+    // A profile installed from a distribution names it; a damaged manifest is not a reason to fail
+    // the listing, so it reads as a profile built by hand.
+    let (distribution_name, distribution_version, distribution_source) =
+        match mercury_library::distribution::Manifest::read(shared.library.root()) {
+            Ok(Some(manifest)) => (json!(manifest.name), json!(manifest.version), json!(manifest.source)),
+            _ => (Value::Null, Value::Null, Value::Null),
+        };
     protected_read(&shared, access.member(), revision, json!({"profiles":[{
         "name":shared.profile_name,"path":shared.library.root(),"is_default":shared.profile_name=="default",
         "model":provider.model,"provider":provider_label(&provider),
         "has_env":!provider.api_key.is_empty(),"skill_count":skill_count,"gateway_running":true,
         "description":"","description_auto":false,"display_name":"","bot_title":"","ui_meta":{},
-        "distribution_name":null,"distribution_version":null,"distribution_source":null,"has_alias":false
+        "distribution_name":distribution_name,"distribution_version":distribution_version,"distribution_source":distribution_source,"has_alias":false
     }]}))
 }
 
@@ -221,26 +228,18 @@ fn candidates(
 /// unavailable: left out, it would make a page shorter than its total says and hide the chats after it.
 fn row(shared: &Shared, candidate: &Candidate) -> Value {
     let Candidate { summary, settings, source, cwd, live } = candidate;
-    let (history, running, unavailable) = match live.as_ref().and_then(std::sync::Weak::upgrade) {
+    let (history, running, unavailable, authority) = match live.as_ref().and_then(std::sync::Weak::upgrade) {
         Some(session) => {
             let view = lock(&session.view);
-            (view.history.clone(), view.running, false)
+            (view.history.clone(), view.running, false, Some(view.authority.clone()))
         }
-        None => match read_history(&summary.directory) {
-            Ok(history) => (history, false, false),
-            Err(_) => (History::default(), false, true),
+        None => match read_record(&summary.directory) {
+            Ok(record) => (record.history, false, false, record.authority),
+            Err(_) => (History::default(), false, true, None),
         },
     };
     let preview = history.turns.first().map(|t| shorten(&t.prompt, 160));
-    let last_reply = history
-        .turns
-        .iter()
-        .rev()
-        .flat_map(|turn| turn.entries.iter().rev())
-        .find_map(|entry| match entry {
-            Entry::Assistant { text, .. } if !text.is_empty() => Some(shorten(text, 160)),
-            _ => None,
-        });
+    let last_reply = visible_last_reply(&history, authority.as_ref());
     let tool_call_count = history
         .turns
         .iter()
@@ -250,14 +249,38 @@ fn row(shared: &Shared, candidate: &Candidate) -> Value {
             _ => 0,
         })
         .sum::<usize>();
-    json!({
+    let usage = mercury_engine::usage::summary(&summary.directory).unwrap_or_default();
+    let mut row = json!({
         "id":summary.id,"title":summary.title,"source":source,"profile":shared.profile_name,"unavailable":unavailable,
         "project_id":summary.project_id,"is_default_profile":shared.profile_name=="default",
         "started_at":epoch_time(&summary.created_at),"last_active":epoch_time(summary.recency()),
+        // Stock clients require the billing keys even without a session price.
+        "actual_cost_usd":null,"estimated_cost_usd":null,
+        "billing_provider":null,"billing_base_url":null,"billing_mode":null,
+        "cost_status":null,"cost_source":null,"pricing_version":null,
+        "api_call_count":usage.metered_requests,
+        "input_tokens":usage.total.input,"output_tokens":usage.total.output,
+        "cache_read_tokens":usage.total.cache_read,"cache_write_tokens":usage.total.cache_write,
         "ended_at":null,"message_count":message_count(&history),"tool_call_count":tool_call_count,
         "preview":preview,"last_reply_preview":last_reply,"model":settings.model.clone().unwrap_or_else(|| shared.provider().model),
-        "cwd":cwd,"is_active":running,"archived":summary.archived,"pinned":summary.pinned
-    })
+        "cwd":cwd,"is_active":running,"archived":summary.archived,"pinned":summary.pinned,
+        "profile_name":shared.profile_name,"parent_session_id":summary.parent_id,
+        "hidden":u8::from(summary.hidden),"unread":false,"rewind_count":0,
+        "compression_fallback_streak":0,"compression_ineffective_count":0
+    });
+    // The Mobile decoder distinguishes absent keys from JSON null.
+    for key in [
+        "chat_id", "chat_type", "compression_failure_cooldown_until",
+        "compression_failure_error", "compression_recovery_deadline", "display_name",
+        "end_reason", "expiry_finalized", "git_branch", "git_metadata_generation", "git_repo_root",
+        "handoff_error", "handoff_platform", "handoff_state", "last_activity_at",
+        "last_activity_description", "last_activity_provenance", "last_read_at", "model_config",
+        "origin_json", "reasoning_tokens", "session_key", "system_prompt", "system_prompt_hash",
+        "thread_id", "title_source", "tool_names", "transport_profile", "user_id",
+    ] {
+        row[key] = Value::Null;
+    }
+    row
 }
 
 fn rows<'a>(shared: &Shared, page: impl IntoIterator<Item = &'a Candidate>) -> Vec<Value> {
@@ -512,7 +535,7 @@ pub(super) async fn history(
     let limit = query.limit.unwrap_or(500).min(500);
     let offset = query.offset.unwrap_or(0);
     let scope = transcript_page::Scope {
-        profile: &shared.profile_name,
+        profile: &transcript_page::profile_key(&shared.library),
         session: &id,
         // Reads without a view flag have always included compacted rows.
         view: transcript_page::View::from_include_compacted(query.include_compacted.unwrap_or(true)),
@@ -522,6 +545,16 @@ pub(super) async fn history(
         message["session_id"] = json!(id);
         message["message_uid"] = message["message_id"].clone();
         message["active"] = json!(1);
+        // Stock clients require this nullable key. Mercury keeps replay-only
+        // context private and has no separate display-safe API sidecar.
+        message["api_content"] = Value::Null;
+        for key in ["codex_message_items", "codex_reasoning_items", "reasoning", "reasoning_content",
+            "reasoning_details", "tool_call_id", "tool_calls", "tool_name", "token_count", "finish_reason",
+            "platform_message_id", "display_kind", "display_metadata", "display_identity", "effect_disposition",
+            "absorbed_message_uids", "tool_call_uids", "tool_call_uid"] {
+            message.as_object_mut().expect("transcript row").entry(key).or_insert(Value::Null);
+        }
+        message["observed"] = json!(0);
         if message.get("timestamp").is_none() {
             message["timestamp"] = json!(epoch_time(&summary.created_at));
         }
@@ -596,10 +629,20 @@ mod listing_tests {
         let get = async |path: &str| reqwest::Client::new().get(format!("{}{path}", gateway.http_url()))
             .bearer_auth(gateway.token()).send().await.unwrap().json::<Value>().await.unwrap();
         let profile = get("/api/profiles").await;
+        assert_eq!(profile["profiles"][0]["distribution_name"], Value::Null, "a profile built by hand names no distribution");
         assert!(library.profiles().unwrap()[0].skill_count > 0);
         assert_eq!(profile["profiles"][0]["skill_count"],library.profiles().unwrap()[0].skill_count);
         let rows = get(&format!("/api/sessions/{}/messages",good.id)).await;
         assert_eq!(rows["messages"].as_array().unwrap().len(),4);
+        for row in rows["messages"].as_array().unwrap() {
+            for key in ["codex_message_items", "codex_reasoning_items", "reasoning_content", "tool_calls"] {
+                assert_eq!(row.get(key), Some(&Value::Null), "{key}");
+            }
+            assert_eq!(row.get("api_content"), Some(&Value::Null));
+        }
+        let single = get(&format!("/api/sessions/{}/messages/1",good.id)).await;
+        assert_eq!(single["message"].get("codex_message_items"), Some(&Value::Null));
+        assert_eq!(single["message"].get("api_content"), Some(&Value::Null));
         assert_eq!(rows["messages"].as_array().unwrap().iter().filter(|row|row["compacted"]==1).count(),2);
         let active = format!("/api/sessions/{}/messages?limit=1&order=latest&include_compacted=false", good.id);
         let newest = get(&active).await;
@@ -613,10 +656,33 @@ mod listing_tests {
         assert_eq!(db.execute("UPDATE conversations SET summary='{' WHERE id=?1",[key]).unwrap(),1);
         drop(db);
         let page = get("/api/sessions?limit=1").await;
+        for key in [
+            "actual_cost_usd", "estimated_cost_usd", "billing_provider", "billing_base_url",
+            "billing_mode", "cost_status", "cost_source", "pricing_version",
+        ] {
+            assert_eq!(page["sessions"][0].get(key), Some(&Value::Null));
+        }
         assert_eq!(page["total"],2);
         assert_eq!(page["sessions"][0]["id"],later.id);
         assert_eq!(page["sessions"][0]["unavailable"],true);
-        assert_eq!(get("/api/sessions?limit=1&offset=1").await["sessions"][0]["id"],good.id);
+        assert_eq!(page["sessions"][0]["api_call_count"], 0);
+        let sample = json!({"at_ms":1,"turn":0,"model":"fixture","route":"fixture",
+            "input":5,"output":3,"cache_read":0,"cache_write":0});
+        std::fs::write(good.directory.join("usage.jsonl"), format!("{sample}\n{sample}\n")).unwrap();
+        let older = get("/api/sessions?limit=1&offset=1").await;
+        let session = &older["sessions"][0];
+        assert_eq!(session["id"], good.id);
+        assert_eq!(session["api_call_count"], 2);
+        assert_eq!(session["input_tokens"], 10);
+        let sidebar = get("/api/profiles/sessions/sidebar").await;
+        let home_row = sidebar["recents"]["sessions"].as_array().unwrap().iter()
+            .find(|row| row["id"] == good.id).unwrap();
+        assert_eq!(home_row["api_call_count"], 2);
+        for key in ["billing_base_url", "chat_id", "system_prompt", "reasoning_tokens"] {
+            assert_eq!(home_row.get(key), Some(&Value::Null));
+        }
+        assert_eq!(home_row["hidden"], 0);
+        assert_eq!(home_row["compression_fallback_streak"], 0);
         gateway.shutdown().await.unwrap();
     }
 
@@ -714,6 +780,119 @@ mod listing_tests {
         let times: Vec<_> = rows["messages"].as_array().unwrap().iter().map(|row| row["timestamp"].as_f64().unwrap()).collect();
         assert_eq!(times, [1_600_000_000.0, 1_600_000_000.0, 1_700_000_000.0, 1_700_000_000.0], "{rows}");
         gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cursors_survive_restart_but_do_not_follow_a_copied_default_profile() {
+        fn copy_closed(source: &Path, copy: &Path) {
+            fs::create_dir(copy).unwrap();
+            for entry in fs::read_dir(source).unwrap() {
+                let entry = entry.unwrap();
+                let target = copy.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_closed(&entry.path(), &target);
+                } else {
+                    fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("first");
+        let copied = dir.path().join("second");
+        let library = Library::open(&original).unwrap();
+        let source = dir.path().join("upstream.db");
+        rusqlite::Connection::open(&source).unwrap().execute_batch(
+            "CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, started_at REAL);
+             INSERT INTO sessions VALUES ('long','cli',1600000000);
+             CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+             WITH RECURSIVE positions(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM positions WHERE n<600)
+             INSERT INTO messages SELECT n,'long',CASE n%2 WHEN 1 THEN 'user' ELSE 'assistant' END,
+                 'row '||n, 1600000000+n FROM positions;"
+        ).unwrap();
+        let upstream = mercury_library::UpstreamHistory::open(&source).unwrap();
+        let imported = library.import_upstream(&upstream, "long", None).unwrap();
+        assert_eq!(imported.imported_messages, 600);
+        let chat = imported.session;
+        drop(library);
+        copy_closed(&original, &copied);
+
+        let start = async |home: &Path| {
+            Gateway::start(GatewayConfig::new(
+                home,
+                Config {
+                    base_url: "http://127.0.0.1:1/v1".into(),
+                    model: "fixture".into(),
+                    api_key: String::new(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap()
+        };
+        let read = async |gateway: &RunningGateway, query: &str| {
+            let url = format!(
+                "{}/api/sessions/{}/messages?limit=127&order=latest{query}",
+                gateway.http_url(),
+                chat.id
+            );
+            let response = reqwest::Client::new()
+                .get(url)
+                .bearer_auth(gateway.token())
+                .send()
+                .await
+                .unwrap();
+            (response.status(), response.json::<Value>().await.unwrap())
+        };
+        let gateway = start(&original).await;
+        let (_, latest) = read(&gateway, "").await;
+        let cursor = latest["pagination"]["next_cursor"].as_str().unwrap();
+        let query = format!("&before_cursor={cursor}");
+        gateway.shutdown().await.unwrap();
+
+        let (mut history, _) = mercury_engine::read_conversation(&chat.directory).unwrap();
+        history.turns.push(turn("appended after the first page"));
+        mercury_engine::restore_conversation(
+            &chat.directory,
+            serde_json::to_value(&history).unwrap(),
+        )
+        .unwrap();
+        let owner = start(&original).await;
+        let (_, current) = read(&owner, "").await;
+        assert_eq!(
+            current["messages"][126]["content"],
+            "re: appended after the first page"
+        );
+        let (status, older) = read(&owner, &query).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut assembled = latest["messages"].as_array().unwrap().clone();
+        let mut page = older.clone();
+        loop {
+            let earlier = page["messages"].as_array().unwrap();
+            assert!(!earlier.is_empty() && earlier.len() <= 127);
+            assembled.splice(0..0, earlier.iter().cloned());
+            assert!(assembled.len() <= 600);
+            if page["pagination"]["has_more"] == false {
+                assert!(page["pagination"]["next_cursor"].is_null());
+                break;
+            }
+            let before = page["pagination"]["next_cursor"].as_str().unwrap();
+            page = read(&owner, &format!("&before_cursor={before}")).await.1;
+        }
+        assert_eq!(assembled.len(), 600);
+        for (index, message) in assembled.iter().enumerate() {
+            assert_eq!(message["content"], format!("row {}", index + 1));
+        }
+        owner.shutdown().await.unwrap();
+
+        let other = start(&copied).await;
+        let (status, local) = read(&other, "&offset=127").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(local["messages"], older["messages"]);
+        let (status, refused) = read(&other, &query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(refused.get("messages").is_none());
+        other.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -924,5 +1103,251 @@ mod listing_tests {
         assert_eq!(sidebar["messaging"]["total"], 3, "{sidebar}");
         assert_eq!(sidebar["recents"]["sessions"][0], sidebar["messaging"]["sessions"][0]);
         gateway.shutdown().await.unwrap();
+    }
+}
+
+pub(super) mod mobile {
+    //! Read-only stock client inventories. No management actions are forwarded.
+    use crate::*;
+    use auth::{Access, error, protected};
+
+    #[derive(Clone, Copy)]
+    enum Inventory {
+        Skills,
+        Jobs,
+        Servers,
+        Providers,
+        Plugins,
+    }
+
+    pub(crate) fn routes() -> Router<Arc<Shared>> {
+        [
+            ("/api/skills", Inventory::Skills),
+            ("/api/cron/jobs", Inventory::Jobs),
+            ("/api/mcp/servers", Inventory::Servers),
+            ("/api/providers", Inventory::Providers),
+            ("/api/plugins", Inventory::Plugins),
+        ]
+        .into_iter()
+        .fold(Router::new(), |router, (path, kind)| {
+            router.route(path, get(read).layer(axum::Extension(kind)))
+        })
+    }
+
+    #[derive(Deserialize)]
+    struct Scope {
+        profile: Option<String>,
+    }
+
+    async fn read(
+        access: Access,
+        State(shared): State<Arc<Shared>>,
+        Query(scope): Query<Scope>,
+        axum::Extension(kind): axum::Extension<Inventory>,
+    ) -> Response {
+        if !access.provider_admin()
+            || !rest::profile_matches(
+                &shared,
+                scope.profile.as_deref(),
+                matches!(kind, Inventory::Jobs),
+            )
+        {
+            return error(
+                StatusCode::FORBIDDEN,
+                "This inventory requires the current profile owner",
+            );
+        }
+        let unavailable = || {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Profile inventory unavailable",
+            )
+        };
+        if matches!(kind, Inventory::Plugins) {
+            return match shared.rpc_plugins_manage(&json!({"action":"list"})).await {
+                Ok(value) => protected(value),
+                Err(_) => unavailable(),
+            };
+        }
+        match tokio::task::spawn_blocking(move || inventory(&shared, kind)).await {
+            Ok(Ok(value)) => protected(value),
+            _ => unavailable(),
+        }
+    }
+
+    fn inventory(shared: &Shared, kind: Inventory) -> Result<Value> {
+        let root = shared.library.root();
+        match kind {
+            Inventory::Skills => {
+                let status = mercury_engine::skill_catalog::status(root)?;
+                let entries: HashMap<_, _> = mercury_engine::skill_catalog::entries()
+                    .iter()
+                    .map(|e| (e.id.as_str(), e))
+                    .collect();
+                Ok(Value::Array(
+                    status
+                        .installed
+                        .iter()
+                        .map(|id| {
+                            let entry = entries.get(id.as_str());
+                            let name = id.rsplit('/').next().unwrap_or(id);
+                            let provenance = if id.starts_with("plugin/") {
+                                "external"
+                            } else if mercury_engine::skill_catalog::is_builtin(id) {
+                                "bundled"
+                            } else if entry.is_some() {
+                                "hub"
+                            } else {
+                                "agent"
+                            };
+                            json!({"id":id,"name":name,"enabled":!status.disabled.contains(id),
+                        "provenance":provenance,"usage":0,
+                        "description":entry.map_or("",|e|e.description.as_str()),
+                        "category":entry.map_or("general",|e|e.category.as_str())})
+                        })
+                        .collect(),
+                ))
+            }
+            Inventory::Jobs => Ok(Value::Array(
+                shared
+                    .scheduler
+                    .jobs()?
+                    .iter()
+                    .map(|job| {
+                        let mut row = methods::cron_job_row(job);
+                        row["id"] = json!(job.id);
+                        row["profile"] = json!(shared.profile_name);
+                        row
+                    })
+                    .collect(),
+            )),
+            Inventory::Servers => {
+                let summary = mercury_engine::connector::summary(root)?;
+                let servers: Vec<_> = (!summary.url.is_empty())
+                    .then(|| {
+                        json!({
+                            "name":"mcp","transport":"http","url":summary.url,"command":null,
+                            "args":[],"env":{},"auth":summary.has_token.then_some("bearer"),
+                            "enabled":true,"tools":null,"source":"config","plugin":null
+                        })
+                    })
+                    .into_iter()
+                    .collect();
+                Ok(json!({"servers":servers}))
+            }
+            Inventory::Providers => {
+                let config = shared.provider();
+                let mut providers = vec![json!({"id":"current","name":provider_label(&config),
+                    "model":config.model,"is_current":true})];
+                for entry in provider_catalog::entries(root)? {
+                    if !entry.config.contains_credential(&entry.name) {
+                        providers.push(json!({"id":entry.id,"name":entry.name,"model":entry.config.model,"is_current":false}));
+                    }
+                }
+                Ok(json!({"providers":providers}))
+            }
+            Inventory::Plugins => unreachable!("plugin listing uses the async gateway handler"),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+
+        #[tokio::test]
+        async fn a_profile_installed_from_a_distribution_reports_it() {
+            let registry = tempfile::tempdir().unwrap();
+            let source = tempfile::tempdir().unwrap();
+            std::fs::write(source.path().join("distribution.yaml"), "name: research\nversion: 1.0.0\n").unwrap();
+            std::fs::write(source.path().join("SOUL.md"), "Research.\n").unwrap();
+            let library = mercury_library::Library::open(registry.path()).unwrap();
+            library.install_distribution(&source.path().to_string_lossy(), Some("desk")).unwrap();
+            let installed = library.distribution("desk").unwrap().unwrap();
+            let gateway = Gateway::start(GatewayConfig::new(
+                registry.path().join("profiles").join("desk"),
+                Config {
+                    base_url: "http://127.0.0.1:1/v1".into(),
+                    model: "fixture".into(),
+                    api_key: String::new(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+            let profile: Value = reqwest::Client::new()
+                .get(format!("{}/api/profiles", gateway.http_url()))
+                .bearer_auth(gateway.token())
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(profile["profiles"][0]["name"], json!("desk"));
+            assert_eq!(profile["profiles"][0]["distribution_name"], json!("desk"));
+            assert_eq!(profile["profiles"][0]["distribution_version"], json!("1.0.0"));
+            assert_eq!(profile["profiles"][0]["distribution_source"], json!(installed.source));
+        }
+
+        #[tokio::test]
+        async fn mobile_inventories_require_auth_and_stay_in_profile() {
+            let home = tempfile::tempdir().unwrap();
+            let gateway = Gateway::start(GatewayConfig::new(
+                home.path(),
+                Config {
+                    base_url: "http://127.0.0.1:1/v1".into(),
+                    model: "fixture".into(),
+                    api_key: "private-fixture-value".into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+            let client = reqwest::Client::new();
+            for (path, key) in [
+                ("skills", ""),
+                ("cron/jobs", ""),
+                ("mcp/servers", "servers"),
+                ("plugins", "plugins"),
+                ("providers", "providers"),
+            ] {
+                let url = format!("{}/api/{path}", gateway.http_url());
+                assert_eq!(
+                    client.get(&url).send().await.unwrap().status(),
+                    StatusCode::UNAUTHORIZED
+                );
+                assert_eq!(
+                    client
+                        .get(format!("{url}?profile=another"))
+                        .bearer_auth(gateway.token())
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::FORBIDDEN
+                );
+                let response = client
+                    .get(&url)
+                    .bearer_auth(gateway.token())
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                let data: Value = response.json().await.unwrap();
+                assert!(!data.to_string().contains("private-fixture-value"));
+                let rows = if key.is_empty() { &data } else { &data[key] };
+                assert!(rows.is_array(), "{path}");
+                if path == "skills" {
+                    assert!(rows[0]["enabled"].is_boolean());
+                    assert!(rows.as_array().unwrap().iter().all(|row| row["provenance"].is_string()));
+                    assert_eq!(rows[0]["usage"], 0);
+                }
+                if path == "providers" {
+                    assert_eq!(rows[0]["model"], "fixture");
+                }
+            }
+            gateway.shutdown().await.unwrap();
+        }
     }
 }

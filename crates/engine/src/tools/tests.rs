@@ -21,6 +21,8 @@ fn idle_context_allows_deletion_and_refuses_replaced_workspace() {
 use super::*;
 use tempfile::TempDir;
 
+mod edits;
+
 fn workspace() -> (TempDir, Context) {
     let directory = tempfile::tempdir().unwrap();
     let context = Context::new(directory.path()).unwrap();
@@ -52,6 +54,29 @@ fn set_workspace_root_moves_tool_invocation_to_the_new_root() {
     // A failed move leaves the live root untouched.
     assert!(context.set_workspace_root(next.path().join("missing")).is_err());
     assert_eq!(context.workspace_root(), next.path().canonicalize().unwrap().as_path());
+}
+
+#[test]
+fn adopting_a_directory_keeps_observations_and_approval_private() {
+    let (old, mut current) = workspace();
+    let (target, opened) = workspace();
+    std::fs::write(old.path().join("item"), "old").unwrap();
+    std::fs::write(target.path().join("item"), "new").unwrap();
+    let _ = read(&current, "item");
+    let _ = read(&opened, "item");
+    current.write_approved = true;
+    current.hinted.lock().unwrap().insert(old.path().to_owned());
+    let prior = current.clone();
+    current.adopt_workspace(&opened);
+    assert_eq!(current.root, opened.root);
+    assert_eq!(current.input_root, opened.input_root);
+    assert!(Arc::ptr_eq(&current.dir, &opened.dir));
+    assert!(!current.write_approved);
+    assert!(current.hinted.lock().unwrap().is_empty());
+    assert!(current.observations.lock().unwrap().is_empty());
+    assert!(!prior.observations.lock().unwrap().is_empty());
+    assert!(!opened.observations.lock().unwrap().is_empty());
+    assert!(read(&current, "item")["content"].as_str().unwrap().contains("new"));
 }
 
 #[test]
@@ -92,7 +117,7 @@ fn approved_file_writes_keep_a_restorable_checkpoint() {
 #[test]
 fn registry_has_mercury_names_and_closed_json_schemas() {
     let specs = tool_specs();
-    assert_eq!(specs.len(), 8);
+    assert_eq!(specs.len(), 9);
     for spec in &specs {
         assert_eq!(spec["type"], "function");
         assert_eq!(spec["function"]["parameters"]["type"], "object");
@@ -106,6 +131,7 @@ fn registry_has_mercury_names_and_closed_json_schemas() {
         "read_file",
         "search_files",
         "write_file",
+        "patch",
         "skills_list",
         "skill_view",
         "skill_manage",

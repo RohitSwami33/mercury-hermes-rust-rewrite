@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 mod environment;
 pub use environment::dotenv_values;
 #[cfg(windows)]
+#[path = "shell/findstr.windows.rs"]
 mod findstr;
 mod policy;
 #[cfg(windows)]

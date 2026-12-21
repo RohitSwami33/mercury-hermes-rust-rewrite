@@ -5,6 +5,7 @@
 //! [`Library::touch_session`] after a turn to refresh its title and activity time.
 mod bots;
 mod branches;
+pub mod distribution;
 mod catalog_snapshot;
 mod projects;
 pub mod webhooks;
@@ -22,9 +23,10 @@ pub use import::{
 pub use branches::BranchOrigin;
 pub use catalog_snapshot::CatalogSnapshot;
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
-pub use lifecycle::{ArchiveFilter, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
-pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup};
+pub use lifecycle::{ArchiveFilter, DeletionArchive, DeletionGuard, GuardedDeletion, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
+pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, NativeRestoreRequest, NativeRestoreTarget, inspect_native_backup};
 pub use storage::{ProfileStorage, StorageTally, expired_web_upload};
+pub use projects::{path_depth, path_within};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
@@ -205,6 +207,14 @@ struct Catalog {
     pinned_order: Vec<String>,
     #[serde(default)]
     pending_deletion: Vec<String>,
+    /// One catalog lock serializes imports. Retry cleanup without blocking profile startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_import: Option<String>,
+    /// Reserved chat folders and completed native restores follow the same transaction as the chat list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_restore: Option<native_backup::Reservation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    restore_receipts: BTreeMap<String, native_backup::Receipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_memory_deletions: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -230,6 +240,9 @@ impl Default for Catalog {
             selected_project: None,
             active_session: None,
             discovered_repos: vec![],
+            pending_import: None,
+            pending_restore: None,
+            restore_receipts: BTreeMap::new(),
             pinned_order: vec![], pending_deletion:vec![], pending_memory_deletions: vec![], memory_deletion_sources: BTreeMap::new(), activity_migrated: true,
             unavailable: vec![],
         }
@@ -259,6 +272,7 @@ impl Library {
     fn refuse_incomplete_deletion(home: &Path) -> Result<()> {
         if profiles::name_for_home(home) != "default" {
             if let Some(registry) = profiles::named_registry(home) {
+                mercury_engine::profile_home::check_bot_deletion(&registry, profiles::name_for_home(home))?;
                 ensure!(
                     profiles::read_delete_state(&registry, profiles::name_for_home(home)) != Some(profiles::DeleteState::Incomplete),
                     "Deleting {} did not finish and its remaining files are preserved; finish the deletion from the profile list before opening it",
@@ -362,7 +376,7 @@ impl Library {
         // A rename binds the projection after it moves the folder. One interrupted in between
         // leaves the profile named by its old folder, which the memory host refuses; the repair
         // must not stop a profile from opening when the projection is damaged.
-        let _ = library.recover_projection_binding(held.or(opened.as_ref()));
+        let _ = library.recover_projection_binding(held.or_else(|| opened.last()));
         Ok(library)
     }
 
@@ -452,7 +466,19 @@ impl Library {
         request_key: Option<&str>,
         initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized(project_id, title, request_key, true, initialize)
+        self.create_initialized(project_id, title, request_key, true, false, initialize)
+    }
+
+    /// Publish a client session. Hidden sessions leave the active chat unchanged.
+    pub fn create_client_session(
+        &self,
+        project_id: Option<&str>,
+        title: &str,
+        request_key: Option<&str>,
+        hidden: bool,
+        initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
+    ) -> Result<SessionSummary> {
+        self.create_initialized(project_id, Some(title), request_key, !hidden, hidden, initialize)
     }
 
     /// Create a durable, idempotent conversation for a background producer.
@@ -462,7 +488,7 @@ impl Library {
         request_key: &str,
         initialize: impl FnOnce(&SessionSummary) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized(None, Some(title), Some(request_key), false, |summary, _| initialize(summary))
+        self.create_initialized(None, Some(title), Some(request_key), false, false, |summary, _| initialize(summary))
     }
 
     /// Fork `source_id` into a new chat in the same project, copying its saved
@@ -602,6 +628,7 @@ impl Library {
         title: Option<&str>,
         request_key: Option<&str>,
         activate: bool,
+        hidden: bool,
         initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
     ) -> Result<SessionSummary> {
         let default_project = if activate && project_id.is_none() { self.default_project()? } else { None };
@@ -620,6 +647,7 @@ impl Library {
                 return Ok(summary);
             }
             let mut record = self.new_record(project_id, title, SessionSource::Native);
+            record.hidden = hidden;
             if let Some(key) = request_key {
                 use std::fmt::Write;
                 let digest = ring::digest::digest(&ring::digest::SHA256,key.as_bytes());
@@ -860,8 +888,14 @@ impl Library {
     }
 
     fn create_directory(&self, id: &str) -> Result<PathBuf> {
+        self.create_directory_tracked(id, &mut false)
+    }
+
+    fn create_directory_tracked(&self, id: &str, created: &mut bool) -> Result<PathBuf> {
         let directory = self.root.join("sessions").join(id);
         fs::create_dir(&directory).context("Could not create the conversation directory")?;
+        // The importer owns cleanup even if setting permissions or syncing fails.
+        *created = true;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -925,16 +959,13 @@ impl Library {
     }
 
     fn with_catalog<T>(&self, save: bool, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
+        self.holding_catalog(|| self.locked_catalog(save, f))
+    }
+
+    /// Caller holds `library.lock` through `holding_catalog`.
+    fn locked_catalog<T>(&self, save: bool, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
         #[cfg(test)]
         catalog_snapshot::CATALOG_READS.set(catalog_snapshot::CATALOG_READS.get() + 1);
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.root.join("library.lock"))?;
-        lock.lock_exclusive()
-            .context("Could not lock the native conversation catalog")?;
         let mut db = db::open(&self.root)?;
         let saved = db::read_document(&mut db, CATALOG)?;
         // The catalog was this file before the database.

@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
 
 pub(super) fn help(language: Language) -> String {
     [
@@ -45,10 +45,18 @@ pub(super) fn help(language: Language) -> String {
         language.select("List memory providers and the selected provider", "列出记忆提供商及当前选择", "列出記憶供應商及目前選項"),
         "\n  settings memory set --params JSON      ",
         language.select("Select a memory provider (provider)", "选择记忆提供商（provider）", "選擇記憶供應商（provider）"),
+        "\n  settings memory notes --stdin          ",
+        language.select("Read one private note request from redirected JSON", "从重定向的 JSON 输入读取一项私有笔记请求", "從重新導向的 JSON 輸入讀取一項私人筆記請求"),
         "\n  settings provider get                  ",
         language.select("Show active model provider settings", "显示当前模型提供商设置", "顯示目前模型供應商的設定"),
         "\n  settings provider set --params JSON    ",
         language.select("Replace active model provider settings", "替换当前模型提供商设置", "取代目前模型供應商的設定"),
+        "\n  settings credentials status            ",
+        language.select("Show the profile's credential storage policy", "显示当前配置的凭据存储策略", "顯示目前設定檔的憑證儲存原則"),
+        "\n  settings credentials save SLUG --key-stdin\n                                         ",
+        language.select("Save a provider key from redirected input (local owner)", "从重定向的标准输入保存提供商密钥（本地网关）", "從重新導向的標準輸入儲存供應商金鑰（本機閘道）"),
+        "\n  settings credentials disconnect SLUG   ",
+        language.select("Clear a saved provider key (local owner)", "清除已保存的提供商密钥（本地网关）", "清除已儲存的供應商金鑰（本機閘道）"),
         "\n  profiles list                          ",
         language.select("List profiles visible to the owner connection", "列出当前连接可见的配置", "列出目前連線可見的設定檔"),
         "\n  profiles describe [--params JSON]      ",
@@ -110,7 +118,15 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
         println!("{}", help(Language::detect()));
         return Ok(());
     }
-    let (method, params) = request(&args)?;
+    let (method, params) = if args == ["settings", "memory", "notes", "--stdin"] {
+        let input = io::stdin();
+        ("memory.notes", read_note(&target, input.lock(), input.is_terminal())?)
+    } else {
+        prepare_request(&target, &args, || {
+            let input = io::stdin();
+            read_key(input.lock(), input.is_terminal())
+        })?
+    };
     let client = target.connect().await?;
     let mut attach_on_refusal = None;
     if let Some(session_id) = params["session_id"].as_str() {
@@ -181,6 +197,60 @@ async fn attach_session(client: &GatewayClient, session_id: &str, params: &Value
         .await
         .context("session.resume failed")?;
     Ok(())
+}
+
+// A configured gateway URL can come from the ambient environment. Only a
+// discovered local owner may receive redirected keys or clear a saved key.
+fn prepare_request(
+    target: &Target,
+    args: &[String],
+    input: impl FnOnce() -> Result<String>,
+) -> Result<(&'static str, Value)> {
+    let action = match args {
+        [group, item, action @ ..] if group == "settings" && item == "credentials" => action,
+        _ => return request(args),
+    };
+    if matches!(action, [verb] if verb == "status") {
+        return Ok(("setup.status", json!({})));
+    }
+    ensure!(
+        matches!(target, Target::Local { .. }),
+        "Select a local profile with --data-dir or --profile to change provider credentials"
+    );
+    match action {
+        [verb, slug, source] if verb == "save" && source == "--key-stdin" => {
+            let key = input()?;
+            Ok(("model.save_key", json!({"slug":slug, "api_key":key})))
+        }
+        [verb, slug] if verb == "disconnect" => Ok(("model.disconnect", json!({"slug":slug}))),
+        _ => bail!("Use settings credentials status, save SLUG --key-stdin or disconnect SLUG"),
+    }
+}
+
+fn read_note(target: &Target, input: impl Read, terminal: bool) -> Result<Value> {
+    ensure!(matches!(target, Target::Local { .. }), "Select a local profile for private notes");
+    ensure!(!terminal, "Redirect one JSON note request to standard input");
+    let mut bytes = Vec::new();
+    input.take(65_537).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 65_536, "The note request exceeds 64 KiB");
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("Expected one JSON note request"))?;
+    ensure!(value.is_object(), "The note request must be a JSON object");
+    Ok(value)
+}
+
+fn read_key(input: impl Read, terminal: bool) -> Result<String> {
+    ensure!(!terminal, "Redirect one provider key to standard input");
+    // Allow the model.save_key limit plus CRLF and one byte to detect overflow.
+    let mut raw = String::new();
+    input.take(4099).read_to_string(&mut raw)
+        .map_err(|_| anyhow::anyhow!("Could not read a UTF-8 provider key"))?;
+    let key = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(&raw);
+    ensure!(
+        !key.trim().is_empty() && key.len() <= 4096 && !key.chars().any(char::is_control),
+        "Supply a single provider key of 1 to 4096 UTF-8 bytes"
+    );
+    Ok(key.to_owned())
 }
 
 fn request(args: &[String]) -> Result<(&'static str, Value)> {
@@ -275,7 +345,98 @@ fn set_operand(params: &mut Map<String, Value>, key: &str, value: impl Into<Valu
 
 #[cfg(test)]
 mod tests {
-    use super::request;
+    use super::{Language, Target, help, prepare_request, read_key, request};
+
+    #[test]
+    fn notes_require_a_local_owner_and_a_bounded_json_object() {
+        let remote = Target::Remote { url: "https://example.invalid".into(), token_file: None, tls_ca: None };
+        let local = Target::Local { data_dir: None, profile: None };
+        let input = br#"{"action":"list","target":"memory"}"#;
+        assert!(super::read_note(&remote, &input[..], false).is_err());
+        assert!(super::read_note(&local, &input[..], true).is_err());
+        assert!(super::read_note(&local, &b"[]"[..], false).is_err());
+        assert!(super::read_note(&local, &b"{}{}"[..], false).is_err());
+        let mut data = input.to_vec();
+        data.resize(65_536, b' ');
+        let note = super::read_note(&local, &data[..], false).unwrap();
+        assert_eq!(note["action"], "list");
+        data.push(b' ');
+        assert!(super::read_note(&local, &data[..], false).is_err());
+        for locale in [Language::English, Language::Simplified, Language::Traditional] {
+            assert!(help(locale).contains("settings memory notes --stdin"));
+        }
+    }
+
+    #[test]
+    fn credential_help_explains_redirected_input_in_each_language() {
+        for (language, words) in [
+            (Language::English, "redirected input"),
+            (Language::Simplified, "重定向的标准输入"),
+            (Language::Traditional, "重新導向的標準輸入"),
+        ] {
+            let text = help(language);
+            assert!(text.contains("settings credentials status"));
+            assert!(text.contains("settings credentials save SLUG --key-stdin"));
+            assert!(text.contains(words));
+            assert!(text.contains("settings credentials disconnect SLUG"));
+        }
+    }
+
+    #[test]
+    fn redirected_key_is_one_bounded_line_and_errors_never_quote_the_input() {
+        assert!(read_key(b"key".as_slice(), true).is_err());
+        for ending in ["", "\n", "\r\n"] {
+            let exact = "k".repeat(4096);
+            let input = format!("{exact}{ending}");
+            assert_eq!(read_key(input.as_bytes(), false).unwrap(), exact);
+        }
+        for bad in [b"" as &[u8], b"  \n", b"marker\nnext", b"marker\n\n", b"marker\0", b"marker\xff"] {
+            let error = read_key(bad, false).unwrap_err();
+            assert!(!format!("{error:#}").contains("marker"));
+        }
+        assert!(read_key("k".repeat(4097).as_bytes(), false).is_err());
+        let mut excessive = std::io::Cursor::new(vec![b'x'; 8192]);
+        assert!(read_key(&mut excessive, false).is_err());
+        assert_eq!(excessive.position(), 4099);
+    }
+
+    #[test]
+    fn credential_mutations_require_a_local_owner_and_explicit_input() {
+        let remote = Target::Remote { url: "https://example.invalid".into(), token_file: None, tls_ca: None };
+        let local = Target::Local { data_dir: None, profile: None };
+        let request = |target, words: &[&str]| {
+            let mut args = vec!["settings".into(), "credentials".into()];
+            args.extend(words.iter().map(|word| (*word).to_owned()));
+            prepare_request(target, &args, || panic!("unexpected read of standard input"))
+        };
+        let args = ["settings", "credentials", "save", "active", "--key-stdin"].map(String::from);
+        let save = prepare_request(&local, &args, || Ok("key-fixture".into())).unwrap();
+        assert_eq!(save, ("model.save_key", serde_json::json!({"slug":"active", "api_key":"key-fixture"})));
+        let get = ["settings", "provider", "get"].map(String::from);
+        assert_eq!(prepare_request(&local, &get, || unreachable!()).unwrap().0, "provider.get");
+        let other = ["sessions", "credentials", "status"].map(String::from);
+        assert!(prepare_request(&local, &other, || unreachable!()).is_err());
+        assert_eq!(request(&remote, &["status"]).unwrap(), ("setup.status", serde_json::json!({})));
+        for args in [&["save", "active", "--key-stdin"][..], &["disconnect", "active"]] {
+            let error = request(&remote, args).unwrap_err();
+            assert!(error.to_string().contains("local profile"));
+        }
+        for args in [
+            &["save", "active", "marker"][..],
+            &["save", "active"],
+            &["disconnect", "active", "--key-stdin"],
+            &["save", "active", "--key-stdin", "--params", "{}"],
+            &["status", "--params", "{}"],
+        ] {
+            let error = request(&local, args).unwrap_err();
+            assert!(error.to_string().starts_with("Use settings credentials"));
+            assert!(!error.to_string().contains("marker"));
+        }
+        assert_eq!(
+            request(&local, &["disconnect", "my-endpoint"]).unwrap(),
+            ("model.disconnect", serde_json::json!({"slug": "my-endpoint"}))
+        );
+    }
 
     #[test]
     fn inbox_admin_commands_map_to_canonical_rpc_methods() {

@@ -1,3 +1,5 @@
+#[path = "cli_admin/notes.rs"]
+mod notes;
 mod support;
 
 use axum::{Router, http::header, routing::post};
@@ -146,6 +148,69 @@ fn assert_admin_rpc_refusal(
     assert_eq!(error["code"], code, "{refusal}");
     assert_eq!(error["message"].as_str(), Some(message.as_str()), "{refusal}");
     assert_eq!(&error["data"], data, "{refusal}");
+}
+
+async fn save_key(mut command: Command, slug: &str, input: &str) -> Output {
+    use tokio::io::AsyncWriteExt;
+
+    let mut child = command
+        .args(["settings", "credentials", "save", slug, "--key-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).await.unwrap();
+    let output = timeout(DEADLINE, child.wait_with_output()).await.unwrap().unwrap();
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("fixture-admin-private"));
+    }
+    output
+}
+
+#[tokio::test]
+async fn admin_credentials_rotate_and_disconnect_only_the_selected_profile() {
+    use mercury_engine::credentials::EndpointStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_default, _) = start_owner(root, None).await;
+    success(local(root, None), &["profiles", "create", "--params", r#"{"name":"work"}"#]).await;
+    let work_home = root.join("profiles").join("work");
+    let (_work, _) = start_owner(&work_home, None).await;
+    let work = || local(root, Some("work"));
+    let status = success(work(), &["settings", "credentials", "status"]).await;
+    assert_eq!(status["profile"], "work");
+    assert_eq!(status["credentials"]["storage"], "owner_only_files");
+    assert!(status["credentials"]["reason"].is_string());
+
+    let first = save_key(local(root, None), "active", "fixture-admin-private-default\n").await;
+    assert!(first.status.success());
+    for value in ["fixture-admin-private-first\r\n", "fixture-admin-private-rotated"] {
+        let saved = save_key(work(), "active", value).await;
+        assert!(saved.status.success());
+        let result = parse_json(&saved.stdout);
+        assert_eq!(result["provider"]["authenticated"], true);
+        assert_eq!(result["storage"], "owner_only");
+        let store = EndpointStore::open(&work_home.join("providers")).unwrap();
+        assert!(store.config("active").unwrap().api_key == value.trim());
+    }
+
+    let refused = save_key(work(), "unknown-fixture", "fixture-admin-private-refused").await;
+    assert!(!refused.status.success());
+    assert_eq!(parse_json(&refused.stderr)["error"]["reason"], "unknown_provider");
+    let get = ["settings", "provider", "get"];
+    let shown = success(work(), &get).await;
+    assert_eq!(shown["has_key"], true);
+    assert!(!shown.to_string().contains("fixture-admin-private"));
+
+    let disconnect = ["settings", "credentials", "disconnect", "active"];
+    assert_eq!(success(work(), &disconnect).await["disconnected"], true);
+    assert_eq!(success(work(), &get).await["has_key"], false);
+    let again = admin_outcome(work(), &disconnect).await.unwrap_err();
+    assert_eq!(again["error"]["reason"], "no_credentials");
+    let original = EndpointStore::open(&root.join("providers")).unwrap();
+    assert!(original.config("active").unwrap().api_key == "fixture-admin-private-default");
 }
 
 #[tokio::test]
@@ -613,3 +678,7 @@ async fn admin_session_discovery_preserves_native_refusals() {
     let outcome = admin_outcome(cli(), &["resolve", name, "--params", &params]).await;
     assert_admin_rpc_refusal(outcome, &unknown, 4004, "unknown_command");
 }
+
+#[cfg(feature = "acp")]
+#[path = "cli_admin/acp.rs"]
+mod acp;

@@ -366,7 +366,7 @@ async fn advance_message(
                 };
                 let (model, provider, provider_group) = if let Some(selection) = selection {
                     let Some(provider) = selection.provider(owner) else {
-                        let reason = "The selected model endpoint changed. Ask a channel operator to reopen /model and select a model.";
+                        let reason = super::channel_models::ENDPOINT_CHANGED;
                         if db(owner.retire_channel_submission(&session, &native_id, reason))? {
                             if wake {
                                 let session_id = lock(&session.summary).id.clone();
@@ -529,14 +529,14 @@ fn publish_prompts(
             .iter()
             .filter(|(_, pending)| pending.tool_is_live())
             .map(|(id, pending)| {
-                let text = pending.payload["command"]
+                let command = pending.payload["command"]
                     .as_str()
-                    .unwrap_or("Approve this tool call?")
-                    .to_owned();
-                (id.clone(), "approval", pending.expires_ms, pending.tool.clone(), Prompt::Approval {
-                    text, allow_session: reuse.is_some(),
-                    allow_persistent: reuse == Some(super::ApprovalReuse::Persistent),
-                })
+                    .unwrap_or("Approve this tool call?");
+                let (prompt, shortened) = super::approval_card::card(
+                    command, reuse.is_some(), reuse == Some(super::ApprovalReuse::Persistent),
+                    scope.capabilities().prompt_text,
+                );
+                (id.clone(), "approval", pending.expires_ms, pending.tool.clone(), prompt, shortened)
             });
         let clarifications = view
             .clarifications
@@ -555,12 +555,13 @@ fn publish_prompts(
                     pending.expires_ms,
                     None,
                     Prompt::Clarification { question, choices },
+                    None,
                 )
             });
         approvals.chain(clarifications).collect::<Vec<_>>()
     };
     let session_id = lock(&session.summary).id.clone();
-    for (request, kind, expires, tool, prompt) in prompt_list {
+    for (request, kind, expires, tool, prompt, shortened) in prompt_list {
         let action = Action {
             id: db(store::key(
                 "action",
@@ -578,7 +579,7 @@ fn publish_prompts(
         };
         db(scope
             .store
-            .prompt(&work.route, &work.event, &action, prompt))?;
+            .prompt(&work.route, &work.event, &action, prompt, shortened.as_ref()))?;
     }
     Ok(())
 }
@@ -701,7 +702,7 @@ async fn apply_control(
             if action.expires <= chrono::Utc::now().timestamp_millis() {
                 return finish_control(scope, work, "expired");
             }
-            if !super::approvals::permits(response, state.policy.turn_policy(&work.event.room).approval_reuse) {
+            if !response_permitted(scope, state, work, &action.id, response)? {
                 return finish_control(scope, work, "forbidden");
             }
             let policy = db(store::key("approval-policy", &(&state.policy, state.revision, scope.installation())))?;
@@ -764,6 +765,14 @@ async fn apply_control(
     } else {
         scope.checked_admission(apply)
     }
+}
+
+/// Room policy allows the answer's reach, and an approval needs its whole command shown.
+fn response_permitted(
+    scope: &Ingress, state: &super::runtime::State, work: &PendingInput, action: &str, response: &Response,
+) -> Result<bool, GatewayError> {
+    Ok(super::approvals::permits(response, state.policy.turn_policy(&work.event.room).approval_reuse)
+        && db(scope.store.read(|db| super::approval_card::permits(db, action, response)))?)
 }
 
 fn outcome(result: crate::RpcResult) -> Result<&'static str, GatewayError> {
