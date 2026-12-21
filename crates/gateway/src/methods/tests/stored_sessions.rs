@@ -145,7 +145,23 @@ async fn stored_branch_follows_the_stored_parent() {
 
     // A bad cwd is refused before the copy: no orphan child is left behind.
     let catalogued = |library: &Library| library.list_sessions(&mercury_library::SessionQuery { archive: mercury_library::ArchiveFilter::All, include_hidden: true, ..Default::default() }).unwrap().len();
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let first = shared.library.add_project(&folder).unwrap();
+    let second = shared.library.add_project(&other).unwrap();
+    shared.library.add_folder(&first.id, &other, None, false).unwrap();
+    let pinned = call("session.branch_stored", json!({
+        "parent_session_id":parent.id, "cwd":other, "expected_project_id":second.id
+    })).await.unwrap();
+    let selected = shared.library.session(pinned["stored_session_id"].as_str().unwrap()).unwrap();
+    assert_eq!(selected.project_id.as_ref(), Some(&second.id));
+
     let before = catalogued(&shared.library);
+    let stale = call("session.branch_stored", json!({
+        "parent_session_id":parent.id, "cwd":folder, "expected_project_id":second.id
+    })).await;
+    assert!(stale.is_err());
+    assert_eq!(catalogued(&shared.library), before);
     let refused = call("session.branch_stored", json!({"parent_session_id":parent.id,"cwd":dir.path().join("missing-folder")})).await.unwrap_err();
     assert!(refused.message.contains("does not exist"));
     assert_eq!(catalogued(&shared.library), before, "a refused cwd move copies nothing");

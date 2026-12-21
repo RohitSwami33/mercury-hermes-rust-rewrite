@@ -25,6 +25,7 @@ async fn branch_project_rewind_and_terminal_survive_a_window_reopen() {
     };
     let a = project("Original");
     let b = project("Other project");
+    library.add_folder(&a.id, &b.path, None, false).unwrap();
     let parent = library.create_session(Some(&a.id), Some("Parent")).unwrap();
     let mut history = History::default();
     for prompt in ["keep", "drop"] {

@@ -374,6 +374,39 @@ pub(super) fn run(app: &mut Mercury, line: &str) -> Option<Task<Message>> {
 }
 
 #[test]
+fn branching_requires_one_available_workspace() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let library = app.library.as_ref().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let a = library.create_project(first.path(), Some("Docs"), false).unwrap();
+        let mut b = library.create_project(second.path(), Some("Other"), false).unwrap();
+        b.name = a.name.clone();
+        app.projects = vec![a.clone(), b];
+        assert!(history_request(&app, "current", true, "Docs").is_err());
+        let (_, _, params) = history_request(&app, "current", true, &a.id).unwrap();
+        assert_eq!(params["expected_project_id"], a.id);
+        app.projects[1].archived = true;
+        assert!(history_request(&app, "current", true, "Docs").is_ok());
+        drop(first);
+        assert!(history_request(&app, "current", true, "Docs").is_err());
+    });
+}
+
+#[test]
+fn rewind_confirmation_requires_the_previewed_chat_and_run() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.slash.rewind = Some((app.run_id, serde_json::json!({"session_id": "current"})));
+        assert!(history_request(&app, "current", false, "confirm").is_ok());
+        assert!(history_request(&app, "other", false, "confirm").is_err());
+        app.run_id = app.run_id.wrapping_add(1);
+        assert!(history_request(&app, "current", false, "confirm").is_err());
+    });
+}
+
+#[test]
 fn native_commands_show_the_installed_version_and_save_a_mercury_transcript() {
     let home = tempfile::tempdir().unwrap();
     let downloads = home.path().join("Downloads");
@@ -381,10 +414,18 @@ fn native_commands_show_the_installed_version_and_save_a_mercury_transcript() {
     if !super::interaction_tests::in_profile_with(&[("HOME", home.path().to_str().unwrap())]) { return; }
     let (mut app, _) = Mercury::new();
     app.current = None;
+    let scope = app.archive_scope().unwrap();
+    for (command, related) in [("/archive", false), ("/archive-tree", true)] {
+        let query = archive_query(&scope, "notes", command);
+        assert_eq!(query["include_related"], related);
+        assert_eq!(query["query"], "notes");
+    }
     for (command, prefix) in [
         ("/version", format!("Mercury {} · native Rust build", crate::updates::current())),
         ("/debug", "Debug report copied".into()),
         ("/pause", "No active gateway turn".into()),
+        ("/archive", "Enter an Archive search query".into()),
+        ("/archive-tree", "Enter an Archive search query".into()),
         ("/save", "Saved the transcript to".into()),
     ] {
         let _ = run_with_origin(&mut app, command, false).unwrap();
@@ -417,7 +458,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
     }
     let task = match canonical {
         Some("/branch" | "/rewind") => change_history(app, canonical == Some("/branch"), arg, clear),
-        Some("/archive" | "/archive-tree") => search_archive(app, arg, canonical == Some("/archive-tree"), clear),
+        Some(command @ ("/archive" | "/archive-tree")) => search_archive(app, arg, command, clear),
         Some("/new") => { clear(app); app.update(Message::NewChat) }
         Some("/stop") => { clear(app); app.update(Message::Stop) }
         Some("/retry") => {
@@ -583,7 +624,14 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
     Some(task)
 }
 
-fn search_archive(app: &mut Mercury, arg: &str, include_related: bool, clear: impl FnOnce(&mut Mercury)) -> Task<Message> {
+fn archive_query(scope: &super::ArchiveScope, arg: &str, command: &str) -> serde_json::Value {
+    serde_json::json!({
+        "session_id":scope.session_id, "project_id":scope.project_id,
+        "query":arg, "include_related":command == "/archive-tree"
+    })
+}
+
+fn search_archive(app: &mut Mercury, arg: &str, command: &str, clear: impl FnOnce(&mut Mercury)) -> Task<Message> {
     if arg.is_empty() {
         app.note(tr("Enter an Archive search query after the command."));
         return Task::none();
@@ -592,10 +640,7 @@ fn search_archive(app: &mut Mercury, arg: &str, include_related: bool, clear: im
         app.note(tr("Open a chat before searching this gateway's Archive."));
         return Task::none();
     };
-    let params = serde_json::json!({
-        "session_id":scope.session_id, "project_id":scope.project_id,
-        "query":arg, "include_related":include_related
-    });
+    let params = archive_query(&scope, arg, command);
     clear(app);
     app.archive_results = None;
     let remote = scope.gateway.as_ref().and_then(|_| app.chat.connection());
@@ -627,6 +672,7 @@ fn history_request(app: &Mercury, sid: &str, branch: bool, arg: &str) -> Result<
                 return Err(crate::tr_format!("Choose one available project by name or ID.", "请按名称或 ID 选择一个可用项目。", "請按名稱或 ID 選擇一個可用專案。"));
             };
             params["cwd"] = json!(project.path);
+            params["expected_project_id"] = json!(project.id);
         }
         return Ok((HistoryChange::Branch, "session.branch_stored", params));
     }
