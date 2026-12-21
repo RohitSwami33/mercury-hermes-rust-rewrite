@@ -126,7 +126,12 @@ fn branch_project_rewind_expired_terminal_needs_an_explicit_replacement() {
     let _ = pane.update(Action::AttachExisting("A".repeat(43)));
     let old = pane.current.unwrap();
     let bookmark = pane.tabs[&old].bookmark.clone();
-    let _ = pane.update(Action::Disconnected(old, 1, Some("終端機已結束".into()), true));
+    let _ = pane.update(Action::Disconnected(old, 1, Some("Connection lost".into()), false));
+    let _ = pane.update(Action::Recover(old));
+    assert_eq!(pane.current, Some(old));
+    assert!(bookmark.exists());
+    let _ = pane.update(Action::Select(old));
+    let _ = pane.update(Action::Disconnected(old, 2, Some("終端機已結束".into()), true));
     assert!(pane.tabs[&old].expired());
     assert!(bookmark.exists());
     let _ = pane.update(Action::Recover(old));
