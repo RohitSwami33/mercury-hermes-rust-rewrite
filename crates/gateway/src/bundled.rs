@@ -22,7 +22,11 @@ const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
     mercury_whatsapp_plugin::CLOUD_ADAPTER,
 ];
 
-fn configure_optimization(config: &mut GatewayConfig) {
+fn configure_optional_plugins(config: &mut GatewayConfig) {
+    #[cfg(feature = "a2a")]
+    {
+        config.peer_adapter = Some(mercury_a2a_plugin::load);
+    }
     #[cfg(feature = "optimization")]
     {
         config.optimization_plugin = Some(mercury_gateway_core::OptimizationPlugin {
@@ -30,7 +34,7 @@ fn configure_optimization(config: &mut GatewayConfig) {
             prepare_summary: mercury_optimization_plugin::prepare_summary,
         });
     }
-    #[cfg(not(feature = "optimization"))]
+    #[cfg(not(any(feature = "optimization", feature = "a2a")))]
     let _ = config;
 }
 
@@ -75,7 +79,7 @@ fn configure_document(config: &mut GatewayConfig) {
 }
 
 fn configure_stock_plugins(config: &mut GatewayConfig) {
-    configure_optimization(config);
+    configure_optional_plugins(config);
     configure_document(config);
     config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
     config.worker_plugin = Some(mercury_kanban_plugin::PLUGIN);
@@ -107,6 +111,7 @@ fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     let mut config = GatewayConfig::new("fixture", Default::default());
     assert!(config.optimization_plugin.is_none());
     assert!(config.document_plugin.is_none());
+    assert!(config.peer_adapter.is_none());
     assert!(config.teams_plugin.is_none());
     configure_stock_plugins(&mut config);
     assert_eq!(
@@ -114,6 +119,7 @@ fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
         cfg!(feature = "optimization")
     );
     assert_eq!(config.document_plugin.is_some(), cfg!(feature = "document"));
+    assert_eq!(config.peer_adapter.is_some(), cfg!(feature = "a2a"));
     assert!(config.teams_plugin.is_some());
     assert_eq!(config.stock_adapters.len(), STOCK_MESSENGERS.len());
 }

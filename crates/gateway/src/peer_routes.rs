@@ -1,12 +1,137 @@
 //! Transfer the producer route while the profile keeps its conversation writer.
 use super::{Receipt, RpcError, RpcResult, Shared, View, lock, required_string};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 const MAX_HANDOFFS: usize = 64;
 const MAX_ROUTE_GENERATION: u64 = (1 << 53) - 1;
 const MAX_ROOM_LEASE_SECONDS: u64 = 3_600;
+
+pub mod peer_adapter {
+    //! A bundled protocol adapter can serve existing peer routes, not create or transfer them.
+    use super::{PeerIdentity, PeerRouteGrant, RpcError, Shared, lock};
+    use axum::Router;
+    use futures_util::future::BoxFuture;
+    use serde_json::{Value, json};
+    use std::{path::Path, sync::Arc};
+
+    pub type Loader = fn(&Path, &str) -> anyhow::Result<Adapter>;
+    pub type Forward = Box<dyn Fn(&Value) -> BoxFuture<'_, anyhow::Result<Value>> + Send + Sync>;
+
+    #[derive(Default)]
+    pub struct Adapter {
+        pub routes: Router<PeerOwner>,
+        pub forward: Option<Forward>,
+    }
+
+    #[derive(Clone)]
+    pub struct PeerOwner(pub(crate) Arc<Shared>);
+
+    pub struct Route<'a> {
+        owner: &'a Arc<Shared>,
+        grant: PeerRouteGrant,
+    }
+
+    /// Failures safe to project to a remote caller. Never forward an owner error string.
+    #[derive(Debug)]
+    pub enum Refusal {
+        NotFound,
+        Conflict,
+        NotCancelable,
+        Invalid,
+        Unavailable,
+    }
+
+    impl From<RpcError> for Refusal {
+        fn from(error: RpcError) -> Self {
+            match error.data["reason"].as_str() {
+                Some(
+                    "not_found"
+                    | "permission_denied"
+                    | "stale_route"
+                    | "room_lease_expired"
+                    | "hosted_rooms_disabled",
+                ) => Self::NotFound,
+                Some("admission_conflict") => Self::Conflict,
+                Some("invalid_params") => Self::Invalid,
+                Some("admission_started" | "unknown_execution" | "admission_unknown") => {
+                    Self::NotCancelable
+                }
+                _ => Self::Unavailable,
+            }
+        }
+    }
+
+    impl PeerOwner {
+        /// Retrieve the identity from the owner's current grant, never from the request.
+        pub async fn bind(
+            &self,
+            session: &str,
+            generation: u64,
+            hosted: bool,
+        ) -> Result<Route<'_>, Refusal> {
+            let grant = self.0.peer_route_grant(session, generation, hosted).await?;
+            Ok(Route {
+                owner: &self.0,
+                grant,
+            })
+        }
+
+        pub async fn stopped(&self) {
+            self.0.shutdown.cancelled().await;
+        }
+    }
+
+    impl Route<'_> {
+        pub fn identity(&self) -> &PeerIdentity {
+            &self.grant.identity
+        }
+
+        fn params(&self, request: &str) -> Value {
+            json!({"session_id":self.grant.session_id, "route_generation":self.grant.generation, "request_id":request})
+        }
+
+        pub async fn send(&self, message_id: &str, text: &str) -> Result<Value, Refusal> {
+            let mut params = self.params(message_id);
+            params["peer"] = json!(self.grant.identity);
+            params["text"] = json!(text);
+            self.owner
+                .submit_peer(&params, &self.grant)
+                .await
+                .map_err(Into::into)
+        }
+
+        // An external task id is the opaque admission id, not a peer-chosen message id.
+        // Resolve it inside this grant only; native result/cancel recheck at the effect.
+        pub async fn task(&self, id: &str, cancel: bool) -> Result<Value, Refusal> {
+            let session = self.owner.session(&self.grant.session_id).await?;
+            let params = {
+                let view = lock(&session.view);
+                let route = &view.authority.route;
+                route.check_peer(&self.grant, self.owner.hosted_rooms)?;
+                let peer = view
+                    .authority
+                    .receipts
+                    .iter()
+                    .find(|r| {
+                        r.id == id
+                            && route.matches_receipt(r)
+                            && r.group.as_ref().is_none_or(|g| g.first)
+                    })
+                    .and_then(|r| r.peer_admission.as_ref())
+                    .ok_or(Refusal::NotFound)?;
+                self.params(&peer.request_id)
+            };
+            if cancel {
+                Ok(self.owner.cancel_peer(&params, &self.grant).await?)
+            } else {
+                Ok(self.owner.peer_result(&params, &self.grant).await?)
+            }
+        }
+    }
+}
 
 pub(super) fn initial_route_generation() -> u64 {
     1
@@ -89,11 +214,7 @@ impl SessionRoute {
                 return Err(hosted_rooms_disabled());
             }
             if lease.expires_at_ms <= chrono::Utc::now().timestamp_millis() {
-                return Err(RpcError::new(
-                    4001,
-                    "room_lease_expired",
-                    "The hosted room lease expired",
-                ));
+                return Err(room_lease_expired());
             }
         }
         Ok(())
@@ -144,6 +265,10 @@ pub(super) fn stale_route() -> RpcError {
         "stale_route",
         "This route generation no longer owns the session",
     )
+}
+
+fn room_lease_expired() -> RpcError {
+    RpcError::new(4001, "room_lease_expired", "The hosted room lease expired")
 }
 
 fn hosted_rooms_disabled() -> RpcError {
@@ -227,30 +352,15 @@ impl Shared {
         session_id: &str,
         expected_generation: u64,
         hosted_room: bool,
-    ) -> Result<PeerRouteGrant> {
-        let session = self
-            .session(session_id)
-            .await
-            .map_err(|error| anyhow::Error::msg(error.message))?;
+    ) -> Result<PeerRouteGrant, RpcError> {
+        let session = self.session(session_id).await?;
         let view = lock(&session.view);
         let route = &view.authority.route;
-        ensure!(
-            route.generation == expected_generation && route.hosted_room.is_some() == hosted_room,
-            "stale_route: route generation or ownership changed"
-        );
-        route
-            .check_hosted_execution(self.hosted_rooms)
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "{}: {}",
-                    error.data["reason"].as_str().unwrap_or("unavailable"),
-                    error.message
-                )
-            })?;
-        let identity = route
-            .peer
-            .clone()
-            .context("The session has no peer route")?;
+        if route.generation != expected_generation || route.hosted_room.is_some() != hosted_room {
+            return Err(stale_route());
+        }
+        route.check_hosted_execution(self.hosted_rooms)?;
+        let identity = route.peer.clone().ok_or_else(stale_route)?;
         Ok(PeerRouteGrant {
             session_id: session_id.to_owned(),
             generation: route.generation,
@@ -453,11 +563,12 @@ impl Shared {
         Ok(json!(receipt))
     }
 
-    pub(super) async fn peer_result(&self, params: &Value, grant: &PeerRouteGrant) -> RpcResult {
-        check_peer_request(params, grant)?;
-        let request_id = peer_request_id(params)?;
-        let session = self.session(&grant.session_id).await?;
-        let view = lock(&session.view);
+    fn checked_peer_receipt<'a>(
+        &self,
+        view: &'a View,
+        grant: &PeerRouteGrant,
+        request_id: &str,
+    ) -> Result<&'a Receipt, RpcError> {
         view.authority.route.check_peer(grant, self.hosted_rooms)?;
         let identity = PeerAdmission {
             identity: grant.identity.clone(),
@@ -469,6 +580,83 @@ impl Shared {
         if !view.authority.route.matches_receipt(receipt) {
             return Err(stale_route());
         }
+        Ok(receipt)
+    }
+
+    pub(super) async fn peer_result(&self, params: &Value, grant: &PeerRouteGrant) -> RpcResult {
+        check_peer_request(params, grant)?;
+        let request_id = peer_request_id(params)?;
+        let session = self.session(&grant.session_id).await?;
+        let view = lock(&session.view);
+        let receipt = self.checked_peer_receipt(&view, grant, request_id)?;
         Ok(receipt.peer_value(&self.profile_id, &grant.session_id, self.authority_epoch))
+    }
+
+    pub(super) async fn cancel_peer(
+        self: &Arc<Self>,
+        params: &Value,
+        grant: &PeerRouteGrant,
+    ) -> RpcResult {
+        check_peer_request(params, grant)?;
+        let request_id = peer_request_id(params)?;
+        let session = self.session(&grant.session_id).await?;
+        let mut view = lock(&session.view);
+        let receipt = self.checked_peer_receipt(&view, grant, request_id)?;
+        let value = |row: &Receipt| row.peer_value(&self.profile_id, &grant.session_id, self.authority_epoch);
+        match receipt.status.as_str() {
+            "terminal" => return Ok(value(receipt)),
+            "unknown" => {
+                return Err(RpcError::new(
+                    4001,
+                    "unknown_execution",
+                    "Only the native owner can resolve an unknown turn",
+                ));
+            }
+            "queued" | "parked" => {}
+            "started" if active_claim(&view, receipt).is_some() && view.generation == receipt.generation => {
+                // The worker alone can publish the terminal disposition. Do not park other tasks.
+                let result = value(receipt);
+                Self::stop_active_turn(&session, &mut view, false)?;
+                return Ok(result);
+            }
+            _ => {
+                return Err(RpcError::new(
+                    4001,
+                    "admission_started",
+                    "The requested admission is not the active turn",
+                ));
+            }
+        }
+
+        let mut next = view.authority.clone();
+        let pending = next.receipts.iter_mut().find(|row| row.id == receipt.id)
+            .expect("cloned authority retains the peer admission");
+        pending.status = "terminal".into();
+        pending.outcome = Some("cancelled".into());
+        let result = value(pending);
+        // A hosted lease can expire while the writer waits for the database transaction.
+        if grant.hosted_room {
+            let authority = serde_json::to_value(&next).map_err(RpcError::internal)?;
+            session.writer.commit_checked(None, &authority, || {
+                ensure!(next.route.check_hosted_execution(self.hosted_rooms).is_ok(), HostedCommitExpired);
+                Ok(())
+            }).map_err(|error| {
+                if error.is::<HostedCommitExpired>() {
+                    room_lease_expired()
+                } else {
+                    RpcError::internal(error)
+                }
+            })?;
+        } else {
+            next.persist(&session.writer, None).map_err(RpcError::internal)?;
+        }
+        view.authority = next;
+        view.revision += 1;
+        drop(view);
+        self.emit(&session, "session.info", self.info(&session));
+        if let Err(error) = self.start_next(session.clone()) {
+            self.emit(&session, "error", json!({"message":error.to_string()}));
+        }
+        Ok(result)
     }
 }

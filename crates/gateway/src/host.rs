@@ -190,6 +190,18 @@ impl GatewayHost {
         self.address
     }
 
+    /// Start a test profile and return its HTTP mount and connected native client.
+    #[cfg(feature = "test-support")]
+    pub async fn start_test_profile(
+        &self,
+        config: GatewayConfig,
+    ) -> Result<(String, crate::client::GatewayClient)> {
+        let profile = self.start_profile(config).await?;
+        let client = crate::client::GatewayClient::default();
+        profile.connect(&client).await?;
+        Ok((profile.api_base_url(), client))
+    }
+
     /// Start a profile and publish its private owner endpoint.
     ///
     /// The host supplies the bound address for every profile. Each profile's

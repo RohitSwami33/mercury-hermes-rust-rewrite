@@ -4,7 +4,7 @@
 //! route generations, attenuated peer tickets, durable admission identity, and result recovery.
 
 use axum::{Json, Router, extract::State, http::header, response::IntoResponse, routing::post};
-use mercury_engine::Config;
+use mercury_engine::{Config, ConversationWriter, read_conversation};
 use mercury_gateway::{
     GatewayConfig, GatewayHost, SessionGrant, SessionOperation,
     client::{ClientOptions, GatewayClient},
@@ -209,6 +209,24 @@ async fn peer_result(
     client
         .request(
             "peer.result",
+            json!({
+                "session_id":session_id,
+                "route_generation":route_generation,
+                "request_id":request_id,
+            }),
+        )
+        .await
+}
+
+async fn peer_cancel(
+    client: &GatewayClient,
+    session_id: &str,
+    route_generation: u64,
+    request_id: &str,
+) -> Result<Value, mercury_gateway::client::ClientError> {
+    client
+        .request(
+            "peer.cancel",
             json!({
                 "session_id":session_id,
                 "route_generation":route_generation,
@@ -517,9 +535,21 @@ async fn peer_route_generations_fence_admissions_and_recover_committed_results()
         .await
         .unwrap_err();
     assert_reason(old_read, &["stale_route"]);
+    assert_reason(
+        peer_cancel(&peer_a, &session_id, 2, "shared-request")
+            .await
+            .unwrap_err(),
+        &["stale_route"],
+    );
 
     // A newly minted A grant cannot resurrect the old generation's request, but a fresh ID can run.
     let current_a = mint_peer(&alpha, &session_id, 4).await;
+    assert_reason(
+        peer_cancel(&current_a, &session_id, 4, "shared-request")
+            .await
+            .unwrap_err(),
+        &["stale_route"],
+    );
     let retired_retry = peer_submit(&current_a, &session_id, 4, "shared-request", &a, &a_text)
         .await
         .unwrap_err();
@@ -654,6 +684,130 @@ async fn peer_route_generations_fence_admissions_and_recover_committed_results()
     drop(beta_native);
     assert!(host.stop_profile(&alpha_home).await.unwrap());
     assert!(host.stop_profile(&beta_home).await.unwrap());
+}
+
+#[tokio::test]
+async fn peer_cancel_settles_only_the_queued_request_and_replays_its_receipt() {
+    let home = TempDir::new().unwrap();
+    let model = LocalModel::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let owner = host.start_profile(model.config(home.path())).await.unwrap();
+    let (native, sid) = create_session(&owner, "queued cancellation").await;
+    let identity = peer("agent-a", "alice");
+    handoff(&native, &sid, 1, "transfer", Some(identity.clone())).await;
+    let client = mint_peer(&owner, &sid, 2).await;
+    let active = peer_submit(&client, &sid, 2, "active", &identity, "hold-peer-turn")
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), model.state.held_started.notified())
+        .await
+        .expect("fixture did not receive the active turn");
+    let queued = peer_submit(&client, &sid, 2, "queued", &identity, "never execute")
+        .await
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+    assert_reason(
+        peer_cancel(&native, &sid, 2, "active").await.unwrap_err(),
+        &["permission_denied"],
+    );
+    assert_reason(
+        peer_cancel(&client, "other-session", 2, "active").await.unwrap_err(),
+        &["permission_denied"],
+    );
+    assert_reason(
+        peer_cancel(&client, &sid, 3, "active").await.unwrap_err(),
+        &["stale_route"],
+    );
+    // An admission ID is not a peer request ID and cannot select the active turn.
+    assert_reason(
+        peer_cancel(&client, &sid, 2, active["admission_id"].as_str().unwrap())
+            .await
+            .unwrap_err(),
+        &["not_found"],
+    );
+    let cancelled = peer_cancel(&client, &sid, 2, "queued").await.unwrap();
+    assert_eq!(cancelled["admission_id"], queued["admission_id"]);
+    assert_eq!(cancelled["status"], "terminal");
+    assert_eq!(cancelled["outcome"], "cancelled");
+    assert_eq!(cancelled["request_id"], "queued");
+    assert_eq!(cancelled["peer"], identity);
+    assert_eq!(peer_result(&client, &sid, 2, "queued").await.unwrap(), cancelled);
+    assert_eq!(peer_cancel(&client, &sid, 2, "queued").await.unwrap(), cancelled);
+    assert_eq!(
+        peer_submit(&client, &sid, 2, "queued", &identity, "never execute")
+            .await
+            .unwrap(),
+        cancelled
+    );
+    model.state.release_held.notify_one();
+    assert_eq!(wait_for_result(&client, &sid, 2, "active").await["outcome"], "complete");
+    drop(client);
+    drop(native);
+    assert!(host.stop_profile(home.path()).await.unwrap());
+    let owner = host.start_profile(model.config(home.path())).await.unwrap();
+    let client = mint_peer(&owner, &sid, 2).await;
+    let recovered = peer_result(&client, &sid, 2, "queued").await.unwrap();
+    assert_eq!(recovered["admission_id"], queued["admission_id"]);
+    assert_eq!(recovered["outcome"], "cancelled");
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 1);
+    drop(client);
+    assert!(host.stop_profile(home.path()).await.unwrap());
+}
+
+#[tokio::test]
+async fn peer_cancel_interrupts_the_active_claim_but_refuses_unknown_recovery() {
+    let home = TempDir::new().unwrap();
+    let model = LocalModel::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let owner = host.start_profile(model.config(home.path())).await.unwrap();
+    let (native, sid) = create_session(&owner, "active cancellation").await;
+    let identity = peer("agent-b", "bob");
+    handoff(&native, &sid, 1, "transfer", Some(identity.clone())).await;
+    let client = mint_peer(&owner, &sid, 2).await;
+    let active = peer_submit(&client, &sid, 2, "active", &identity, "hold-peer-turn")
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), model.state.held_started.notified())
+        .await
+        .expect("fixture did not receive the active turn");
+    let directory = Library::open(home.path()).unwrap().session(&sid).unwrap().directory;
+    let (history, authority) = read_conversation(&directory).unwrap();
+    let next = peer_submit(&client, &sid, 2, "next", &identity, "run after interrupt")
+        .await
+        .unwrap();
+    assert_eq!(next["status"], "queued");
+    assert_eq!(peer_cancel(&client, &sid, 2, "active").await.unwrap(), active);
+    let interrupted = wait_for_result(&client, &sid, 2, "active").await;
+    assert_eq!(interrupted["outcome"], "interrupted");
+    assert_eq!(peer_cancel(&client, &sid, 2, "active").await.unwrap(), interrupted);
+    let complete = wait_for_result(&client, &sid, 2, "next").await;
+    assert_eq!(complete["outcome"], "complete");
+    assert_eq!(peer_cancel(&client, &sid, 2, "next").await.unwrap(), complete);
+    drop(client);
+    drop(native);
+    assert!(host.stop_profile(home.path()).await.unwrap());
+
+    // Restore the actual pre-interrupt commit, as if the owner had died during execution.
+    {
+        let (writer, _) = ConversationWriter::open(&directory).unwrap();
+        writer.commit(Some(&history), &authority.unwrap()).unwrap();
+    }
+    let owner = host.start_profile(model.config(home.path())).await.unwrap();
+    let client = mint_peer(&owner, &sid, 2).await;
+    let unknown = peer_result(&client, &sid, 2, "active").await.unwrap();
+    assert_eq!(unknown["status"], "unknown");
+    assert_reason(
+        peer_cancel(&client, &sid, 2, "active").await.unwrap_err(),
+        &["unknown_execution"],
+    );
+    assert_eq!(peer_result(&client, &sid, 2, "active").await.unwrap(), unknown);
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 2);
+    drop(client);
+    assert!(host.stop_profile(home.path()).await.unwrap());
 }
 
 #[tokio::test]

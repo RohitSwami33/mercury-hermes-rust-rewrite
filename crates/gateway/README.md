@@ -416,6 +416,24 @@ Handoff requires a settled conversation. Busy or unknown work is reported with i
 
 To delegate native Submit or Control after handback, the private owner issues `OwnerConnection::mint_scoped_at_route` for a single session at its current native generation. Ordinary `mint_scoped` binds those operations to the initial generation. Read permissions are independent of route ownership. Background publishers without a generation use the initial native route. A scheduler retry can still settle an already committed result after handoff, and existing outbound deliveries continue through the outbox.
 
+`peer.cancel` uses the same request fields as `peer.result`. Queued work is cancelled durably. For a running task, read the receipt until the worker confirms interruption. A peer cannot resolve an unknown outcome.
+
+### Optional A2A v1 text tasks
+
+Build `cargo build --locked -p mercury-gateway --features a2a`. Without that feature or without inbound bindings, the gateway serves no A2A routes. No separate listener is needed.
+
+1. On the receiving profile, create a dedicated session and use `session.handoff` as above. Record the session ID and returned generation. For a time-limited grant use `room.handoff` and set `hosted_room` to `true`.
+2. Create a fresh random bearer for this route (at least 32 random bytes, hex encoded). Keep it separate from gateway sign-in. Save only the lowercase SHA-256 digest of the bearer text (without a trailing newline) in the receiver's `<profile>/a2a.json`:
+   ```json
+   {"inbound":[{"session_id":"SESSION_ID","route_generation":2,"hosted_room":false,"token_sha256":"SHA256_HEX"}]}
+   ```
+3. Put the bearer in an owner-only `worker.token` file in the sending profile. Set its `a2a.json` to `{"outbound":{"worker":{"url":"http://127.0.0.1:8765","token_file":"worker.token"}}}` using the actual receiving profile base URL, including any mount. Use HTTPS off loopback. For a reverse proxy, set the receiver's `public_url` to its full HTTPS profile base URL. Restart each changed profile.
+4. From the sending profile's private native connection, call `a2a.forward` with `{"peer":"worker","method":"Discover","params":{}}`. For a task use `{"peer":"worker","method":"SendMessage","params":{"message":{"messageId":"stable-request-1","role":"ROLE_USER","parts":[{"text":"Summarize the project"}]},"configuration":{"returnImmediately":true}}}`. Use `GetTask` or `CancelTask` with `params` set to `{"id":"TASK_ID"}` using the returned `task.id`.
+
+Independent clients can discover `/.well-known/agent-card.json` and POST JSON-RPC to `/a2a` with the route bearer. The `chat` skill accepts plain text only. Streaming, task continuation, history and push delivery are not advertised. A blocking call waits up to 12 seconds; for longer work request immediate return and poll.
+
+Use a new message ID for each turn in the same assigned context. After a disconnect or temporary session error, retry the same message ID and text; changing the text is refused. `INPUT_REQUIRED` on parked or unknown work requires native operator intervention. Resolving an unknown execution reports `FAILED`, not `CANCELED`: external effects may already have occurred. Handing the session back or expiring its hosted lease revokes both read and write access. Removing the adapter does not delete receipts.
+
 ### Hosted rooms
 
 Start `mercury-gateway --hosted-rooms` or `mercury-gateway gateway host --profile PATH --hosted-rooms` to enable room execution. Embedded gateways set `GatewayConfig.hosted_rooms` when starting the profile. Native discovery reports `hosted_room_execution` to a private owner on an enabled profile and to a peer holding its current hosted lease. The profile and session IDs identify the room and its conversation storage.
