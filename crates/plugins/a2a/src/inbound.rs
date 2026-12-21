@@ -244,6 +244,10 @@ fn cancel_response(task: Task) -> Result<Value, A2AError> {
     Ok(json!(task))
 }
 
+fn next_poll_delay(interval: Duration) -> Duration {
+    (interval * 2).min(Duration::from_millis(500))
+}
+
 // Wait on the existing admission. A transport disconnect drops only this observer.
 async fn observe(
     owner: &PeerOwner,
@@ -260,7 +264,7 @@ async fn observe(
             _ = &mut deadline => return Err(A2AError::internal("Task still running; retry with the same messageId")),
             _ = tokio::time::sleep(interval) => {}
         }
-        interval = (interval * 2).min(Duration::from_millis(500));
+        interval = next_poll_delay(interval);
         let id = receipt["admission_id"]
             .as_str()
             .ok_or_else(A2AError::invalid_agent_response)?;
@@ -329,8 +333,55 @@ fn project(mut receipt: Value, context: &str) -> Result<Task, A2AError> {
 }
 
 #[cfg(test)]
+mod protocol_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observations_back_off_until_the_half_second_cap() {
+        let mut interval = Duration::from_millis(20);
+        for expected in [40, 80, 160, 320, 500, 500] {
+            interval = next_poll_delay(interval);
+            assert_eq!(interval, Duration::from_millis(expected));
+        }
+    }
+
+    #[test]
+    fn receipt_projection_preserves_task_identity_and_only_publishes_completed_text() {
+        for (status, outcome, state) in [
+            ("queued", "", TaskState::Submitted),
+            ("started", "", TaskState::Working),
+            ("unknown", "", TaskState::InputRequired),
+            ("parked", "", TaskState::InputRequired),
+            ("terminal", "failed", TaskState::Failed),
+            ("terminal", "cancelled", TaskState::Canceled),
+            ("terminal", "complete", TaskState::Completed),
+        ] {
+            let task = project(
+                json!({
+                    "admission_id":"task", "status":status, "outcome":outcome,
+                    "result":{"text":"reply"}
+                }),
+                "context",
+            )
+            .unwrap();
+            assert_eq!(task.id, "task");
+            assert_eq!(task.context_id, "context");
+            assert_eq!(task.status.state, state);
+            assert!(task.status.timestamp.is_none());
+            assert!(task.history.is_none());
+            if state == TaskState::Completed {
+                let artifacts = task.artifacts.unwrap();
+                assert_eq!(artifacts.len(), 1);
+                assert_eq!(artifacts[0].artifact_id, task.id);
+                assert_eq!(artifacts[0].parts[0].as_text(), Some("reply"));
+            } else {
+                assert!(task.artifacts.is_none());
+            }
+        }
+    }
 
     #[test]
     fn resolved_unknown_fails_without_confirming_cancellation_or_leaking_details() {
