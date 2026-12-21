@@ -219,6 +219,7 @@ mod tests {
         let jobs = store.jobs().unwrap();
         assert_eq!(jobs.len(), 1);
         assert!(jobs[0].enabled && jobs[0].delivers_to_inbox());
+        assert_eq!(jobs[0].name, "Daily");
         assert_eq!(jobs[0].next_run_at.as_deref(), Some("2026-12-01T10:05:00Z"));
         assert!(save("Other", later).unwrap_err().is::<DraftConflict>());
         conflict(store.create_paused_draft(KEY, draft("in 5m"), later));
