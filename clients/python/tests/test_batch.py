@@ -281,11 +281,24 @@ class TestBatchRunner(unittest.TestCase):
                     runner_no_token.run()
                 self.assertIn("token", str(cm.exception).lower())
 
-                # 3. Legacy checkpoint containing a token is scrubbed on load and never trusted.
+                # 3. Legacy checkpoint JSON with a token is supplied in memory for the
+                # first checkpoint read; the real atomic rewrite must scrub it on disk.
                 checkpoint_path = out_dir / "checkpoint.json"
                 legacy = json.loads(checkpoint_path.read_text(encoding="utf-8"))
                 legacy["token"] = secret_token
-                checkpoint_path.write_text(json.dumps(legacy, indent=2), encoding="utf-8")
+                legacy["legacy_marker"] = "kept-through-atomic-migration"
+                legacy_text = json.dumps(legacy, indent=2)
+                checkpoint_reads = 0
+                real_read_text = Path.read_text
+
+                def read_legacy_once(path_self, *args, **kwargs):
+                    nonlocal checkpoint_reads
+                    if path_self == checkpoint_path:
+                        checkpoint_reads += 1
+                        if checkpoint_reads == 1:
+                            return legacy_text
+                    return real_read_text(path_self, *args, **kwargs)
+
                 runner_migrate = BatchRunner(
                     dataset_file=dataset_file,
                     output_dir=out_dir,
@@ -294,9 +307,15 @@ class TestBatchRunner(unittest.TestCase):
                     data_dir=empty_env_dir,
                 )
                 runner_migrate.client.token = None
-                with self.assertRaises(MercuryError):
-                    runner_migrate.run()
-                self.assertNotIn(secret_token, checkpoint_path.read_text(encoding="utf-8"))
+                with patch.object(Path, "read_text", autospec=True, side_effect=read_legacy_once):
+                    with self.assertRaises(MercuryError):
+                        runner_migrate.run()
+                self.assertEqual(checkpoint_reads, 1)
+                saved_text = checkpoint_path.read_text(encoding="utf-8")
+                saved = json.loads(saved_text)
+                self.assertNotIn("token", saved)
+                self.assertEqual(saved.get("legacy_marker"), "kept-through-atomic-migration")
+                self.assertNotIn(secret_token, saved_text)
             finally:
                 if old_env_token is not None:
                     os.environ["MERCURY_GATEWAY_TOKEN"] = old_env_token
