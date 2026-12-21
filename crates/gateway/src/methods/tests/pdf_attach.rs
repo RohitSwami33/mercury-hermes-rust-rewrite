@@ -321,10 +321,7 @@ async fn pdf_attach_without_a_renderer_answers_5028_and_hides_discovery() {
         .unwrap();
     assert!(discovered.get("pdf.attach").is_none());
     let methods = discovered["methods"].as_array().unwrap();
-    assert!(
-        !methods.iter().any(|listed| listed == "pdf.attach"),
-        "{discovered}"
-    );
+    assert!(!methods.iter().any(|listed| listed == "pdf.attach"));
     let refused = shared
         .dispatch(
             "pdf.attach",
@@ -369,10 +366,7 @@ async fn pdf_attach_with_the_plugin_disabled_leaves_ordinary_attachments_working
         .unwrap();
     assert!(discovered.get("pdf.attach").is_none());
     let methods = discovered["methods"].as_array().unwrap();
-    assert!(
-        !methods.iter().any(|listed| listed == "pdf.attach"),
-        "{discovered}"
-    );
+    assert!(!methods.iter().any(|listed| listed == "pdf.attach"));
 
     let refused = shared
         .dispatch(
