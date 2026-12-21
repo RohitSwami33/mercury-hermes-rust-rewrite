@@ -338,7 +338,7 @@ fn a_snapshot_names_the_turn_an_interrupt_would_replace() {
 }
 
 #[test]
-fn a_lost_connection_keeps_an_interrupt_and_drops_an_ordinary_send() {
+fn a_lost_connection_keeps_every_uncertain_submission() {
     crate::interaction_tests::isolated_ui_test(|| {
         tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
             let (mut app, _boot) = Mercury::new();
@@ -367,9 +367,126 @@ fn a_lost_connection_keeps_an_interrupt_and_drops_an_ordinary_send() {
                 origin: Origin::Composer,
             });
             let _ = app.gateway_update(remote::Update::Offline("connection lost".into()));
-            assert!(app.chat.pending.is_none(), "an ordinary send starts a new submission");
+            assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some("ordinary"),
+                "a queued admission keeps its identity too: replaying it is what avoids a second turn");
             conn.close();
             host.shutdown().await.unwrap();
+        });
+    });
+}
+
+#[test]
+fn an_idle_alt_enter_retries_an_uncertain_interrupt_with_its_original_target() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let (mut app, _boot) = Mercury::new();
+            let (conn, host) = attach(&mut app, "replace this", Some("layout.txt")).await;
+            app.running = true;
+            app.chat.active_admission = Some("turn-one".into());
+
+            let _now = app.update(Message::Submit(Delivery::Interrupt));
+            let first_id = app.chat.pending.as_ref().unwrap().id.clone();
+            assert!(app.chat.pending.as_ref().unwrap().interrupts());
+            app.chat.submitting = false; // the acknowledgement was lost
+
+            // The interrupted turn finished before the retry: the chat is idle now.
+            let _idle = app.gateway_update(remote::Update::snapshot(json!(
+                {"messages":[],"info":{},"running":false,"pending":[]})));
+            assert!(!app.running, "the snapshot leaves the chat idle");
+
+            // Alt+Enter in an idle chat goes through the ordinary send; that is the same draft as
+            // the uncertain interrupt, so it goes back out as that interrupt, with its target.
+            let _retry = app.update(Message::Submit(Delivery::Interrupt));
+            let pending = app.chat.pending.as_ref().unwrap();
+            assert_eq!(pending.id, first_id, "the uncertain interrupt keeps its identity");
+            assert_eq!(pending.params["interrupt_admission_id"], json!("turn-one"), "and its original target");
+            assert_eq!(app.draft_files.files.len(), 1, "its attachment stays with it");
+            assert!(app.banner.is_none(), "the retry is not refused as a mode switch");
+            conn.close();
+            host.shutdown().await.unwrap();
+        });
+    });
+}
+
+#[test]
+fn a_queued_send_keeps_its_identity_across_offline_and_reconnect() {
+    use axum::{Json, Router, extract::WebSocketUpgrade, routing::{get, post}};
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let router = Router::new()
+                    .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket":"fixture"})) }))
+                    .route("/api/ws", get(|ws: WebSocketUpgrade| async move {
+                        ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
+                            while socket.recv().await.is_some() {}
+                        })
+                    }));
+                axum::serve(listener, router).await.unwrap();
+            });
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            connections::save_test_token(&root, &origin, "fixture").unwrap();
+            app.connections.config.mode = connections::Mode::Remote;
+            app.connections.config.url.clone_from(&origin);
+            app.refresh_gateway_route();
+            let connection = app.chat.connection().unwrap();
+            assert!(!connection.is_stock(), "the fixture gateway is a Mercury gateway");
+            connection.connect().await.unwrap();
+            let route = connection.route.clone();
+            let key = connection.route.view_key().unwrap();
+            let summary = remote::remote_summary(&root, &key, &json!({"id":"unsent","title":"Unsent chat"})).unwrap();
+            app.open_gateway_chat(summary);
+            app.chat.ready = true;
+            let session = app.current.clone().expect("the chat is open");
+            app.composer = text_editor::Content::with_text("keep this");
+            let file = mercury_engine::Attachment::capture_bytes(&session.directory, "layout.txt".into(), b"grid").unwrap();
+            app.draft_files.replace(&session.directory, vec![file]).unwrap();
+            app.save_draft().unwrap();
+            app.running = true;
+            app.chat.active_admission = Some("turn-one".into());
+
+            let _queued = app.update(Message::Submit(Delivery::Queue));
+            let first_id = app.chat.pending.as_ref().expect("the queued send is journaled").id.clone();
+            assert_eq!(app.chat.pending.as_ref().unwrap().params["attachments"][0]["name"], json!("layout.txt"));
+            app.chat.submitting = false; // accepted, but the reply never arrived
+
+            // The gateway drops: the chat goes offline with its draft saved on disk.
+            connection.close();
+            let _gone = app.gateway_update(remote::Update::Offline("connection lost".into()));
+            assert!(!app.chat.connected(), "the connection is down");
+            assert_eq!(app.chat.pending.as_ref().map(|p| p.id.clone()), Some(first_id.clone()),
+                "the queued admission keeps its identity across the drop");
+            assert!(app.composer.text().trim().is_empty(), "the offline transition empties the composer");
+
+            // The same chat is reachable again: a new socket, and the draft comes back from disk.
+            let again = remote::Connection::new(root.clone(), route.clone(), app.config.clone());
+            again.connect().await.unwrap();
+            app.chat.connection = Some(again.clone());
+            assert!(app.chat.connected(), "the chat is connected again");
+            let _back = app.gateway_update(remote::Update::snapshot(json!(
+                {"messages":[],"info":{},"running":true,"pending":[]})));
+            assert_eq!(app.composer.text().trim(), "keep this", "the draft is back");
+            assert_eq!(app.draft_files.files.len(), 1, "with its attachment");
+            assert_eq!(app.chat.pending.as_ref().map(|p| p.id.clone()), Some(first_id.clone()),
+                "the restore does not drop the admission");
+            app.chat.active_admission = Some("turn-two".into()); // a new reply is running now
+
+            // Switching delivery after the reconnect is still refused, and the unchanged retry
+            // replays the queued admission instead of minting a second one.
+            let _switch = app.update(Message::Submit(Delivery::Interrupt));
+            assert_eq!(app.chat.pending.as_ref().unwrap().id, first_id, "no second identity");
+            assert!(!app.chat.pending.as_ref().unwrap().interrupts());
+            assert_eq!(app.banner.as_ref().map(|b| b.text.as_str()),
+                Some(tr("Your last message is still being confirmed. Retry it, or edit it to send something new.")));
+            let _retry = app.update(Message::Submit(Delivery::Queue));
+            let pending = app.chat.pending.as_ref().unwrap();
+            assert_eq!(pending.id, first_id, "the retry replays the queued admission");
+            assert_eq!(pending.params["attachments"][0]["name"], json!("layout.txt"), "with its attachment");
+            connection.close();
+            again.close();
+            server.abort();
         });
     });
 }

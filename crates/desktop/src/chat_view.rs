@@ -229,6 +229,22 @@ impl PendingSubmission {
 
 /// The turn an interrupting retry names: the pending submission's own target when the words and
 /// files are the same, because the turn that replaced it must never be stopped by a replay.
+/// An interrupt that finished before its acknowledgement arrived leaves an idle composer holding an
+/// uncertain replacement. Retrying that same draft goes out as the interrupt it was, with the
+/// target it named, so the gateway replays the stored receipt or admits it as that replacement.
+fn retry_interrupt(
+    pending: Option<&PendingSubmission>,
+    params: &Value,
+    origin: Origin,
+    running: bool,
+) -> Option<String> {
+    if running {
+        return None;
+    }
+    let pending = pending.filter(|pending| pending.interrupts() && pending.same_submission(params, origin))?;
+    pending.params["interrupt_admission_id"].as_str().map(str::to_owned)
+}
+
 fn kept_target(pending: Option<&PendingSubmission>, params: &Value, origin: Origin, target: &str) -> String {
     pending
         .filter(|pending| pending.same_submission(params, origin))
@@ -1010,6 +1026,9 @@ impl Mercury {
             params["client_options"] = json!(options);
             params["client_provider"] = json!(provider.base_url);
         }
+        // An idle retry of an uncertain interrupt goes back out as that interrupt, naming its target.
+        let interrupt = interrupt
+            .or_else(|| retry_interrupt(self.chat.pending.as_ref(), &params, origin, self.running));
         // A retry keeps the turn its interrupted submission named: replaying that receipt must
         // never stop the turn which replaced it.
         let interrupt = interrupt.map(|target| kept_target(self.chat.pending.as_ref(), &params, origin, &target));
@@ -1586,7 +1605,10 @@ impl Mercury {
                     self.approvals.clear(); self.subagents.clear(); self.sessions.clear();
                     self.chat.pending_queue.clear(); self.chat.pending_plugin=None; self.chat.quick_prompt=None;
                     if !self.chat.pause.active() {
-                        self.chat.pending = self.chat.pending.take().filter(PendingSubmission::interrupts);
+                        // The gateway replays an admission by its submission identity, so an
+                        // uncertain send keeps that identity across the reconnect: the restored
+                        // draft replays the same admission, and switching its delivery is still
+                        // refused as a mode switch.
                         self.chat.submitting = false;
                     }
                     self.composer = text_editor::Content::new(); self.draft_files = attachments::DraftFiles::default();
