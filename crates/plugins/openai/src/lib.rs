@@ -7,8 +7,8 @@ use axum::{
     routing::{get, post},
 };
 use mercury_gateway_core::rest::inbound::{
-    Adapter, ImageDataPart, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES, MAX_ATTACHMENTS,
-    Service, Submission,
+    Adapter, Failure, ImageDataPart, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES,
+    MAX_ATTACHMENTS, Service, Submission,
 };
 use serde_json::{Value, json};
 mod request;
@@ -56,6 +56,23 @@ struct ApiError {
     err_type: &'static str,
     code: Option<String>,
     param: Option<String>,
+}
+
+impl From<Failure> for ApiError {
+    fn from(failure: Failure) -> Self {
+        let kind = match failure.status {
+            StatusCode::FORBIDDEN => "permission_error",
+            status if status.is_server_error() => "server_error",
+            _ => "invalid_request_error",
+        };
+        let param = match failure.code.as_str() {
+            "model_not_found" => Some("model"),
+            "session_not_continuable" | "session_not_found" => Some("session_id"),
+            "admission_conflict" => Some("Idempotency-Key"),
+            _ => None,
+        };
+        Self::coded(failure.status, failure.message, kind, &failure.code, param)
+    }
 }
 
 impl ApiError {
@@ -287,21 +304,7 @@ async fn chat_completions_inner(
             images: parsed.prompt_images,
             history: parsed.pairs,
         })
-        .await
-        .map_err(|failure| {
-            let kind = match failure.status {
-                StatusCode::FORBIDDEN => "permission_error",
-                status if status.is_server_error() => "server_error",
-                _ => "invalid_request_error",
-            };
-            let param = match failure.code.as_str() {
-                "model_not_found" => Some("model"),
-                "session_not_continuable" | "session_not_found" => Some("session_id"),
-                "admission_conflict" => Some("Idempotency-Key"),
-                _ => None,
-            };
-            ApiError::coded(failure.status, failure.message, kind, &failure.code, param)
-        })?;
+        .await?;
     let completion_id = format!("chatcmpl-{}", finished.id);
     let session_id = finished.session_id;
     let model = finished.model;

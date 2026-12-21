@@ -240,9 +240,125 @@ fn validates_continuation_header() {
         Some("abc123")
     );
     assert_eq!(continuation_session(&HeaderMap::new()).unwrap(), None);
-    for bad in ["../escape", "a/b", "a\\b"] {
-        let error = continuation_session(&headers(bad)).unwrap_err();
-        assert_eq!(error.status, StatusCode::BAD_REQUEST, "{bad}");
+    let limit = "s".repeat(256);
+    assert!(
+        continuation_session(&headers(&limit))
+            .unwrap()
+            .is_some_and(|id| id == limit)
+    );
+    for bad in ["../escape", "a/b", "a\\b", ".", "..", &"s".repeat(257)] {
+        let error = continuation_session(&headers(bad))
+            .err()
+            .expect("invalid session");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[test]
+fn idempotency_keys_are_trimmed_and_bounded_graphic_ascii() {
+    let parse = |value: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("idempotency-key", value.parse().unwrap());
+        completion_request_key(&headers)
+    };
+    let limit = "k".repeat(128);
+    assert!(
+        parse(&format!(" {limit} "))
+            .unwrap()
+            .is_some_and(|key| key == limit)
+    );
+    for invalid in ["", "   ", "a b", "a\tb", &"k".repeat(129)] {
+        let error = parse(invalid).err().expect("invalid key");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.param.as_deref(), Some("Idempotency-Key"));
+    }
+}
+
+#[test]
+fn model_creation_time_uses_unix_seconds() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let seconds = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let before = seconds();
+    let created = model_object("local")["created"].as_u64().unwrap();
+    assert!((before..=seconds()).contains(&created));
+}
+
+#[tokio::test]
+async fn json_extraction_preserves_size_media_type_and_syntax_errors() {
+    use axum::{body::Body, extract::FromRequest, http::Request};
+    let json = "application/json";
+    // A valid object with trailing whitespace just beyond Axum's default 2 MiB limit.
+    let large = format!("{{}}{}", " ".repeat(2 * 1024 * 1024));
+    for (media, body, status, code) in [
+        (json, large, StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"),
+        (
+            "text/plain",
+            "{}".into(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+        ),
+        (json, "{".into(), StatusCode::BAD_REQUEST, "invalid_json"),
+    ] {
+        let request = Request::post("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, media)
+            .body(Body::from(body))
+            .unwrap();
+        let extracted = Json::<Value>::from_request(request, &()).await;
+        let error = completion_body(extracted).err().expect("rejected body");
+        assert_eq!(error.status, status);
+        assert_eq!(error.err_type, "invalid_request_error");
+        assert_eq!(error.code.as_deref(), Some(code));
+    }
+}
+
+#[test]
+fn submission_errors_keep_status_code_and_actionable_parameter() {
+    for (status, code, kind, param) in [
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway_shutting_down",
+            "server_error",
+            None,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "session_not_continuable",
+            "permission_error",
+            Some("session_id"),
+        ),
+        (
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "invalid_request_error",
+            Some("session_id"),
+        ),
+        (
+            StatusCode::NOT_FOUND,
+            "model_not_found",
+            "invalid_request_error",
+            Some("model"),
+        ),
+        (
+            StatusCode::CONFLICT,
+            "admission_conflict",
+            "invalid_request_error",
+            Some("Idempotency-Key"),
+        ),
+    ] {
+        let error = ApiError::from(Failure {
+            status,
+            code: code.into(),
+            message: String::new(),
+        });
+        assert_eq!(error.status, status);
+        assert_eq!(error.code.as_deref(), Some(code));
+        assert_eq!(error.err_type, kind);
+        assert_eq!(error.param.as_deref(), param);
     }
 }
 
